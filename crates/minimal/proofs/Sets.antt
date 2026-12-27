@@ -1,0 +1,205 @@
+-- Facts about sets of atoms, which cite no goal. The first half is as in `stable`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.stable.specs use Chosen
+from Rattle.minimal.specs use Inside, Rest, Within, all_in, any_in, clause_holds, count, has, lacks
+from native.List use get_elem?, get_or-set-ne, length, replicate, set
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true true _ = (refl, refl)
+both true false is = absurd (false≢true is)
+both false _ is = absurd (false≢true is)
+
+pub set_within : (old : List Bool) (atom : ℕ) (X : ℕ → Bool)
+    → atom < length old
+    → X atom ≡ true
+    → Within old X
+    → Within (set old atom true) X
+set_within old atom X is_inside has_atom within other has_other = go (ℕ_discrete atom other)
+  where
+    go : Dec (atom ≡ other) → X other ≡ true
+    go (yes same) = subst (λ it. X it ≡ true) same has_atom
+    go (no differ) =
+        within other (sym (get_or-set-ne old atom other true false differ) ∙ has_other)
+
+pub none_within : (size : ℕ) (X : ℕ → Bool) → Within (replicate size false) X
+unfolding replicate
+none_within size X atom is = absurd (false≢true (sym (empty size atom) ∙ is))
+  where
+    empty : (size atom : ℕ) → has (replicate size false) atom ≡ false
+    empty zero atom = refl
+    empty (suc size) zero = refl
+    empty (suc size) (suc atom) = empty size atom
+
+pub count_most : (set : List Bool) (atoms : List ℕ) → count set atoms ≤ length atoms
+count_most set [] = omega
+count_most set (atom ∷ rest) = by (has set atom) refl (count_most set rest)
+  where
+    by : (b : Bool)
+        → has set atom ≡ b
+        → count set rest ≤ length rest
+        → count set (atom ∷ rest) ≤ length (atom ∷ rest)
+    by true is most = rw is (omega most)
+    by false is most = rw is (omega most)
+
+pub has_inside : (set : List Bool) (atom : ℕ) → has set atom ≡ true → atom < length set
+has_inside [] atom is = absurd (false≢true is)
+has_inside (x ∷ xs) zero is = omega
+has_inside (x ∷ xs) (suc atom) is = omega (has_inside xs atom is)
+
+-- All but one literal of a clause.
+
+pub not_both : (X : ℕ → Bool) (atom : ℕ) → X atom ≡ true → lacks X atom ≡ true → ⊥
+not_both X atom is_in is_out = false≢true (sym (rw is_in refl) ∙ is_out)
+
+pub all_rest : (X : ℕ → Bool) (skipped : ℕ) (atoms : List ℕ) → Rest false skipped X atoms → all_in X atoms ≡ true
+all_rest X skipped [] _ = refl
+all_rest X skipped (atom ∷ rest) (inl skip, _) = absurd (false≢true skip.0)
+all_rest X skipped (atom ∷ rest) (inr is_in, more) = rw (is_in, all_rest X skipped rest more) refl
+
+pub all_but : (X : ℕ → Bool) (skipped : ℕ) (atoms : List ℕ)
+    → X skipped ≡ true
+    → Rest true skipped X atoms
+    → all_in X atoms ≡ true
+all_but X skipped [] _ _ = refl
+all_but X skipped (atom ∷ rest) has_it (inl skip, more) =
+    rw (subst (λ it. X it ≡ true) (sym skip.1) has_it, all_but X skipped rest has_it more) refl
+all_but X skipped (atom ∷ rest) has_it (inr is_in, more) = rw (is_in, all_but X skipped rest has_it more) refl
+
+pub none_left : (X : ℕ → Bool) (skipped : ℕ) (atoms : List ℕ)
+    → Rest false skipped (lacks X) atoms
+    → any_in X atoms ≡ true
+    → ⊥
+none_left X skipped [] _ is = false≢true is
+none_left X skipped (atom ∷ rest) (inl skip, _) _ = false≢true skip.0
+none_left X skipped (atom ∷ rest) (inr is_out, more) is = go (X atom) refl (none_left X skipped rest more)
+  where
+    go : (b : Bool) → X atom ≡ b → (any_in X rest ≡ true → ⊥) → ⊥
+    go true is_in _ = not_both X atom is_in is_out
+    go false not_in later = later (sym (rw not_in refl) ∙ is)
+
+pub one_left : (X : ℕ → Bool) (skipped : ℕ) (atoms : List ℕ)
+    → Rest true skipped (lacks X) atoms
+    → any_in X atoms ≡ true
+    → X skipped ≡ true
+one_left X skipped [] _ is = absurd (false≢true is)
+one_left X skipped (atom ∷ rest) (first, more) is = go (X atom) refl first (one_left X skipped rest more)
+  where
+    go : (b : Bool)
+        → X atom ≡ b
+        → ((true ≡ true) × (atom ≡ skipped)) ⊎ (lacks X atom ≡ true)
+        → (any_in X rest ≡ true → X skipped ≡ true)
+        → X skipped ≡ true
+    go true is_in (inl skip) _ = subst (λ it. X it ≡ true) skip.1 is_in
+    go true is_in (inr is_out) _ = absurd (not_both X atom is_in is_out)
+    go false not_in _ later = later (sym (rw not_in refl) ∙ is)
+
+pub gives_heads : (X : ℕ → Bool) (body heads : List ℕ)
+    → clause_holds X body heads ≡ true
+    → all_in X body ≡ true
+    → any_in X heads ≡ true
+gives_heads X body heads holds is_in = sym (rw is_in refl) ∙ holds
+
+-- What a clause says about its last open atom.
+
+pub adds_head : (X : ℕ → Bool) (body heads : List ℕ) (atom : ℕ)
+    → clause_holds X body heads ≡ true
+    → Rest false atom X body
+    → Rest true atom (lacks X) heads
+    → X atom ≡ true
+adds_head X body heads atom holds has_body lacks_heads =
+    one_left X atom heads lacks_heads (gives_heads X body heads holds (all_rest X atom body has_body))
+
+pub drops_atom : (X : ℕ → Bool) (body heads : List ℕ) (atom : ℕ)
+    → clause_holds X body heads ≡ true
+    → Rest true atom X body
+    → Rest false atom (lacks X) heads
+    → lacks X atom ≡ true
+drops_atom X body heads atom holds has_body lacks_heads = go (X atom) refl
+  where
+    go : (b : Bool) → X atom ≡ b → lacks X atom ≡ true
+    go false not_in = rw not_in refl
+    go true is_in =
+        absurd (none_left X atom heads lacks_heads (gives_heads X body heads holds (all_but X atom body is_in has_body)))
+
+-- If a set that lacks the clause would have an atom and not, then it holds.
+pub holds_by : (X : ℕ → Bool) (body heads : List ℕ)
+    → (all_in X body ≡ true → any_in X heads ≡ false → ⊥)
+    → clause_holds X body heads ≡ true
+holds_by X body heads no_other = go (all_in X body) (any_in X heads) refl refl
+  where
+    go : (a b : Bool) → all_in X body ≡ a → any_in X heads ≡ b → clause_holds X body heads ≡ true
+    go false b is_a is_b = rw is_a refl
+    go true true is_a is_b = rw (is_a, is_b) refl
+    go true false is_a is_b = absurd (no_other is_a is_b)
+
+pub any_out : (X : ℕ → Bool) (atoms : List ℕ) → any_in X atoms ≡ false → all_in (lacks X) atoms ≡ true
+any_out X [] _ = refl
+any_out X (atom ∷ rest) is = go (X atom) refl (any_out X rest)
+  where
+    go : (b : Bool)
+        → X atom ≡ b
+        → (any_in X rest ≡ false → all_in (lacks X) rest ≡ true)
+        → all_in (lacks X) (atom ∷ rest) ≡ true
+    go true is_in _ = absurd (false≢true (sym is ∙ rw is_in refl))
+    go false not_in later = rw (not_in, later (sym (rw not_in refl) ∙ is)) refl
+
+pub one_holds : (X : ℕ → Bool) (body : List ℕ) (atom : ℕ)
+    → (all_in X body ≡ true → X atom ≡ true)
+    → clause_holds X body (atom ∷ []) ≡ true
+one_holds X body atom gives = go (all_in X body) refl
+  where
+    go : (b : Bool) → all_in X body ≡ b → clause_holds X body (atom ∷ []) ≡ true
+    go false is = rw is refl
+    go true is = rw (is, gives is) refl
+
+pub many_hold : (X : ℕ → Bool) (body heads : List ℕ)
+    → (all_in X body ≡ true → any_in X heads ≡ true)
+    → clause_holds X body heads ≡ true
+many_hold X body heads gives = go (all_in X body) refl
+  where
+    go : (b : Bool) → all_in X body ≡ b → clause_holds X body heads ≡ true
+    go false is = rw is refl
+    go true is = rw (is, gives is) refl
+
+pub all_append : (X : ℕ → Bool) (atoms : List ℕ) (atom : ℕ)
+    → all_in X (atoms ++ (atom ∷ [])) ≡ true
+    → (all_in X atoms ≡ true) × (X atom ≡ true)
+all_append X [] atom is = (refl, (both (X atom) true is).0)
+all_append X (first ∷ rest) atom is =
+    let parts = both (X first) (all_in X (rest ++ (atom ∷ []))) is in
+    let later = all_append X rest atom parts.1 in
+    (rw (parts.0, later.0) refl, later.1)
+
+-- One turn of the loop that lists a set's atoms.
+pub next_of : (X : ℕ → Bool) (set : List Bool) (count : ℕ)
+    → ((atom : ℕ) → atom < count → has set atom ≡ true → X atom ≡ true)
+    → (has set count ≡ true → X count ≡ true)
+    → (atom : ℕ)
+    → atom < count + 1
+    → has set atom ≡ true
+    → X atom ≡ true
+next_of X set count before this atom below is_in = go (ℕ_discrete count atom)
+  where
+    go : Dec (count ≡ atom) → X atom ≡ true
+    go (yes same) = subst (λ it. X it ≡ true) same (this (subst (λ it. has set it ≡ true) (sym same) is_in))
+    go (no differ) = before atom (grind only (below, differ)) is_in
+
+-- What a choice that the model made says of one of its atoms.
+pub chosen_one : (model : List Bool) (X : ℕ → Bool) (atoms : List ℕ) (place atom : ℕ)
+    → Chosen model X atoms
+    → get_elem? atoms place ≡ some atom
+    → has model atom ≡ true
+    → X atom ≡ true
+chosen_one model X [] place atom _ is _ = absurd grind_qf
+chosen_one model X (first ∷ rest) zero atom (this, _) is is_in =
+    let same : first ≡ atom = grind_qf in
+    subst (λ it. X it ≡ true) same (this (subst (λ it. has model it ≡ true) (sym same) is_in))
+chosen_one model X (first ∷ rest) (suc place) atom (_, later) is is_in =
+    chosen_one model X rest place atom later is is_in

@@ -1,0 +1,10 @@
+name = "grounding"
+version = "0.1.0"
+defaultTargets = ["Grounding", "groundcheck"]
+
+[[lean_lib]]
+name = "Grounding"
+
+[[lean_exe]]
+name = "groundcheck"
+root = "Main"

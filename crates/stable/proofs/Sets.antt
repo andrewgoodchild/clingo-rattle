@@ -1,0 +1,94 @@
+-- Facts about sets of atoms, which cite no goal.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.stable.specs use Closed_under, Has_head, Within, all_in, count, has, has_all, has_none
+from Rattle.stable.types use Rule
+from native.List use get_or-set-ne, length, replicate, set
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true true _ = (refl, refl)
+both true false is = absurd (false≢true is)
+both false _ is = absurd (false≢true is)
+
+-- What a set has, any larger one has.
+pub all_within : (set : List Bool) (X : ℕ → Bool) (atoms : List ℕ)
+    → Within set X
+    → has_all set atoms ≡ true
+    → all_in X atoms ≡ true
+all_within set X [] _ _ = refl
+all_within set X (atom ∷ rest) within has_them =
+    let parts = both (has set atom) (has_all set rest) has_them in
+    rw (within atom parts.0, all_within set X rest within parts.1) refl
+
+pub set_within : (old : List Bool) (atom : ℕ) (X : ℕ → Bool)
+    → atom < length old
+    → X atom ≡ true
+    → Within old X
+    → Within (set old atom true) X
+set_within old atom X is_inside has_atom within other has_other = go (ℕ_discrete atom other)
+  where
+    go : Dec (atom ≡ other) → X other ≡ true
+    go (yes same) = subst (λ it. X it ≡ true) same has_atom
+    go (no differ) =
+        within other (sym (get_or-set-ne old atom other true false differ) ∙ has_other)
+
+pub none_within : (size : ℕ) (X : ℕ → Bool) → Within (replicate size false) X
+unfolding replicate
+none_within size X atom is = absurd (false≢true (sym (empty size atom) ∙ is))
+  where
+    empty : (size atom : ℕ) → has (replicate size false) atom ≡ false
+    empty zero atom = refl
+    empty (suc size) zero = refl
+    empty (suc size) (suc atom) = empty size atom
+
+pub count_most : (set : List Bool) (atoms : List ℕ) → count set atoms ≤ length atoms
+count_most set [] = omega
+count_most set (atom ∷ rest) = by (has set atom) refl (count_most set rest)
+  where
+    by : (b : Bool)
+        → has set atom ≡ b
+        → count set rest ≤ length rest
+        → count set (atom ∷ rest) ≤ length (atom ∷ rest)
+    by true is most = rw is (omega most)
+    by false is most = rw is (omega most)
+
+-- A rule that applies to what is derived gives any closed set its head.
+pub gives_head : (model derived : List Bool) (X : ℕ → Bool) (rule : Rule)
+    → Closed_under model X rule
+    → Within derived X
+    → has_all derived rule.pos ≡ true
+    → has_none model rule.neg ≡ true
+    → Has_head model X rule.head
+gives_head model derived X rule closed within pos neg =
+    closed (all_within derived X rule.pos within pos) neg
+
+pub has_inside : (set : List Bool) (atom : ℕ) → has set atom ≡ true → atom < length set
+has_inside [] atom is = absurd (false≢true is)
+has_inside (x ∷ xs) zero is = omega
+has_inside (x ∷ xs) (suc atom) is = omega (has_inside xs atom is)
+
+-- One turn of the loop that compares two sets.
+pub within_next : (a b : List Bool) (count : ℕ)
+    → ((atom : ℕ) → atom < count → has a atom ≡ true → has b atom ≡ true)
+    → (has a count ≡ true → has b count ≡ true)
+    → (atom : ℕ)
+    → atom < count + 1
+    → has a atom ≡ true
+    → has b atom ≡ true
+within_next a b count before this atom below is_in = go (ℕ_discrete count atom)
+  where
+    go : Dec (count ≡ atom) → has b atom ≡ true
+    go (yes same) =
+        subst (λ it. has b it ≡ true) same (this (subst (λ it. has a it ≡ true) (sym same) is_in))
+    go (no differ) = before atom (grind only (below, differ)) is_in
+
+pub within_all : (a b : List Bool) (count : ℕ)
+    → ((atom : ℕ) → atom < count → has a atom ≡ true → has b atom ≡ true)
+    → length a ≤ count
+    → Within a (has b)
+within_all a b count before is_all atom is_in =
+    before atom (omega (has_inside a atom is_in, is_all)) is_in

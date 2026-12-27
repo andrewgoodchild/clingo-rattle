@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Builds and proves this project with the compiler that toolchain/bootstrap.sh makes.
+
+    ./rattle.py build           compile build/clingo; no theorem covers this step
+    ./rattle.py setup           check the logic and the library's contracts, once per compiler
+    ./rattle.py trial [NAME]    check the proofs of our crates, or of one, or of functions; lists open goals
+    ./rattle.py prove [NAME]    check them from an empty cache, and write build/proofs/NAME.theorem
+    ./rattle.py library [NAME]  prove that the library's crates, or only this one, keep their contracts
+    ./rattle.py verdict         link all these theorems for tests/verified, compile it and run it
+
+It passes the steps what Bazel's rules in toolchain/rattle/rattle/bazel would.
+"""
+
+import argparse
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TOOLCHAIN = HERE / "toolchain" / "rattle"
+RATTLE = TOOLCHAIN / "build" / "rattle"
+LIBRARY = TOOLCHAIN / "rattle" / "library"
+OUT = HERE / "build" / "proofs"
+
+sys.path.insert(0, str(TOOLCHAIN / "rattle" / "bootstrap" / "macos"))
+
+# Each crate of the library, after those that it uses, and the type depth that its BUILD.bazel gives.
+LIBRARY_CRATES = {
+    "core": ([], 2),
+    "os": (["core"], 1),
+    "global": (["core"], None),
+    "access": (["core", "os"], 0),
+    "alloc": (["core", "global"], 6),
+    "heap": (["core", "os", "access", "alloc"], 4),
+    "std": (["core", "os", "access", "heap", "global", "alloc"], 9),
+}
+# What the library itself lists as unproved in its BUILD.bazel. A verdict refuses a program that reaches any of it.
+LIBRARY_UNPROVED = {
+    "core": ["any-outline-unproved", "mem-unproved", "object-unproved", "slice-disjoint-unproved"],
+    "alloc": ["alloc-unproved", "object-unproved", "vec-unproved"],
+    "std": ["error-unproved", "object-unproved", "os-linux-unproved", "rc-object-counts-unproved",
+            "string-unproved", "sync-arc-object-counts-unproved"],
+}
+OURS = {
+    "stable": ([], "lib.rt"),
+    "minimal": (["stable"], "lib.rt"),
+    "text": ([], "lib.rs"),
+    "grounder": (["stable", "minimal", "text"], "lib.rs"),
+    "search": (["stable", "minimal"], "lib.rs"),
+    "cli": (["stable", "minimal", "text", "grounder", "search"], "main.rs"),
+}
+# Those of ours that are proved, each after those that it uses.
+PROVED = ["stable", "minimal"]
+
+
+def run(words):
+    began = time.monotonic()
+    done = subprocess.run([str(word) for word in words], cwd=TOOLCHAIN / "rattle")
+    if done.returncode != 0:
+        sys.exit(f"`rattle {words[1]}` failed with status {done.returncode}")
+    print(f"{words[1]} {words[words.index('--crate-name') + 1]}: {time.monotonic() - began:.1f}s", flush=True)
+
+
+def build(args):
+    names = list(LIBRARY_CRATES)
+    crates = [",".join([f"{name}={LIBRARY / name}/src/lib.rt", *below]) for name, (below, _) in LIBRARY_CRATES.items()]
+    for name, (below, root) in OURS.items():
+        crates.append(",".join([f"{name}={HERE}/crates/{name}/src/{root}", "core", "os", "std", *below]))
+    output = HERE / "build" / "clingo"
+    output.parent.mkdir(exist_ok=True)
+    options = [] if args.quick else ["-O3"]
+    run([RATTLE, "build", "--unproved", "--target", "arm64-macos", "--crate-name", "cli", "--output", output,
+         "--threads", args.jobs, "--library-crates", ",".join(names), *options, *crates])
+
+
+def logic_words():
+    import generate_sources
+    import prove_macos
+
+    libraries = prove_macos.collect_logic_libraries()
+    hashes = OUT / "logic.hashes"
+    text = "".join(generate_sources.hash_library(name, folder) for name, folder in libraries)
+    if not hashes.exists() or hashes.read_text() != text:
+        hashes.write_text(text)
+    words = ["--logic-hashes", hashes]
+    for name, folder in libraries:
+        words += ["--logic", f"{name}={folder}"]
+    return words
+
+
+def interface(name, root, below, library):
+    words = [RATTLE, "interface", "--crate-name", name, "--output", OUT / f"{name}.rti",
+             "--codegen-output", OUT / f"{name}.rtc"]
+    if library:
+        words += ["--library-crates", ",".join([*below, name])]
+    for it in below:
+        words += ["--interface", OUT / f"{it}.rti", "--codegen-interface", OUT / f"{it}.rtc"]
+    run([*words, root])
+
+
+def all_below(name):
+    """The crates of the library that this one uses, and those that they use."""
+    direct = LIBRARY_CRATES[name][0]
+    found = {it for near in direct for it in [near, *all_below(near)]}
+    return [it for it in LIBRARY_CRATES if it in found]
+
+
+def antt_files(option, folder):
+    """The files of a crate's specs/ or proofs/."""
+    return [word for file in sorted(folder.rglob("*.antt")) for word in [option, f"{file.relative_to(folder)}={file}"]]
+
+
+def contracts(name, logic, threads):
+    below, depth = LIBRARY_CRATES[name]
+    folder = LIBRARY / name
+    words = [RATTLE, "contracts", "--crate-name", name, "--library-crates", ",".join([*all_below(name), name]),
+             "--output", OUT / f"{name}.contracts", "--threads", threads, "--checked-logic", OUT / "logic", *logic]
+    if depth is not None:
+        words += ["--max-type-depth", depth]
+    for it in below:
+        words += ["--interface", OUT / f"{it}.rti", "--codegen-interface", OUT / f"{it}.rtc"]
+    for it in all_below(name):
+        words += ["--contracts", OUT / f"{it}.contracts"]
+    words += antt_files("--antt", folder / "specs")
+    impls = [folder / "proofs" / "Impls.antt", *sorted((folder / "proofs" / "Impls").glob("**/*.antt"))]
+    for file in impls:
+        if file.exists():
+            words += ["--antt", f"../{file.relative_to(folder)}={file}"]
+    run([*words, "--untracked", folder / "src" / "lib.rt"])
+
+
+def in_order(step, jobs):
+    """Runs a step for each crate of the library once it is done for those below."""
+    with ThreadPoolExecutor(jobs) as pool:
+        done = {}
+
+        def one(name):
+            for it in all_below(name):
+                done[it].result()
+            step(name)
+
+        for name in LIBRARY_CRATES:
+            done[name] = pool.submit(one, name)
+        for it in done.values():
+            it.result()
+
+
+def setup(args):
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / "logic").mkdir(exist_ok=True)
+    logic = logic_words()
+    run([RATTLE, "logic", "--crate-name", "logic", "--output", OUT / "logic", "--threads", args.jobs, *logic])
+    in_order(lambda name: interface(name, LIBRARY / name / "src" / "lib.rt", LIBRARY_CRATES[name][0], True), len(LIBRARY_CRATES))
+    in_order(lambda name: contracts(name, logic, max(1, args.jobs // 2)), len(LIBRARY_CRATES))
+
+
+def fresh(output):
+    """The path of a step's output, without what an earlier run left. AnTT trusts the cache beside it."""
+    shutil.rmtree(f"{output}.cache", ignore_errors=True)
+    output.unlink(missing_ok=True)
+    return output
+
+
+def typing(name, theorem, below, logic, options, threads):
+    """Type checks a theorem's MIR, without which a library isn't proved."""
+    words = [RATTLE, "typing", "--crate-name", name, "--output", fresh(OUT / f"{name}.typing"), "--threads", threads,
+             "--checked-logic", OUT / "logic", *logic, *options]
+    for it in below:
+        words += ["--contracts", OUT / f"{it}.contracts"]
+    run([*words, theorem])
+
+
+def library(args):
+    logic = logic_words()
+    threads = max(1, args.jobs // 2)
+
+    def one(name):
+        direct, depth = LIBRARY_CRATES[name]
+        folder = LIBRARY / name
+        theorem = fresh(OUT / f"{name}.theorem")
+        words = [RATTLE, "theorem", "--crate-name", name, "--library-crates", ",".join([*all_below(name), name]),
+                 "--output", theorem, "--threads", threads, "--checked-logic", OUT / "logic", *logic, "--sliced"]
+        if depth is not None:
+            words += ["--max-type-depth", depth]
+        for it in direct:
+            words += ["--interface", OUT / f"{it}.rti", "--codegen-interface", OUT / f"{it}.rtc"]
+        for it in [*all_below(name), name]:
+            words += ["--contracts", OUT / f"{it}.contracts"]
+        for module in LIBRARY_UNPROVED.get(name, []):
+            words += ["--unproved-module", module]
+        words += antt_files("--antt", folder / "proofs")
+        run([*words, "--untracked", folder / "src" / "lib.rt"])
+        typing(name, theorem, all_below(name), logic, ["--sliced"], threads)
+
+    names = [args.name] if args.name else sorted(LIBRARY_CRATES, key=lambda it: it not in ("core", "std"))
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(one, names))
+
+
+def proof_words(name, logic, threads):
+    """What each step about a crate of ours reads: the logic, and the contracts of what the crate uses."""
+    below = OURS[name][0] if name in OURS else PROVED
+    words = ["--threads", threads, "--checked-logic", OUT / "logic", *logic]
+    for it in ["core", "os", "std", *below]:
+        words += ["--interface", OUT / f"{it}.rti", "--codegen-interface", OUT / f"{it}.rtc"]
+    for it in [*LIBRARY_CRATES, *below]:
+        words += ["--contracts", OUT / f"{it}.contracts"]
+    return words
+
+
+def own_contracts(name, logic, threads):
+    """Writes what the crates above this one read of it."""
+    folder = HERE / "crates" / name
+    interface(name, folder / "src" / "lib.rt", ["core", "os", "std", *OURS[name][0]], False)
+    run([RATTLE, "contracts", "--crate-name", name, "--library-crates", ",".join(LIBRARY_CRATES),
+         "--output", fresh(OUT / f"{name}.contracts"), *proof_words(name, logic, threads),
+         *antt_files("--antt", folder / "specs"), "--untracked", folder / "src" / "lib.rt"])
+
+
+def prove(args):
+    is_trial = args.step == "trial"
+    logic = logic_words()
+    crates, only = PROVED, args.name
+    if only in PROVED:
+        crates, only = [only], None
+    for name in crates:
+        folder = HERE / "crates" / name
+        for it in OURS[name][0]:
+            own_contracts(it, logic, args.jobs)
+        theorem = OUT / f"{name}.trial" if is_trial else fresh(OUT / f"{name}.theorem")
+        words = [RATTLE, "theorem", "--crate-name", name, "--output", theorem, *proof_words(name, logic, args.jobs)]
+        if is_trial:
+            words += ["--trial"]
+            if only:
+                words += ["--only", only]
+        words += antt_files("--spec", folder / "specs") + antt_files("--antt", folder / "proofs")
+        run([*words, "--untracked", folder / "src" / "lib.rt"])
+        if not is_trial:
+            typing(name, theorem, [*LIBRARY_CRATES, *OURS[name][0]], logic, [], args.jobs)
+
+
+def verdict(args):
+    """Proves a whole program that calls the checkers, so that no contract below it is only assumed."""
+    logic = logic_words()
+    program = HERE / "tests" / "verified"
+    linked = []
+    for name in PROVED:
+        own_contracts(name, logic, args.jobs)
+    for name in PROVED:
+        # The linker needs a theorem of the checker made from the contracts that the program reads.
+        folder = HERE / "crates" / name
+        linked.append(fresh(OUT / f"{name}.linked"))
+        run([RATTLE, "theorem", "--crate-name", name, "--output", linked[-1], *proof_words(name, logic, args.jobs),
+             "--contracts", OUT / f"{name}.contracts", *antt_files("--antt", folder / "proofs"),
+             "--untracked", folder / "src" / "lib.rt"])
+    theorem = fresh(OUT / "verified.theorem")
+    run([RATTLE, "theorem", "--crate-name", "verified", "--output", theorem, *proof_words("verified", logic, args.jobs),
+         *antt_files("--antt", program / "proofs"), "--untracked", program / "src" / "main.rt"])
+    output = fresh(OUT / "verified")
+    run([RATTLE, "verdict", "--crate-name", "verified", "--output", output, "--threads", args.jobs,
+         "--checked-logic", OUT / "logic", *logic, *[OUT / f"{it}.theorem" for it in LIBRARY_CRATES], *linked, theorem])
+    status = subprocess.run([output]).returncode
+    print(f"{output.relative_to(HERE)} exited with {status}")
+    sys.exit(status)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("step", choices=["build", "setup", "trial", "prove", "library", "verdict"])
+    parser.add_argument("name", nargs="?")
+    parser.add_argument("-j", "--jobs", type=int, default=6)
+    parser.add_argument("--quick", action="store_true", help="build without -O3")
+    args = parser.parse_args()
+    if not RATTLE.exists():
+        sys.exit(f"{RATTLE} is missing, so run toolchain/bootstrap.sh first")
+    {"build": build, "setup": setup, "trial": prove, "prove": prove, "library": library, "verdict": verdict}[args.step](args)
+
+
+if __name__ == "__main__":
+    main()

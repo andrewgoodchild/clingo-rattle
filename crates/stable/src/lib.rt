@@ -1,0 +1,174 @@
+//! Ground programs, and a check that a set of atoms is one of their stable models.
+//!
+//! This crate is the whole of what a reader has to trust about an answer: its contract is `check`'s,
+//! and `specs/Lib.antt` says what `Stable` means. The parser, the grounder and the search only propose.
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// `lower { atoms } upper`. An atom that is listed twice counts twice.
+#[derive(Drop)]
+pub struct Choice {
+    pub atoms: Vec<usize>,
+    pub lower: usize,
+    pub upper: usize,
+}
+
+#[derive(Drop)]
+pub enum Head {
+    Constraint,
+    Atom(usize),
+    /// The model picks among these.
+    Among(Choice),
+}
+
+/// `head :- pos, not neg.` An atom is its place in a model.
+#[derive(Drop)]
+pub struct Rule {
+    pub head: Head,
+    pub pos: Vec<usize>,
+    pub neg: Vec<usize>,
+}
+
+/// Whether the set has this atom. It has none that is out of its range.
+pub fn has(set: &[bool], atom: usize) -> bool
+    ensures { result ≡ specs.has set.now atom }
+{
+    if atom < set.len() { set[atom] } else { false }
+}
+
+fn has_all(set: &[bool], atoms: &[usize]) -> bool
+    ensures { result ≡ specs.has_all set.now atoms.now }
+{
+    for &atom in atoms {
+        if !has(set, atom) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_none(set: &[bool], atoms: &[usize]) -> bool
+    ensures { result ≡ specs.has_none set.now atoms.now }
+{
+    for &atom in atoms {
+        if has(set, atom) {
+            return false;
+        }
+    }
+    true
+}
+
+/// How many of these atoms the set has.
+fn count(set: &[bool], atoms: &[usize]) -> usize
+    ensures { result ≡ specs.count set.now atoms.now }
+{
+    let mut total = 0;
+    for &atom in atoms {
+        if has(set, atom) {
+            total += 1;
+        }
+    }
+    total
+}
+
+/// Whether the rule's body holds in the model.
+fn applies(rule: &Rule, model: &[bool]) -> bool
+    ensures { result ≡ specs.applies model.now rule.now }
+{
+    has_all(model, &rule.pos) && has_none(model, &rule.neg)
+}
+
+fn head_holds(head: &Head, model: &[bool]) -> bool
+    ensures { result ≡ specs.head_holds model.now head.now }
+{
+    match head {
+        Head::Constraint => false,
+        Head::Atom(atom) => has(model, *atom),
+        Head::Among(choice) => {
+            let total = count(model, &choice.atoms);
+            choice.lower <= total && total <= choice.upper
+        }
+    }
+}
+
+fn satisfies(rules: &[Rule], model: &[bool]) -> bool
+    ensures { result ≡ specs.satisfies model.now rules.now }
+{
+    for rule in rules {
+        if applies(rule, model) && !head_holds(&rule.head, model) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Adds an atom to those that are derived, if it is in range.
+fn add(derived: &mut [bool], atom: usize)
+    ensures { (X : ℕ → Bool) → X atom ≡ true → specs.Within derived.old X → specs.Within derived.new X }
+{
+    if atom < derived.len() {
+        derived[atom] = true;
+    }
+}
+
+/// Adds those of these atoms that the model has.
+fn add_chosen(derived: &mut [bool], atoms: &[usize], model: &[bool])
+    ensures { (X : ℕ → Bool) → specs.Chosen model.now X atoms.now → specs.Within derived.old X → specs.Within derived.new X }
+{
+    for &atom in atoms {
+        if has(model, atom) {
+            add(derived, atom);
+        }
+    }
+}
+
+/// Applies one rule to what is derived. It has to apply already.
+fn derive(rule: &Rule, model: &[bool], derived: &mut [bool]) -> bool
+    ensures { result ≡ true → (X : ℕ → Bool) → specs.Closed_under model.now X rule.now → specs.Within derived.old X → specs.Within derived.new X }
+{
+    if !has_all(derived, &rule.pos) || !has_none(model, &rule.neg) {
+        return false;
+    }
+    match &rule.head {
+        Head::Constraint => {}
+        Head::Atom(atom) => add(derived, *atom),
+        Head::Among(choice) => add_chosen(derived, &choice.atoms, model),
+    }
+    true
+}
+
+/// Whether these rules, in this order, derive each atom of the model.
+fn is_founded(rules: &[Rule], model: &[bool], order: &[usize]) -> bool
+    ensures { result ≡ true → specs.Founded rules.now model.now }
+{
+    let mut derived = vec![false; model.len()];
+    for &index in order {
+        if index >= rules.len() || !derive(&rules[index], model, &mut derived) {
+            return false;
+        }
+    }
+    is_within(model, &derived)
+}
+
+/// Whether the second set has all that the first has.
+fn is_within(a: &[bool], b: &[bool]) -> bool
+    ensures { result ≡ true → specs.Within a.now (specs.has b.now) }
+{
+    let mut atom = 0;
+    while atom < a.len() {
+        if a[atom] && !has(b, atom) {
+            return false;
+        }
+        atom += 1;
+    }
+    true
+}
+
+/// Whether the model is stable. `order` has rules that derive its atoms, each from those before.
+/// If this says no, the model may still be stable, and the order wrong.
+pub fn check(rules: &[Rule], model: &[bool], order: &[usize]) -> bool
+    ensures { result ≡ true → specs.Stable rules.now model.now }
+{
+    satisfies(rules, model) && is_founded(rules, model, order)
+}

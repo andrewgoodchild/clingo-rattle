@@ -1,0 +1,80 @@
+-- What it means for a set of atoms to be a stable model of a ground program.
+--
+-- This file and the contract of `check` are all that a reader has to trust about an answer.
+-- An atom is a number, and a model is the list that says for each whether it is true.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.stable.types use Among, Atom, Constraint, Head, Rule
+from native.Bool use leb
+from native.List use get_elem?, get_or
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub has : List Bool → ℕ → Bool
+has set atom = get_or set atom false
+
+abbrev pub all_in : (ℕ → Bool) → List ℕ → Bool
+all_in X [] = true
+all_in X (atom ∷ rest) = X atom && all_in X rest
+
+abbrev pub has_all : List Bool → List ℕ → Bool
+has_all set = all_in (has set)
+
+abbrev pub has_none : List Bool → List ℕ → Bool
+has_none set [] = true
+has_none set (atom ∷ rest) = not (has set atom) && has_none set rest
+
+abbrev pub count : List Bool → List ℕ → ℕ
+count set [] = 0
+count set (atom ∷ rest) = one_if (has set atom) (count set rest)
+  where
+    one_if : Bool → ℕ → ℕ
+    one_if true n = suc n
+    one_if false n = n
+
+-- A model has to satisfy each rule: if its body holds, so does its head.
+
+abbrev pub applies : List Bool → Rule → Bool
+applies model rule = has_all model rule.pos && has_none model rule.neg
+
+abbrev pub head_holds : List Bool → Head → Bool
+head_holds model Constraint = false
+head_holds model (Atom atom) = has model atom
+head_holds model (Among choice) =
+    leb choice.lower (count model choice.atoms) && leb (count model choice.atoms) choice.upper
+
+abbrev pub satisfies : List Bool → List Rule → Bool
+satisfies model [] = true
+satisfies model (rule ∷ rest) =
+    (not (applies model rule) || head_holds model rule.head) && satisfies model rest
+
+-- Its atoms also have to be derived. `X` is closed under the rules if it has all that they derive from it, where
+-- `not` is read in the model, and a choice derives those of its atoms that the model picks.
+
+abbrev pub Chosen : (model : List Bool) (X : ℕ → Bool) → List ℕ → Type 0
+Chosen model X [] = Unit {0}
+Chosen model X (atom ∷ rest) = (has model atom ≡ true → X atom ≡ true) × Chosen model X rest
+
+abbrev pub Has_head : (model : List Bool) (X : ℕ → Bool) → Head → Type 0
+Has_head model X Constraint = Unit {0}
+Has_head model X (Atom atom) = X atom ≡ true
+Has_head model X (Among choice) = Chosen model X choice.atoms
+
+abbrev pub Closed_under : (model : List Bool) (X : ℕ → Bool) → Rule → Type 0
+Closed_under model X rule =
+    all_in X rule.pos ≡ true → has_none model rule.neg ≡ true → Has_head model X rule.head
+
+abbrev pub Closed : (rules : List Rule) (model : List Bool) (X : ℕ → Bool) → Type 0
+Closed rules model X = (i : ℕ) (rule : Rule) → get_elem? rules i ≡ some rule → Closed_under model X rule
+
+abbrev pub Within : List Bool → (ℕ → Bool) → Type 0
+Within set X = (atom : ℕ) → has set atom ≡ true → X atom ≡ true
+
+-- Every closed set has all of the model's atoms. So the model has none that only support each other.
+abbrev pub Founded : (rules : List Rule) (model : List Bool) → Type 0
+Founded rules model = (X : ℕ → Bool) → Closed rules model X → Within model X
+
+abbrev pub Stable : (rules : List Rule) (model : List Bool) → Type 0
+Stable rules model = (satisfies model rules ≡ true) × Founded rules model

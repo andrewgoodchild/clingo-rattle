@@ -1,0 +1,6 @@
+build/
+toolchain/rattle/
+toolchain/bootstrap.log
+__pycache__/
+lean/.lake/
+venv/

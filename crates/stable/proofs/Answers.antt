@@ -1,0 +1,79 @@
+-- The goals that the default tactic leaves. `known` has what the code has found out on the way to each.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Answers {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+use Rattle.stable.crate.needs {𝓁} as goal
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.stable.crate.proofs.Sets use
+    count_most, gives_head, none_within, set_within, within_all, within_next
+from Rattle.stable.specs use Has_head, Within, has
+use Rattle.stable.specs as specs
+
+from std.Bool use true
+from std.Logic use inl, inr
+from std.Path use subst, sym, ◌∙◌, ◌≡◌
+
+pub has-returns : goal.has-returns-goal
+has-returns known = grind with_elements
+
+pub count-overflow_add-total : goal.count-overflow_add-total-goal
+count-overflow_add-total known =
+    let most = count_most known.args.set.now known.args.atoms.now in
+    omega (most, known.loop-atom.invariant, known.ranges.atoms-length, known.wide_words.address_space)
+
+pub add-returns : goal.add-returns-goal
+add-returns known X has_atom within = elim known.if-atom-len.branch [
+  | inl way ↦
+      let is_inside = subst (λ it. known.args.atom < it) known.len.ensures.value way.if-atom-len.is in
+      subst (λ it. Within it X) (sym (known.end-derived ∙ way.derived-is))
+        (set_within known.args.derived.old known.args.atom X is_inside has_atom within)
+  | inr way ↦ subst (λ it. Within it X) (sym (known.end-derived ∙ way.derived-is)) within
+]
+
+pub derive-returns : goal.derive-returns-goal
+derive-returns known _ X closed within =
+    let rule = known.args.rule.now in
+    let model = known.args.model.now in
+    let old = known.args.derived.old in
+    let pos = subst (λ it. specs.has_all old it ≡ true) known.deref.ensures.value
+                (sym known.has_all.ensures.value ∙ known.if-not-has_all.is) in
+    let neg = subst (λ it. specs.has_none model it ≡ true) known.deref-else-not-has_all.ensures.value
+                (sym known.has_none.ensures.value ∙ known.if-not-has_none.is) in
+    let head = gives_head model old X rule closed within pos neg in
+    elim known.match-head.branch [
+      | inl way ↦ subst (λ it. Within it X) (sym (known.end-derived ∙ way.derived-is)) within
+      | inr (inl way) ↦
+          subst (λ it. Within it X) (sym (known.end-derived ∙ way.derived-is))
+            (way.add.ensures.value X (subst (Has_head model X) way.in-Atom.is head) within)
+      | inr (inr way) ↦
+          let chosen = subst (Has_head model X) way.in-Among.is head in
+          subst (λ it. Within it X) (sym (known.end-derived ∙ way.derived-is))
+            (way.add_chosen.ensures.value X
+              (subst (specs.Chosen model X) (sym way.deref-in-Among.ensures.value) chosen) within)
+    ]
+
+pub is_founded-loop-index-init : goal.is_founded-loop-index-init-goal
+is_founded-loop-index-init known X _ =
+    subst (λ it. Within it X) (sym known.vec!from_zero-derived.ensures.elements) (none_within known.vec!len.result X)
+
+pub is_founded-loop-index-preserved : goal.is_founded-loop-index-preserved-goal
+is_founded-loop-index-preserved known X closed =
+    let before = subst (λ it. Within it X) (sym known.deref_mut.ensures.before) (known.loop-index.invariant X closed) in
+    let rule = closed known.in-Some.field-0.now known.element-rules.value known.element-rules.is in
+    subst (λ it. Within it X) known.deref_mut.ensures.after
+      (known.derive.ensures.value known.if-not-derive.is X rule before)
+
+pub is_within-loop-atom-preserved : goal.is_within-loop-atom-preserved-goal
+is_within-loop-atom-preserved known =
+    let this : has known.args.a.now known.loop-atom.atom ≡ true → has known.args.b.now known.loop-atom.atom ≡ true =
+          λ is_in. grind with_elements in
+    subst (λ it. (atom : ℕ) → atom < it → has known.args.a.now atom ≡ true → has known.args.b.now atom ≡ true)
+      (sym known.atom.is)
+      (within_next known.args.a.now known.args.b.now known.loop-atom.atom known.loop-atom.invariant this)
+
+pub is_within-returns : goal.is_within-returns-goal
+is_within-returns known _ =
+    within_all known.args.a.now known.args.b.now known.loop-atom.atom known.loop-atom.invariant
+      (subst (λ it. it ≤ known.loop-atom.atom) known.len.ensures.value known.loop-atom-test.is)

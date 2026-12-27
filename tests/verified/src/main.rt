@@ -1,0 +1,57 @@
+//! A program that calls the checkers, for `./rattle.py verdict` to prove whole, with the library below it.
+//! It exits with 0 if `stable::check` accepts a stable model of `a :- not b. b :- not a.` and refuses one that isn't, and
+//! `minimal::check` accepts the answer of `a ; b. a :- b. b :- a.` and refuses the same one for `a ; b.`
+
+#![targets("x86_64-linux")]
+#![total]
+
+use minimal::{Clause, Either, Inference, Source, Step};
+use stable::{Head, Rule};
+
+fn steps() -> Vec<Step> {
+    let without_a = Step {
+        clause: Clause { body: vec![0], heads: vec![] },
+        inferences: vec![
+            Inference { from: Source::ByRule(1), atom: 1, is_head: true },
+            Inference { from: Source::ByGoal, atom: 1, is_head: false },
+        ],
+        clash: 1,
+    };
+    let nothing = Step {
+        clause: Clause { body: vec![], heads: vec![] },
+        inferences: vec![
+            Inference { from: Source::ByStep(0), atom: 0, is_head: false },
+            Inference { from: Source::ByEither(0), atom: 1, is_head: true },
+            Inference { from: Source::ByRule(0), atom: 0, is_head: true },
+        ],
+        clash: 0,
+    };
+    vec![without_a, nothing]
+}
+
+fn main() -> u8 {
+    let rules = [
+        Rule { head: Head::Atom(0), pos: vec![], neg: vec![1] },
+        Rule { head: Head::Atom(1), pos: vec![], neg: vec![0] },
+    ];
+    if !stable::check(&rules, &[true, false], &[0]) {
+        return 1;
+    }
+    if stable::check(&rules, &[true, true], &[0, 1]) {
+        return 2;
+    }
+
+    let eithers = [Either { heads: vec![0, 1], pos: vec![], neg: vec![] }];
+    let loops = [
+        Rule { head: Head::Atom(0), pos: vec![1], neg: vec![] },
+        Rule { head: Head::Atom(1), pos: vec![0], neg: vec![] },
+    ];
+    let steps = steps();
+    if !minimal::check(&loops, &eithers, &[true, true], &steps) {
+        return 3;
+    }
+    if minimal::check(&[], &eithers, &[true, true], &steps) {
+        return 4;
+    }
+    0
+}

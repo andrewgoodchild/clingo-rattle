@@ -1,0 +1,84 @@
+-- What it means for a set of atoms to be an answer of a ground program with disjunctions.
+--
+-- `Answer`, what it uses from `stable`'s specs, and the contract of `check` are all that a reader has to trust. The rest
+-- of this file is about the steps that `check` reads.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.minimal.types use Clause, Either, Step
+pub from Rattle.stable.specs use
+    Closed, Within, all_in, applies, count, has, has_all, has_none, head_holds, satisfies
+from Rattle.stable.types use Rule
+from native.List use get_elem?
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub any_in : (ℕ → Bool) → List ℕ → Bool
+any_in X [] = false
+any_in X (atom ∷ rest) = X atom || any_in X rest
+
+-- A model has to satisfy each disjunction: if its body holds, so does one of its heads.
+
+abbrev pub either_holds : List Bool → Either → Bool
+either_holds model either =
+    not (has_all model either.pos && has_none model either.neg) || any_in (has model) either.heads
+
+abbrev pub satisfies_eithers : List Bool → List Either → Bool
+satisfies_eithers model [] = true
+satisfies_eithers model (either ∷ rest) = either_holds model either && satisfies_eithers model rest
+
+-- `X` is closed under a disjunction if it has a head whenever it has the body, where `not` is read in the model.
+
+abbrev pub Closed_under_either : (model : List Bool) (X : ℕ → Bool) → Either → Type 0
+Closed_under_either model X either =
+    all_in X either.pos ≡ true → has_none model either.neg ≡ true → any_in X either.heads ≡ true
+
+abbrev pub Closed_eithers : (eithers : List Either) (model : List Bool) (X : ℕ → Bool) → Type 0
+Closed_eithers eithers model X =
+    (i : ℕ) (either : Either) → get_elem? eithers i ≡ some either → Closed_under_either model X either
+
+abbrev pub Inside : (ℕ → Bool) → List Bool → Type 0
+Inside X set = (atom : ℕ) → X atom ≡ true → has set atom ≡ true
+
+-- A closed set inside the model has all of the model's atoms.
+abbrev pub Minimal : (rules : List Rule) (eithers : List Either) (model : List Bool) → Type 0
+Minimal rules eithers model =
+    (X : ℕ → Bool) → Closed rules model X → Closed_eithers eithers model X → Inside X model → Within model X
+
+abbrev pub Answer : (rules : List Rule) (eithers : List Either) (model : List Bool) → Type 0
+Answer rules eithers model =
+    (satisfies model rules ≡ true) × (satisfies_eithers model eithers ≡ true) × Minimal rules eithers model
+
+-- The steps are about sets that are closed, inside the model, and lack one of its atoms.
+
+abbrev pub Smaller : (rules : List Rule) (eithers : List Either) (model : List Bool) (goal : List ℕ) (X : ℕ → Bool)
+    → Type 0
+Smaller rules eithers model goal X =
+    Closed rules model X × Closed_eithers eithers model X × Inside X model × (all_in X goal ≡ false)
+
+abbrev pub clause_holds : (X : ℕ → Bool) (body heads : List ℕ) → Bool
+clause_holds X body heads = not (all_in X body) || any_in X heads
+
+-- The clauses before this one hold.
+abbrev pub Known : (steps : List Step) (index : ℕ) (X : ℕ → Bool) → Type 0
+Known steps index X =
+    (i : ℕ) (step : Step) → i < index → get_elem? steps i ≡ some step
+      → clause_holds X step.clause.body step.clause.heads ≡ true
+
+abbrev pub lacks : (ℕ → Bool) → ℕ → Bool
+lacks X atom = not (X atom)
+
+abbrev pub Outside : List Bool → (ℕ → Bool) → Type 0
+Outside set X = Within set (lacks X)
+
+-- `X` has what is in the first set, and nothing that is in the second.
+abbrev pub Between : (there gone : List Bool) (X : ℕ → Bool) → Type 0
+Between there gone X = Within there X × Outside gone X
+
+-- `X` has all of these but perhaps the one that is skipped.
+abbrev pub Rest : (is_skipping : Bool) (skipped : ℕ) (X : ℕ → Bool) → List ℕ → Type 0
+Rest is_skipping skipped X [] = Unit {0}
+Rest is_skipping skipped X (atom ∷ rest) =
+    (((is_skipping ≡ true) × (atom ≡ skipped)) ⊎ (X atom ≡ true)) × Rest is_skipping skipped X rest

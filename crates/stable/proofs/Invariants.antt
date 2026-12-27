@@ -1,0 +1,58 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.stable.crate.given use
+    add_chosen-given, count-given, has_all-given, has_none-given, is_founded-given, is_within-given,
+    satisfies-given
+from Rattle.stable.specs use Chosen, Closed, Within, has
+use Rattle.stable.specs as specs
+from native.List use length
+from std.Bool use Bool, true
+from std.Path use ◌≡◌
+
+-- What is left gives the same answer as the whole, since a loop goes on only while that is so.
+
+abbrev pub has_all {𝓁} : has_all-given {𝓁, _}
+has_all = record {
+  loop-atom = λ now. specs.has_all now.set.now now.atom-iterator ≡ specs.has_all now.set.now now.atoms.now;
+}
+
+abbrev pub has_none {𝓁} : has_none-given {𝓁, _}
+has_none = record {
+  loop-atom = λ now. specs.has_none now.set.now now.atom-iterator ≡ specs.has_none now.set.now now.atoms.now;
+}
+
+abbrev pub count {𝓁} : count-given {𝓁, _}
+count = record {
+  loop-atom = λ now.
+      now.total + specs.count now.set.now now.atom-iterator ≡ specs.count now.set.now now.atoms.now;
+}
+
+abbrev pub satisfies {𝓁} : satisfies-given {𝓁, _}
+satisfies = record {
+  loop-rule = λ now.
+      specs.satisfies now.model.now now.rule-iterator ≡ specs.satisfies now.model.now now.rules.now;
+}
+
+-- What is derived stays within each set that is closed.
+
+abbrev pub add_chosen {𝓁} : add_chosen-given {𝓁, _}
+add_chosen = record {
+  loop-atom = λ now. (X : ℕ → Bool)
+      → Chosen now.model.now X now.atoms.now
+      → Within now.args.derived.old X
+      → Chosen now.model.now X now.atom-iterator × Within now.derived.old X;
+}
+
+abbrev pub is_founded {𝓁} : is_founded-given {𝓁, _}
+is_founded = record {
+  loop-index = λ now. (X : ℕ → Bool) → Closed now.rules.now now.model.now X → Within now.derived X;
+}
+
+abbrev pub is_within {𝓁} : is_within-given {𝓁, _}
+is_within = record {
+  loop-atom = λ now.
+      (atom : ℕ) → atom < now.atom → has now.a.now atom ≡ true → has now.b.now atom ≡ true;
+  loop-atom-measure = λ now. length now.a - now.atom;
+}

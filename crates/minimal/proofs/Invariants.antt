@@ -1,0 +1,100 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.minimal.crate.given use
+    add_all-given, atoms_of-given, count-given, follows-given, has_all-given, has_any-given, has_none-given,
+    has_rest-given, is_minimal-given, lacks_rest-given, satisfies-given, satisfies_eithers-given
+from Rattle.minimal.specs use Between, Inside, Known, Outside, Rest, Smaller, Within, all_in, any_in, has, lacks
+use Rattle.minimal.specs as specs
+from native.List use length
+from std.Bool use Bool, false, true
+from std.Path use ◌≡◌
+
+-- What is left gives the same answer as the whole, since a loop goes on only while that is so.
+
+abbrev pub has_all {𝓁} : has_all-given {𝓁, _}
+has_all = record {
+  loop-atom = λ now. specs.has_all now.set.now now.atom-iterator ≡ specs.has_all now.set.now now.atoms.now;
+}
+
+abbrev pub has_none {𝓁} : has_none-given {𝓁, _}
+has_none = record {
+  loop-atom = λ now. specs.has_none now.set.now now.atom-iterator ≡ specs.has_none now.set.now now.atoms.now;
+}
+
+abbrev pub has_any {𝓁} : has_any-given {𝓁, _}
+has_any = record {
+  loop-atom = λ now. any_in (has now.set.now) now.atom-iterator ≡ any_in (has now.set.now) now.atoms.now;
+}
+
+abbrev pub count {𝓁} : count-given {𝓁, _}
+count = record {
+  loop-atom = λ now.
+      now.total + specs.count now.set.now now.atom-iterator ≡ specs.count now.set.now now.atoms.now;
+}
+
+abbrev pub satisfies {𝓁} : satisfies-given {𝓁, _}
+satisfies = record {
+  loop-rule = λ now.
+      specs.satisfies now.model.now now.rule-iterator ≡ specs.satisfies now.model.now now.rules.now;
+}
+
+abbrev pub satisfies_eithers {𝓁} : satisfies_eithers-given {𝓁, _}
+satisfies_eithers = record {
+  loop-either = λ now.
+      specs.satisfies_eithers now.model.now now.either-iterator ≡ specs.satisfies_eithers now.model.now now.eithers.now;
+}
+
+abbrev pub atoms_of {𝓁} : atoms_of-given {𝓁, _}
+atoms_of = record {
+  loop-atom = λ now. (X : ℕ → Bool)
+      → all_in X now.out ≡ true
+      → (atom : ℕ) → atom < now.atom → has now.model.now atom ≡ true → X atom ≡ true;
+  loop-atom-measure = λ now. length now.model - now.atom;
+}
+
+abbrev pub add_all {𝓁} : add_all-given {𝓁, _}
+add_all = record {
+  loop-atom = λ now. (X : ℕ → Bool)
+      → all_in X now.atoms.now ≡ true
+      → Within now.args.set.old X
+      → (all_in X now.atom-iterator ≡ true) × Within now.set.old X;
+}
+
+abbrev pub has_rest {𝓁} : has_rest-given {𝓁, _}
+has_rest = record {
+  loop-atom = λ now. (X : ℕ → Bool)
+      → Within now.set.now X
+      → Rest now.is_skipping now.skipped X now.atom-iterator
+      → Rest now.is_skipping now.skipped X now.atoms.now;
+}
+
+abbrev pub lacks_rest {𝓁} : lacks_rest-given {𝓁, _}
+lacks_rest = record {
+  loop-atom = λ now. (X : ℕ → Bool)
+      → Inside X now.model.now
+      → Outside now.gone.now X
+      → Rest now.is_skipping now.skipped (lacks X) now.atom-iterator
+      → Rest now.is_skipping now.skipped (lacks X) now.atoms.now;
+}
+
+-- What is inferred holds for each set that lacks the step's clause.
+
+abbrev pub follows {𝓁} : follows-given {𝓁, _}
+follows = record {
+  loop-it = λ now. (X : ℕ → Bool)
+      → Smaller now.rules.now now.eithers.now now.model.now now.goal.now X
+      → Known now.steps.now now.index X
+      → all_in X now.step.now.clause.body ≡ true
+      → any_in X now.step.now.clause.heads ≡ false
+      → Between now.there now.gone X;
+}
+
+abbrev pub is_minimal {𝓁} : is_minimal-given {𝓁, _}
+is_minimal = record {
+  loop-index = λ now. (now.index ≤ length now.steps.now) × ((X : ℕ → Bool)
+      → Smaller now.rules.now now.eithers.now now.model.now now.goal X
+      → Known now.steps.now now.index X);
+  loop-index-measure = λ now. length now.steps - now.index;
+}
