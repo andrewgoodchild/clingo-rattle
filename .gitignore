@@ -1,5 +1,6 @@
 build/
 toolchain/rattle/
+toolchain/libraries/
 toolchain/bootstrap.log
 __pycache__/
 lean/.lake/

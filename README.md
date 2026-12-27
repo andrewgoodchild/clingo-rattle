@@ -9,12 +9,14 @@ $ echo '1 { p(1..3) } 1. :- p(2).' | build/clingo 0
 
 Two more checkers, written and proved in Lean 4, can confirm that the grounding is right, that no answer is missing, and that an answer is optimal.
 
-It is an experiment, and not a replacement for clingo: it only runs on Apple silicon Macs, and [some of clingo is missing](#what-clingo-has-and-this-doesnt). It isn't affiliated with Potassco, who make clingo, or with Anthropic, who make Rattle.
+It also builds `libclingo.dylib`, a library with clingo's C interface. Clingo's own program, its Python module and its Lua scripts run on that unchanged, and all of [clingo's own tests](#testing) pass.
+
+It is an experiment: it only runs on Apple silicon Macs, it is [slower than clingo on hard problems](#speed-and-memory-next-to-clingo), and [a few things are missing](#what-clingo-has-and-this-doesnt). It isn't affiliated with Potassco, who make clingo, or with Anthropic, who make Rattle.
 
 - [What is proved](#what-is-proved), and [what isn't](#what-isnt-proved)
 - [Checking the grounding](#checking-the-grounding), [that no answer is missing](#checking-that-no-answer-is-missing) and [that an answer is optimal](#checking-that-an-answer-is-optimal)
-- [What it supports](#what-it-supports), and [what clingo has and this doesn't](#what-clingo-has-and-this-doesnt)
-- [Speed and earlier work](#speed-and-earlier-work)
+- [What it supports](#what-it-supports), [the library](#the-library), and [what clingo has and this doesn't](#what-clingo-has-and-this-doesnt)
+- [Speed and earlier work](#speed-and-earlier-work), and [speed and memory next to clingo](#speed-and-memory-next-to-clingo)
 - [Building](#building) and [testing](#testing)
 
 ## What is proved
@@ -38,6 +40,7 @@ A program with disjunctions such as `a ; b :- c.` goes to `minimal::check(rules,
 - **The parser and the grounder.** The proof is about the ground program that they give. `groundcheck`, below, can check the grounder's work on one program at a time.
 - **What `#show` prints.** Only which atoms are true is checked, and not which of them, or which terms, are shown.
 - **How aggregates become rules.** The checkers in `stable` and `minimal` know no aggregates. The grounder turns each into ordinary rules over hidden atoms, which `--text` doesn't show. That `#max` is at least 3 says that some element counts whose first term is at least 3, so `#min` and `#max` become a `#count` of such elements that has to be at least 1. `--text` prints them that way, where clingo prints `3<=#max{..}`. `groundcheck` reads both, and `aggWays_spec` in [`Aggregate.lean`](lean/Grounding/Aggregate.lean) proves that they say the same, from the proof in [`Order.lean`](lean/Grounding/Order.lean) that any two terms are in order. For `N = #max{..}` each possible value has such a list, so many values make for a long text: 11 MB for 1,000 of them, whose proof takes 17 seconds to check. Only `groundcheck` with a proof from `--proof` covers this step, since it checks the answers themselves.
+- **What scripts and propagators do.** Atoms of a theory, clauses that a propagator adds and externals that a program sets are taken as they are given. The rules around them are checked as always.
 - **The program around the checker.** `rattle.py build` compiles all of the source without its proofs. The checker in it has the source that is proved, but no theorem covers the executable.
 - **The ARM64 machine code.** Rattle comes from the [`xymoxy/rattle`](https://github.com/xymoxy/rattle) fork, whose ARM64 backend is tested and not proved.
 
@@ -159,7 +162,11 @@ A choice can have any bounds, as in `1 < {a; b; c} != 3.`, and a head can also b
 
 `#show t : body.` shows the term `t` where the body holds. No proof covers that: the grounder works it out from the atoms of an answer that was checked.
 
-Rules after `#program p.` are left out until `#program base.`, as `clingo` does by itself. `#external a.` leaves `a` false unless a rule gives it, and `[true]` or `[free]` give an error. `#defined`, `#project` and `#heuristic` are read and have no effect, which is what clingo does without other options. `#edge`, `#include`, `#script`, `#theory` and `@f(..)` give an error.
+`#program`, `#include` with `<incmode>` too, `#external` with its three values, `#defined`, `#project`, `#heuristic`, `#edge` and `#theory` work as in clingo. `#script` and `@f(..)` need [the library](#the-library), since `build/clingo` by itself has no Python or Lua.
+
+Clingo's options are there as well: brave and cautious consequences, projection, all modes for costs, `--stats`, JSON and the other formats for answers, time limits, and the output as text, `aspif`, reified facts or `smodels`. `build/clingo --help` lists them. Options about how clingo searches, such as `--configuration`, are accepted and change nothing.
+
+The Lean checker doesn't cover all of that. It refuses programs with `#include`, `#theory`, `#edge` and externals that aren't false. `--proof` writes nothing for consequences and projected answers.
 
 `-p(X)` is an atom of its own, which says that `p(X)` is false. No answer has both. As in clingo, that takes a constraint `:- p(X), -p(X).` for each such predicate. The solver and the checker each add their own, `--text` and `groundcheck --show` print it, and `not_both_of_read` in [`RoundTrip.lean`](lean/Grounding/RoundTrip.lean) proves that it is enough. [`birds.lp`](tests/programs/birds.lp) is an example.
 
@@ -171,7 +178,7 @@ An aggregate can depend on the head of its own rule, as in this program, where o
 controls(X,Y) :- company(X), company(Y), X != Y, #sum+{S : owns(X,Y,S); S,Z : controls(X,Z), owns(Z,Y,S)} > 50.
 ```
 
-Such an aggregate can't hold only because of the head that it gives, so `a :- #count{1 : a} > 0.` doesn't make `a` true. With `not not` before it, it can, as in clingo. Two kinds give an error: `!=` without `not`, and a `#sum` with a negative number and without `not`. This is decided by predicate and not by atom. `groundcheck` also refuses some that the solver takes. One is a distance such as `d(Y,D) :- node(Y), D = #min{C+1 : d(X,C), edge(X,Y)}.` on a graph with a cycle, unless the rule has a limit such as `D < 10`.
+Such an aggregate can't hold only because of the head that it gives, so `a :- #count{1 : a} > 0.` doesn't make `a` true. With `not not` before it, it can, as in clingo. For `!=`, and for a `#sum` with negative numbers, the grounder writes other rules, which [Alviano, Faber and Gebser](https://arxiv.org/abs/1507.03923) found. `--proof` refuses these. `groundcheck` also refuses some that the solver takes. One is a distance such as `d(Y,D) :- node(Y), D = #min{C+1 : d(X,C), edge(X,Y)}.` on a graph with a cycle, unless the rule has a limit such as `D < 10`.
 
 Conditions in bodies, which say "all of these". This rule says that a thing can be out once all that stood on it is:
 
@@ -179,13 +186,15 @@ Conditions in bodies, which say "all of these". This rule says that a thing can 
 out(X,T) :- take(X,T); out(Y,T-1) : on(Y,X).
 ```
 
-A condition ends at `;` or `.`, and a comma continues it. What is before the `:` can depend on the head of its own rule, as `out` does here. If what is after it does, for the same atoms and not only for the same predicate, that gives an error, since the search could miss answers. `all :- p(_) : s(_).` gives an error too, and so does a pool in a condition if one of its alternatives lacks a variable. [`plan.lp`](tests/programs/plan.lp) is an example.
+A condition ends at `;` or `.`, and a comma continues it. What is before the `:` can depend on the head of its own rule, as `out` does here. What is after it can too, but then `--proof` gives an error. [`plan.lp`](tests/programs/plan.lp) is an example.
 
 `#minimize`, `#maximize` and weak constraints, with priorities. As in clingo, a weight or a priority that isn't a number costs nothing. [How fast this is](#speed-and-earlier-work) depends on the problem.
 
-Disjunctions in heads, `a ; b`, `a | b` or `a , b`, also with conditions, as in `color(X,C) : c(C) :- node(X).` Facts don't have to settle a condition, there or in a choice with bounds. An interval or a pool means "and", as in clingo, so `p(1..2) ; q.` has the answers `{p(1), p(2)}` and `{q}`. Two kinds give an error: a condition of a disjunction that depends on the disjunction's own heads, and an interval or a pool with a variable that only the condition has. `groundcheck` refuses the first kind by predicate, and not by atom, so it refuses some that the solver takes.
+Disjunctions in heads, `a ; b`, `a | b` or `a , b`, also with conditions, as in `color(X,C) : c(C) :- node(X).` Facts don't have to settle a condition, there or in a choice with bounds. An interval or a pool means "and", as in clingo, so `p(1..2) ; q.` has the answers `{p(1), p(2)}` and `{q}`. `--proof` refuses a condition that depends on the disjunction's own heads, and an interval or a pool with a variable that only the condition has.
 
 Clingo 5.8.3 itself loses answers of some of these programs, unless it is run with `--eq=0`. One is `b ; c. {c} :- not a. b ; d :- not d. a :- d. c ; d :- b. {d} :- not not b, a.` It has the answers `{b, c}` and `{a, b, d}`, by the definition and by `--eq=0`, and clingo gives only the first. So the tests use that option.
+
+Clingo also loses answers of some programs whose conditions or aggregates depend on their own heads. `tests/judge.py` compares both solvers with the definition on small random programs of that kind. This solver was right on all of the last 8,000, and clingo was wrong on about 1 in 300.
 
 In two more cases, clingo 5.8.3 contradicts itself with every option that we tried, and this solver doesn't follow it:
 
@@ -200,41 +209,44 @@ build/clingo [NUMBER] [-q] [--text] [--proof FILE] [--opt-mode=optN] [-c NAME=TE
 
 `NUMBER` is how many models to print, 1 by default, and 0 for all. If models have costs, each one printed is better than the last, and the default is 0. The exit status is 10 if there is a model, 20 if there is none, 30 if there are some and all or the best were found, and 65 after an error.
 
+## The library
+
+`./rattle.py capi` builds `build/lib/libclingo.dylib`, with all functions of clingo's `clingo.h`: solving in steps, assumptions, changing externals, propagators, theories, observers, the backend, syntax trees, statistics, and applications with their own options. Programs that use `clingo.h` or `clingo.hh` link with it as with clingo's own.
+
+`tests/upstream.py` shows how clingo's Python module and its command with Python and Lua are built on it. After it has run, `build/upstream/clingo` runs scripts:
+
+```
+PYTHONPATH=build/upstream/py build/upstream/clingo program.lp
+```
+
+As with the command, every answer that the library gives has passed the proved checker.
+
 ## What clingo has and this doesn't
 
-Using any of these gives an error, except that `#heuristic` and `#project` are read without having any effect.
+- **Threads.** `-t 4` is accepted, but one thread does all of the search.
+- **Choices about the search.** Configurations, optimization strategies and clingo's other options of that kind have no effect. The options `--lemma-in`, `--lemma-out`, `--hcc-out` and `--compute` give an error. `--mode=clasp` only reads `aspif`, and no DIMACS or OPB.
+- **Preprocessing** such as clingo's `--eq` and `--sat-prepro`.
+- **Some wording.** An error in a program is found at the same place, but the text can differ. Clingo prints the unsafe rule in its internal form, and this only names the variables.
+- **Clingo's C++ classes** behind the C interface, such as `libgringo` and `libclasp`. Programs that link with these directly need the original.
+- **Platforms** other than macOS on Apple silicon.
 
-**In the language**
+### Speed and memory next to clingo
 
-- Scripts in Python or Lua, and `@f(..)`.
-- Theories, `#theory` and `&atom{..}`, which clingo-dl and clingcon build on.
-- `#include`, `#edge`, and `#external` with `[true]` or `[free]`.
-- Aggregates with `!=` or with a `#sum` of negative numbers, and conditions, if they depend on the head of their own rule. The search has no loop check for these yet.
-- `a(_) : c`, and an interval or a pool in a disjunction with a variable that only its condition has.
+Seconds of CPU time and memory at the peak, the best of three runs on a busy computer, without `--proof`:
 
-**In use**
-
-- The API for Python, C and other languages, and with it solving in steps, assumptions, propagators and changing externals.
-- Brave and cautious consequences, `--project`, and `--opt-mode=enum` and `ignore`.
-- Heuristics: `#heuristic` is read, but there is no `--heuristic=Domain` to use it.
-- Threads, time limits, `--stats`, `--help`, JSON output, and the choice of a configuration or of an optimization strategy.
-- The `aspif` format, both to read and to write.
-- Platforms other than macOS on Apple silicon.
-
-**In speed**
-
-Seconds of CPU time and memory at the peak, for one run of each on a busy computer, without `--proof`. About 0.04 seconds and 20 MB of clingo's are Python's, since this is the version from `pip`.
-
-| Problem | This | clingo 5.8.3 |
+| Problem | This | clingo 5.8 |
 |---|---|---|
-| Hamiltonian cycle, 300 nodes and 900 edges | 0.02 s, 15 MB | 0.06 s, 26 MB |
-| Towers of Hanoi, 5 disks in 31 steps | 0.09 s, 13 MB | 0.07 s, 23 MB |
-| 3 colours for 500 nodes and 1,130 edges | 0.57 s, 13 MB | 0.17 s, 25 MB |
-| 60 queens | 1.25 s, 217 MB | 0.73 s, 59 MB |
-| Reachability among 400 nodes | 0.60 s, 177 MB | 0.30 s, 55 MB |
-| 10 pigeons in 9 holes | 13.1 s, 20 MB | 0.82 s, 25 MB |
+| Hamiltonian cycle, 300 nodes and 900 edges | 0.01 s, 6 MB | 0.00 s, 6 MB |
+| Towers of Hanoi, 5 disks in 31 steps | 0.03 s, 7 MB | 0.01 s, 6 MB |
+| 3 colours for 500 nodes and 1,130 edges | 0.32 s, 12 MB | 0.01 s, 6 MB |
+| 60 queens | 0.09 s, 31 MB | 0.02 s, 9 MB |
+| Reachability among 400 nodes, only grounding | 0.14 s, 67 MB | 0.11 s, 25 MB |
+| 400,000 pairs, only grounding | 0.18 s, 155 MB | 0.19 s, 60 MB |
+| Sokoban, all plans that cost least | 2.2 s, 25 MB | 0.6 s, 11 MB |
+| 10 pigeons in 9 holes | 9.1 s, 25 MB | 0.65 s, 6 MB |
+| `conformant3` of clingo's tests | about 25 s | about 10 s |
 
-So large groundings take about three times the memory, and hard proofs that there is no answer can take much longer. For costs, see [the table above](#speed-and-earlier-work). Nothing larger, such as the problems of the ASP competitions, was tried. The search has no preprocessing such as clingo's `--eq` and `--sat-prepro`.
+So groundings take up to three times the memory, and hard searches 3 to 30 times as long. Part of that is the compiler: the same source takes about half the time with `rustc`. Nothing larger, such as the problems of the ASP competitions, was tried.
 
 ## Building
 
@@ -245,11 +257,15 @@ git clone https://github.com/xymoxy/rattle toolchain/rattle
 git -C toolchain/rattle checkout a841c50c11ee0b7308b79d8dcfe4cc46de33b1bd
 toolchain/bootstrap.sh       # builds the compiler from source, which can take hours
 ./rattle.py build            # compiles build/clingo
+toolchain/libraries.sh       # makes a second compiler that optimizes libraries, in about half a minute
+./rattle.py capi             # compiles build/lib/libclingo.dylib with it, or slower code with the usual one
 ./rattle.py setup            # checks the logic and the library's contracts, once per compiler
 ./rattle.py prove            # proves crates/stable and crates/minimal
 ./rattle.py library          # proves Rattle's library, in a few minutes and about 7 GB of disk
 ./rattle.py verdict          # links these proofs for tests/verified, and runs it
 ```
+
+Rattle's compiler doesn't optimize libraries yet. [`libraries.patch`](toolchain/libraries.patch) is one line that lets it, and only the library is built that way. No proof depends on it.
 
 The Lean checker needs [elan](https://github.com/leanprover/elan), which fetches the right version of Lean: `cd lean && lake build`.
 
@@ -270,6 +286,12 @@ This gives random programs, and those in `tests/programs`, to both solvers, and 
 
 `venv/bin/python tests/proof.py build/clingo` has the Lean checker read our proofs for random programs, and compares the answers that it confirms with official clingo's. It also adds constraints until no answer is left. It tries damaged and forged proofs too, and fails if one is accepted with other answers than clingo's.
 
+`tests/upstream.py CLINGO_SOURCE --lua LUA_SOURCE` builds clingo's own program, Python module and C++ tests on our library, and runs clingo's own tests: 114 programs for the command, the 10 modules of Python tests, and the C++ tests of the library. All pass. The slowest, `lua/conformant3`, takes about 25 seconds. Clingo's examples were compared by hand, and give the same results, except that one was too slow for both after four minutes. Those that need a window or a network weren't tried.
+
+`tests/features.py CLINGO` compares both on a list of small programs, one or more for each part of the language, and `--messages` shows where only the wording of a message differs.
+
+`tests/judge.py` needs no other solver. It works out the answers of small random programs by the definition, for aggregates and conditions in loops.
+
 ## Crates
 
 | Crate | What it does |
@@ -279,7 +301,10 @@ This gives random programs, and those in `tests/programs`, to both solvers, and 
 | `search` | Finds models by conflict-driven clause learning, with loop checks and two ways to the least cost, and writes proofs that it missed none |
 | `stable` | Checks a model, and has the proof |
 | `minimal` | Checks a model of a program with disjunctions, and has the proof |
+| `tables` | Compact tables and lists that others use |
+| `engine` | Puts these together: files, options, solving in steps, and all formats |
 | `cli` | The command |
+| `capi` | The library with clingo's C interface. A small part is in C, since Rattle can't call function pointers |
 
 ## License
 

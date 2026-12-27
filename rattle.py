@@ -2,6 +2,7 @@
 """Builds and proves this project with the compiler that toolchain/bootstrap.sh makes.
 
     ./rattle.py build           compile build/clingo; no theorem covers this step
+    ./rattle.py capi            compile build/lib/libclingo.dylib, which has clingo's C interface
     ./rattle.py setup           check the logic and the library's contracts, once per compiler
     ./rattle.py trial [NAME]    check the proofs of our crates, or of one, or of functions; lists open goals
     ./rattle.py prove [NAME]    check them from an empty cache, and write build/proofs/NAME.theorem
@@ -12,6 +13,8 @@ It passes the steps what Bazel's rules in toolchain/rattle/rattle/bazel would.
 """
 
 import argparse
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,7 +24,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TOOLCHAIN = HERE / "toolchain" / "rattle"
-RATTLE = TOOLCHAIN / "build" / "rattle"
+RATTLE = Path(os.environ.get("RATTLE", TOOLCHAIN / "build" / "rattle"))
 LIBRARY = TOOLCHAIN / "rattle" / "library"
 OUT = HERE / "build" / "proofs"
 
@@ -48,9 +51,11 @@ OURS = {
     "stable": ([], "lib.rt"),
     "minimal": (["stable"], "lib.rt"),
     "text": ([], "lib.rs"),
-    "grounder": (["stable", "minimal", "text"], "lib.rs"),
-    "search": (["stable", "minimal"], "lib.rs"),
-    "cli": (["stable", "minimal", "text", "grounder", "search"], "main.rs"),
+    "tables": ([], "lib.rs"),
+    "grounder": (["stable", "minimal", "text", "tables"], "lib.rs"),
+    "search": (["stable", "minimal", "tables"], "lib.rs"),
+    "engine": (["stable", "minimal", "text", "tables", "grounder", "search"], "lib.rs"),
+    "cli": (["engine"], "main.rs"),
 }
 # Those of ours that are proved, each after those that it uses.
 PROVED = ["stable", "minimal"]
@@ -74,6 +79,58 @@ def build(args):
     options = [] if args.quick else ["-O3"]
     run([RATTLE, "build", "--unproved", "--target", "arm64-macos", "--crate-name", "cli", "--output", output,
          "--threads", args.jobs, "--library-crates", ",".join(names), *options, *crates])
+
+
+def write_roots(folder):
+    """Writes a function that seems to call all that the library exports. The optimizer drops what nothing leads to."""
+    calls = []
+    for file in sorted(folder.glob("*.rs")):
+        for name, given in re.findall(r'^pub (?:unsafe )?extern "C" fn (\w+)\(([^)]*)\)', file.read_text(), re.M):
+            count = len([it for it in given.split(",") if it.strip()])
+            place = "" if file.stem == "lib" else f"{file.stem}::"
+            calls.append(f"        crate::{place}{name}({', '.join(['zeroed()'] * count)});")
+        for size, give in re.findall(r"^text!\((\w+), (\w+),", file.read_text(), re.M):
+            calls += [f"        crate::{file.stem}::{size}({', '.join(['zeroed()'] * 3)});", f"        crate::{file.stem}::{give}({', '.join(['zeroed()'] * 4)});"]
+    text = "//! Written by `rattle.py capi`.\n\nuse std::mem::zeroed;\n\n"
+    text += "/// Never called. It leads to all that the library exports, since the optimizer drops all else.\n"
+    text += "pub fn all() {\n    unsafe {\n" + "\n".join(calls) + "\n    }\n}\n"
+    file = folder / "roots.rs"
+    if not file.exists() or file.read_text() != text:
+        file.write_text(text)
+
+
+def library_compiler():
+    """The compiler that toolchain/libraries.sh makes, if it is there. The usual one leaves `-O3` out for libraries."""
+    patched = HERE / "toolchain" / "libraries" / "build" / "stage5" / "rattle"
+    if "RATTLE" in os.environ or patched.exists():
+        return RATTLE if "RATTLE" in os.environ else patched
+    print("The library won't be optimized. Run toolchain/libraries.sh once to change that.", flush=True)
+    return RATTLE
+
+
+def capi(args):
+    folder = HERE / "crates" / "capi"
+    write_roots(folder / "src")
+    out = HERE / "build" / "lib"
+    out.mkdir(parents=True, exist_ok=True)
+    glue, inner, outer = (out / f"lib{it}.dylib" for it in ["clingo_glue", "clingo_rattle", "clingo"])
+    cc = ["clang", "-O2", "-Wall", "-dynamiclib"]
+    subprocess.run([*cc, "-install_name", f"@rpath/{glue.name}", "-o", glue, folder / "c" / "glue.c"], check=True)
+    names = list(LIBRARY_CRATES)
+    crates = [",".join([f"{name}={LIBRARY / name}/src/lib.rt", *below]) for name, (below, _) in LIBRARY_CRATES.items()]
+    crates.append(f"system={folder}/system.rt,core")
+    for name, (below, root) in OURS.items():
+        if name != "cli":
+            crates.append(",".join([f"{name}={HERE}/crates/{name}/src/{root}", "core", "os", "std", *below]))
+    below = [name for name in OURS if name != "cli"]
+    crates.append(",".join([f"capi={folder}/src/lib.rs", "core", "os", "std", "system", *below]))
+    options = [] if args.quick else ["-O3"]
+    run([RATTLE if args.quick else library_compiler(), "build", "--unproved", "--target", "arm64-macos", "--crate-type", "cdylib", "--crate-name", "capi",
+         "--output", inner, "--threads", args.jobs, "--image", glue, "--library-crates", ",".join(names), *options, *crates])
+    stub = folder / "c" / "stub.c"
+    if stub.exists():
+        subprocess.run([*cc, "-install_name", f"@rpath/{outer.name}", "-Wl,-rpath,@loader_path",
+                        f"-Wl,-reexport_library,{inner}", f"-Wl,-reexport_library,{glue}", "-o", outer, stub], check=True)
 
 
 def logic_words():
@@ -271,14 +328,14 @@ def verdict(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("step", choices=["build", "setup", "trial", "prove", "library", "verdict"])
+    parser.add_argument("step", choices=["build", "capi", "setup", "trial", "prove", "library", "verdict"])
     parser.add_argument("name", nargs="?")
     parser.add_argument("-j", "--jobs", type=int, default=6)
     parser.add_argument("--quick", action="store_true", help="build without -O3")
     args = parser.parse_args()
     if not RATTLE.exists():
         sys.exit(f"{RATTLE} is missing, so run toolchain/bootstrap.sh first")
-    {"build": build, "setup": setup, "trial": prove, "prove": prove, "library": library, "verdict": verdict}[args.step](args)
+    {"build": build, "capi": capi, "setup": setup, "trial": prove, "prove": prove, "library": library, "verdict": verdict}[args.step](args)
 
 
 if __name__ == "__main__":

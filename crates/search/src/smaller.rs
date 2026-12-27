@@ -4,7 +4,7 @@
 //! one, and if there is none, turns what that has learned into the steps that `minimal` checks.
 
 use crate::costs::Costs;
-use crate::proof::{Log, Why};
+use crate::proof::{Kinds, Log, Why};
 use crate::solver::{Lit, NONE, Solver, Value, negate};
 use crate::sums::Sums;
 use minimal::{Clause, Either, Inference, Source, Step};
@@ -148,7 +148,7 @@ pub fn find(rules: &[Rule], eithers: &[Either], model: &[bool]) -> Result<Vec<St
     }
     add(&mut solver, (Kind::Goal, 0, 0), &named, &[]);
 
-    let (costs, sums) = (Costs::new(&[]), Sums::new(&[], &[], &[]));
+    let (costs, sums) = (Costs::new(Vec::new()), Sums::new(&[], &Kinds::new([].into_iter()), &[]));
     let (mut restarts, mut until_restart) = (0, 100);
     while !solver.is_closed {
         if let Some(conflict) = solver.propagate() {
@@ -160,7 +160,9 @@ pub fn find(rules: &[Rule], eithers: &[Either], model: &[bool]) -> Result<Vec<St
                 solver.undo(0);
                 solver.forget();
             }
-        } else if !solver.decide() {
+        } else if let Some(lit) = solver.pick() {
+            solver.decide(lit);
+        } else {
             let mut inside = vec![false; model.len()];
             for atom in named.iter() {
                 inside[*atom] = solver.value(2 * var_of[*atom]) == Value::True;

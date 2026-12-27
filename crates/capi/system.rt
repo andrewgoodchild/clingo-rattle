@@ -1,0 +1,35 @@
+//! The system's `malloc` as the allocator of a shared library, which can't have thread locals for Rattle's own.
+#![allow(unproved)]
+
+use core::alloc::{AllocError, Allocator};
+use core::operations::{addr, with_addr};
+
+unsafe extern "C" {
+    unsafe fn malloc(size: usize) -> *mut u8;
+    unsafe fn calloc(count: usize, size: usize) -> *mut u8;
+    unsafe fn realloc(p: *mut u8, size: usize) -> *mut u8;
+    unsafe fn free(p: *mut u8);
+}
+
+#[derive(Clone, Copy)]
+pub struct System;
+
+unsafe impl Allocator for System {
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        unsafe {
+            if size == 0 { return Ok(with_addr(0 as *const u8, align)); }
+            let p = malloc(size);
+            if addr(p) == 0 { Err(AllocError) } else { Ok(p) }
+        }
+    }
+    unsafe fn deallocate(&self, p: *mut u8, size: usize, _align: usize) {
+        if size != 0 { unsafe { free(p) } }
+    }
+    fn allocate_zeroed(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        unsafe {
+            if size == 0 { return Ok(with_addr(0 as *const u8, align)); }
+            let p = calloc(1, size);
+            if addr(p) == 0 { Err(AllocError) } else { Ok(p) }
+        }
+    }
+}

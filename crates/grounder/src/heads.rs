@@ -25,6 +25,7 @@ impl Given {
     }
 }
 
+#[derive(Clone)]
 pub struct Disjunction {
     pub heads: Vec<Given>,
     /// For each head, the atom that says that it is there and that its condition holds.
@@ -36,6 +37,8 @@ pub struct Disjunction {
     pub pos: Vec<usize>,
     pub neg: Vec<usize>,
     pub line: usize,
+    /// The heads that its text has, if these aren't its heads. Without any, it only says what a hidden atom stands for.
+    pub shown: Option<Vec<Given>>,
 }
 
 impl Grounder {
@@ -52,7 +55,7 @@ impl Grounder {
                     _ => continue,
                 };
                 if let Some(at) = self.arguments(&parts[i].atom, local) {
-                    let atom = self.atom(parts[i].atom.pred, at);
+                    let atom = self.atom(parts[i].atom.pred, &at);
                     out.push(Given { atom, cond });
                 }
             }
@@ -78,10 +81,11 @@ impl Grounder {
 
     /// The term that looks like this atom.
     fn term(&mut self, atom: usize) -> u32 {
-        let name = self.terms[self.atoms[atom].pred].clone();
+        let name = self.preds.names[self.atoms[atom].pred()].0.clone();
         let name = self.values.name(&name);
-        let at = self.atoms[atom].at.clone();
-        self.values.add(if at.is_empty() { Value::Sym(name) } else { Value::Fun(name, at) })
+        let at = self.tables[self.atoms[atom].pred()].row(self.atoms[atom].row);
+        let value = if at.is_empty() { Value::Sym(name) } else { Value::Fun(name, at) };
+        self.values.add(value)
     }
 
     /// Writes a choice with bounds, for one binding of its body's variables.
@@ -217,7 +221,7 @@ impl Grounder {
                     needs.push(all);
                 }
                 let some = if heads.iter().any(|it| it.is_plain()) { None } else { self.some(&heads) };
-                self.eithers.push(Disjunction { heads, whole, needs, some, pos, neg, line });
+                self.eithers.push(Disjunction { heads, whole, needs, some, pos, neg, line, shown: None });
                 return;
             }
         };

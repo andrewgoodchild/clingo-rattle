@@ -4,24 +4,30 @@
 //! depends on, in rounds: a round looks only for bindings that use an atom which the last one found.
 
 mod compile;
-mod components;
 mod heads;
 mod join;
+mod rules;
+mod theories;
 mod totals;
-mod values;
+pub mod values;
 mod write;
 
-use compile::{Compiled, Compiler, Cond, Constants, Pattern, Preds, Target};
+pub use compile::Topic;
+use compile::{Compiled, Compiler, Cond, Constants, Expr, Pattern, Preds, Target};
+use rules::Rules;
 use join::{Join, Part, Plan, Step, Table, UNBOUND, eval, plan, plan_left};
 pub use heads::{Disjunction, Given};
 use heads::whole_rules;
 use minimal::Either;
 use stable::{Choice, Head, Rule};
+use std::cell::RefCell;
+use tables::components;
 use std::collections::{HashMap, HashSet};
-use text::{COST, Program, SHOW};
+use text::{Block, COST, Program, Term};
+pub use theories::{GroundElement, GroundTheoryAtom, Theory, TheoryValue};
 pub use totals::Hidden;
 use totals::{Asked, Extreme, Mode, Phase, Seen, Sum, Wish, extend, next_total};
-use values::Values;
+use values::{Value, Values};
 
 pub struct Ground {
     pub rules: Vec<Rule>,
@@ -50,38 +56,91 @@ pub struct Ground {
 }
 
 struct Atom {
-    pred: usize,
-    at: Vec<u32>,
+    pred: u32,
+    /// Where its arguments are in the table of its predicate, or the place of a theory's atom, or that of what a hidden
+    /// atom stands for.
+    row: u32,
     /// Some rule may derive it.
     is_possible: bool,
     is_fact: bool,
-    hidden: Hidden,
+    /// It was there before the program parts that are grounded now.
+    is_old: bool,
+    /// It is there without a rule.
+    is_external: bool,
 }
 
 /// The predicate of hidden atoms. No program can write its name.
-const HIDDEN: usize = usize::MAX;
+const HIDDEN: usize = u32::MAX as usize;
+/// That of theory atoms, whose only argument is their place.
+const THEORY: usize = u32::MAX as usize - 1;
 
-struct Grounder {
-    values: Values,
+impl Atom {
+    fn pred(&self) -> usize {
+        self.pred as usize
+    }
+}
+
+/// What `#show t : body.` and the like say, once for each binding.
+#[derive(Clone)]
+pub struct Directive {
+    pub topic: Topic,
+    /// What it is about, if that is an atom.
+    pub atom: Option<usize>,
+    pub terms: Vec<u32>,
+    pub pos: Vec<usize>,
+    pub neg: Vec<usize>,
+}
+
+/// The value of an atom that no rule gives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum External {
+    True,
+    False,
+    Free,
+    /// It is false for good.
+    Released,
+}
+
+pub struct Grounder {
+    pub values: Values,
+    preds: Preds,
+    /// The predicates that some head has.
+    headed: HashSet<usize>,
     /// Which predicates are for costs.
     is_cost: Vec<bool>,
     tables: Vec<Table>,
     atoms: Vec<Atom>,
-    rules: Vec<Rule>,
+    rules: Rules,
     eithers: Vec<Disjunction>,
-    /// The name of each predicate.
-    terms: Vec<String>,
+    pub theory: Theory,
+    pub directives: Vec<Directive>,
+    /// Each external atom and its value, in order.
+    pub externals: Vec<(usize, External)>,
+    /// How many rules earlier steps gave.
+    done: (usize, usize),
     /// This only looks what the rules may derive.
     is_trying: bool,
     /// For an atom, the hidden atom that is true if it is false.
-    opposite: Vec<Option<usize>>,
+    opposite: HashMap<usize, usize>,
+    /// What hidden atoms stand for. The first is for those that stand for nothing.
+    kinds: Vec<Hidden>,
     sums: Vec<Sum>,
     extremes: Vec<Extreme>,
     wishes: Vec<Wish>,
     asked: Vec<Asked>,
+    /// The new rules for those, until the old ones are gone.
+    written: Vec<(usize, totals::Body)>,
+    /// Some aggregate needed atoms for `not` of its items, which no proof covers.
+    has_false: bool,
     sum_ids: HashMap<totals::Key, usize>,
     /// While this looks which atoms are still possible, those that are.
     kept: Option<HashSet<usize>>,
+    /// Where each external atom is in `externals`.
+    external_at: HashMap<usize, usize>,
+    /// Atoms that were added by hand since the last solve call.
+    by_hand: Vec<usize>,
+    /// The heads of so many rules and disjunctions.
+    defined: RefCell<(usize, usize, HashSet<usize>)>,
 }
 
 /// How a condition on an atom stands while a rule is written.
@@ -92,20 +151,20 @@ enum Status {
 }
 
 impl Grounder {
-    fn atom(&mut self, pred: usize, at: Vec<u32>) -> usize {
-        if let Some(id) = self.tables[pred].ids.get(&at) {
-            return *id;
+    fn atom(&mut self, pred: usize, at: &[u32]) -> usize {
+        if let Some(id) = self.tables[pred].find(at) {
+            return id;
         }
         let id = self.atoms.len();
-        self.tables[pred].ids.insert(at.clone(), id);
+        let row = self.tables[pred].add(at, id);
         self.atoms.push(Atom {
-            pred,
-            at,
+            pred: pred as u32,
+            row,
             is_possible: false,
             is_fact: false,
-            hidden: Hidden::No,
+            is_old: false,
+            is_external: false,
         });
-        self.opposite.push(None);
         id
     }
 
@@ -123,10 +182,20 @@ impl Grounder {
             return;
         }
         self.atoms[id].is_possible = true;
-        let pred = self.atoms[id].pred;
-        let at = self.atoms[id].at.clone();
-        self.tables[pred].list.push(id);
-        self.tables[pred].args.push(at);
+        let pred = self.atoms[id].pred();
+        self.tables[pred].derive(self.atoms[id].row);
+    }
+
+    /// What an atom stands for if it is hidden.
+    fn kind_of(&self, id: usize) -> Hidden {
+        let it = &self.atoms[id];
+        if it.pred() == HIDDEN { self.kinds[it.row as usize] } else { Hidden::No }
+    }
+
+    /// The arguments of an atom that isn't hidden or a theory's.
+    fn args_of(&self, id: usize) -> &[u32] {
+        let it = &self.atoms[id];
+        self.tables[it.pred()].row(it.row)
     }
 
     /// The arguments, or `None` if one isn't defined.
@@ -143,9 +212,9 @@ impl Grounder {
             Some(it) => it,
             None => return Status::False,
         };
-        match self.tables[atom.pred].ids.get(&at) {
-            Some(id) if self.atoms[*id].is_fact => Status::True,
-            Some(id) if self.atoms[*id].is_possible => Status::Open(*id),
+        match self.tables[atom.pred].find(&at) {
+            Some(id) if self.atoms[id].is_fact => Status::True,
+            Some(id) if self.atoms[id].is_possible => Status::Open(id),
             _ => Status::False,
         }
     }
@@ -156,22 +225,22 @@ impl Grounder {
             None => return Status::False,
         };
         if self.tables[atom.pred].settled {
-            return match self.tables[atom.pred].ids.get(&at) {
-                Some(id) if self.atoms[*id].is_fact => Status::False,
-                Some(id) if self.atoms[*id].is_possible => Status::Open(*id),
+            return match self.tables[atom.pred].find(&at) {
+                Some(id) if self.atoms[id].is_fact => Status::False,
+                Some(id) if self.atoms[id].is_possible => Status::Open(id),
                 _ => Status::True,
             };
         }
-        let id = self.atom(atom.pred, at);
+        let id = self.atom(atom.pred, &at);
         if self.atoms[id].is_fact { Status::False } else { Status::Open(id) }
     }
 
     fn hidden(&mut self, of: usize) -> usize {
-        if let Some(it) = self.opposite[of] {
-            return it;
+        if let Some(it) = self.opposite.get(&of) {
+            return *it;
         }
         let id = self.add_hidden(Hidden::Not(of));
-        self.opposite[of] = Some(id);
+        self.opposite.insert(of, id);
         self.rules.push(Rule {
             head: Head::Atom(id),
             pos: Vec::new(),
@@ -201,7 +270,7 @@ impl Grounder {
                         Status::True => return None,
                         Status::False => {}
                         Status::Open(_) => {
-                            let of = self.atom(atom.pred, at);
+                            let of = self.atom(atom.pred, &at);
                             let hidden = self.hidden(of);
                             neg.push(hidden);
                         }
@@ -242,9 +311,66 @@ impl Grounder {
                 return Ok(());
             }
         }
+        let first = plans.len() - rule.theories.iter().map(|it| it.members.len()).sum::<usize>();
+        let mut at = first;
+        let mut theory_head = None;
+        // Whether a theory's atom holds is open until its elements are known.
+        for it in rule.theories.iter().filter(|_| !is_trying) {
+            let own = &plans[at..at + it.members.len()];
+            at += it.members.len();
+            let atom = match self.theory_atom(it, own, binding) {
+                Some(it) => it,
+                None => return Ok(()),
+            };
+            match (it.nots, atom) {
+                (None, _) => theory_head = atom,
+                (_, None) => {}
+                (Some(0), Some(atom)) => body.0.push(atom),
+                (Some(1), Some(atom)) => body.1.push(atom),
+                (_, Some(atom)) => {
+                    let hidden = self.hidden(atom);
+                    body.1.push(hidden);
+                }
+            }
+        }
         let (pos, neg) = body;
         let head = match &rule.target {
             Target::Constraint => Head::Constraint,
+            Target::Theory => match theory_head {
+                Some(it) => Head::Atom(it),
+                None => return Ok(()),
+            },
+            Target::External(atom, value) => {
+                let (at, value) = match (self.arguments(atom, binding), eval(value, binding, &mut self.values)) {
+                    (Some(at), Some(value)) => (at, value),
+                    _ => return Ok(()),
+                };
+                let mut text = String::new();
+                self.values.show(value, &mut text);
+                let value = match text.as_str() {
+                    "true" => External::True,
+                    "false" => External::False,
+                    "free" => External::Free,
+                    // Clingo leaves it out too.
+                    _ => return Ok(()),
+                };
+                let id = self.atom(atom.pred, &at);
+                self.add_external(id, value);
+                return Ok(());
+            }
+            Target::Directive(topic, atom, all) => {
+                let mut terms = Vec::new();
+                for it in all.iter() {
+                    match eval(it, binding, &mut self.values) {
+                        Some(it) => terms.push(it),
+                        None => return Ok(()),
+                    }
+                }
+                let (mut pos, atom) = (pos, atom.as_ref().and_then(|it| self.arguments(it, binding).map(|at| self.atom(it.pred, &at))));
+                pos.retain(|it| Some(*it) != atom);
+                self.directives.push(Directive { topic: *topic, atom, terms, pos, neg });
+                return Ok(());
+            }
             Target::Atom(atom) => {
                 let at = match self.arguments(atom, binding) {
                     Some(it) => it,
@@ -252,9 +378,18 @@ impl Grounder {
                 };
                 // Clingo leaves out a cost that isn't a number, too.
                 if self.is_cost[atom.pred] && self.cost(&at).is_none() {
+                    let mut text = String::new();
+                    self.values.show(at[0], &mut text);
+                    text.push('@');
+                    self.values.show(at[1], &mut text);
+                    at[2..].iter().for_each(|it| {
+                        text.push(',');
+                        self.values.show(*it, &mut text);
+                    });
+                    self.values.note(values::UNDEFINED, format!("{}: info: tuple ignored:\n  {text}\n", rule.place.text()));
                     return Ok(());
                 }
-                let id = self.atom(atom.pred, at);
+                let id = self.atom(atom.pred, &at);
                 if self.atoms[id].is_fact {
                     return Ok(());
                 }
@@ -269,7 +404,7 @@ impl Grounder {
                     Some(it) => it,
                     None => return Ok(()),
                 };
-                let id = self.atom(atom.pred, at);
+                let id = self.atom(atom.pred, &at);
                 self.derive(id);
                 Head::Among(Choice {
                     atoms: vec![id],
@@ -316,7 +451,7 @@ impl Grounder {
     fn prune(&mut self, preds: &[usize], start: (usize, usize), waiting: &[(&Compiled, &Vec<Mode>)]) -> Result<bool, String> {
         let mut had_more = false;
         loop {
-            let mut kept = HashSet::new();
+            let mut kept: HashSet<usize> = self.externals.iter().map(|it| it.0).collect();
             let can_hold = |pos: &[usize], neg: &[usize]| {
                 pos.iter().all(|it| self.atoms[*it].is_possible) && !neg.iter().any(|it| self.atoms[*it].is_fact)
             };
@@ -344,9 +479,9 @@ impl Grounder {
             let kept = self.kept.take().unwrap_or_default();
             let mut has_less = false;
             for pred in preds.iter() {
-                for id in self.tables[*pred].list.iter() {
-                    let atom = &mut self.atoms[*id];
-                    if atom.is_possible && !atom.is_fact && !kept.contains(id) {
+                for id in self.tables[*pred].atoms() {
+                    let atom = &mut self.atoms[id];
+                    if atom.is_possible && !atom.is_fact && !atom.is_old && !kept.contains(&id) {
                         atom.is_possible = false;
                         has_less = true;
                     }
@@ -366,6 +501,7 @@ impl Grounder {
         loop {
             let (rules, atoms, eithers, asked) = (self.rules.len(), self.atoms.len(), self.eithers.len(), self.asked.len());
             let (sums, extremes, wishes) = (self.sums.len(), self.extremes.len(), self.wishes.len());
+            let (theory, kinds) = (self.theory.atoms.len(), self.kinds.len());
             for (rule, modes) in waiting.iter() {
                 self.run(rule, &[], modes)?;
             }
@@ -374,19 +510,16 @@ impl Grounder {
             }
             // Only hidden atoms are new.
             self.eithers.truncate(eithers);
-            let own = self.rules.split_off(rules);
+            let own = self.rules.change(|it| it.split_off(rules));
             for rule in own {
                 if rule.pos.is_empty() && rule.neg.is_empty() && matches!(&rule.head, Head::Atom(it) if *it < atoms) {
                     self.rules.push(rule);
                 }
             }
             self.atoms.truncate(atoms);
-            self.opposite.truncate(atoms);
-            for it in self.opposite.iter_mut() {
-                if it.is_some_and(|it| it >= atoms) {
-                    *it = None;
-                }
-            }
+            self.theory.forget(theory);
+            self.kinds.truncate(kinds);
+            self.opposite.retain(|_, it| *it < atoms);
             self.sums.truncate(sums);
             for it in self.sums.iter_mut() {
                 it.forget(atoms);
@@ -416,6 +549,11 @@ impl Grounder {
             for part in all.iter() {
                 let mut local = bound.clone();
                 plans.push(plan(&part.conds, &[], &mut local, &mut self.tables, &self.values));
+            }
+        }
+        for it in rule.theories.iter() {
+            for member in it.members.iter() {
+                plans.push(plan(&member.conds, &[], &mut bound.clone(), &mut self.tables, &self.values));
             }
         }
         for table in self.tables.iter_mut() {
@@ -455,7 +593,31 @@ impl Grounder {
             binding.copy_from_slice(it);
             self.write(rule, &plans, &total_plans, modes, &binding, &mut seen)?;
         }
-        Ok(())
+        match self.values.error.take() {
+            Some(it) => Err(it),
+            None => Ok(()),
+        }
+    }
+
+    /// Makes room for what is known of each predicate.
+    fn add_tables(&mut self) {
+        while self.tables.len() < self.preds.names.len() {
+            self.is_cost.push(self.preds.names[self.tables.len()].0 == COST);
+            self.tables.push(Table::new(self.preds.names[self.tables.len()].1));
+        }
+    }
+
+    fn add_external(&mut self, id: usize, value: External) {
+        if self.atoms[id].is_external || self.atoms[id].is_fact {
+            return;
+        }
+        self.atoms[id].is_external = true;
+        // This isn't about what rules keep possible.
+        let kept = self.kept.take();
+        self.derive(id);
+        self.kept = kept;
+        self.external_at.insert(id, self.externals.len());
+        self.externals.push((id, value));
     }
 }
 
@@ -500,8 +662,27 @@ fn check_safety(rule: &Compiled, grounder: &mut Grounder) -> Result<(), String> 
             missing.append(&mut join::unsafe_vars(&rule.vars, &own, &local));
         }
     }
+    for it in rule.theories.iter() {
+        theories::mark_outer(it, &mut used);
+        for member in it.members.iter() {
+            let (mut own, mut local) = (vec![false; count], bound.clone());
+            plan(&member.conds, &[], &mut local, &mut grounder.tables, &grounder.values);
+            for it in member.tuple.iter() {
+                theories::mark(it, &mut own);
+            }
+            for it in member.conds.iter() {
+                join::mark_cond(it, &mut own);
+            }
+            missing.append(&mut join::unsafe_vars(&rule.vars, &own, &local));
+        }
+    }
     match &rule.target {
-        Target::Constraint => {}
+        Target::Constraint | Target::Theory => {}
+        Target::External(atom, value) => {
+            join::mark_pattern(atom, &mut used);
+            join::mark_vars(value, &mut used);
+        }
+        Target::Directive(_, _, all) => all.iter().for_each(|it: &Expr| join::mark_vars(it, &mut used)),
         Target::Atom(atom) | Target::Free(atom) => join::mark_pattern(atom, &mut used),
         Target::Bounded(lower, parts, upper) => {
             if let Some(it) = lower {
@@ -571,138 +752,305 @@ fn body_preds(conds: &[Cond], out: &mut Vec<usize>) {
     }
 }
 
-/// `:- p(X1), -p(X1).` for each predicate that heads give both with and without a sign.
-fn conflicts(compiled: &[Compiled], preds: &Preds) -> Vec<text::Rule> {
-    let mut heads: Vec<usize> = Vec::new();
-    for rule in compiled.iter() {
-        match &rule.target {
-            Target::Constraint => {}
-            Target::Atom(atom) | Target::Free(atom) => heads.push(atom.pred),
-            Target::Bounded(_, parts, _) | Target::Either(parts) => heads.extend(parts.iter().map(|it| it.atom.pred)),
+pub fn copied(rule: &Rule) -> Rule {
+    let head = match &rule.head {
+        Head::Constraint => Head::Constraint,
+        Head::Atom(it) => Head::Atom(*it),
+        Head::Among(it) => Head::Among(Choice { atoms: it.atoms.clone(), lower: it.lower, upper: it.upper }),
+    };
+    Rule { head, pos: rule.pos.clone(), neg: rule.neg.clone() }
+}
+
+/// The predicates that a rule's head gives.
+fn heads_of(rule: &Compiled) -> Vec<usize> {
+    match &rule.target {
+        Target::Constraint | Target::Directive(_, _, _) | Target::Theory => Vec::new(),
+        Target::Atom(atom) | Target::Free(atom) | Target::External(atom, _) => vec![atom.pred],
+        Target::Bounded(_, parts, _) | Target::Either(parts) => parts.iter().map(|it| it.atom.pred).collect(),
+    }
+}
+
+/// `:- p(X1), -p(X1).` for each predicate that heads give both with and without a sign, if one of these is new.
+fn conflicts(new: &HashSet<usize>, all: &HashSet<usize>, preds: &Preds) -> Vec<text::Rule> {
+    let names_of = |list: &HashSet<usize>| -> HashSet<(&str, usize)> { list.iter().map(|it| (preds.names[*it].0.as_str(), preds.names[*it].1)).collect() };
+    let (new, all) = (names_of(new), names_of(all));
+    let mut both: Vec<(&str, usize)> = Vec::new();
+    for it in all.iter() {
+        let sign = format!("-{}", it.0);
+        let other = (sign.as_str(), it.1);
+        if all.contains(&other) && (new.contains(it) || new.contains(&other)) {
+            both.push(*it);
         }
     }
-    let names: HashSet<(&str, usize)> = heads.iter().map(|it| (preds.names[*it].0.as_str(), preds.names[*it].1)).collect();
-    let mut both: Vec<(&str, usize)> =
-        names.iter().filter(|it| names.contains(&(format!("-{}", it.0).as_str(), it.1))).copied().collect();
     both.sort();
     let mut out = Vec::new();
     for (name, arity) in both {
-        let variables: Vec<text::Term> = (1..=arity).map(|i| text::Term::Var(format!("X{i}"))).collect();
+        let variables: Vec<Term> = (1..=arity).map(|i| Term::Var(format!("X{i}"))).collect();
         let mut body = Vec::new();
         for name in [name.to_string(), format!("-{name}")] {
-            let atom = if arity == 0 { text::Term::Sym(name) } else { text::Term::Fun(name, variables.clone()) };
+            let atom = if arity == 0 { Term::Sym(name) } else { Term::Fun(name, variables.clone()) };
             body.push(text::Literal::Atom(0, atom));
         }
-        out.push(text::Rule { line: 0, head: text::Head::Constraint, body });
+        out.push(text::Rule { line: 0, place: text::Place::default(), part: 0, head: text::Head::Constraint, body });
     }
     out
 }
 
-/// The terms that `#show t : body.` shows for an answer with these atoms.
-pub fn shown_terms(program: &Program, atoms: &[&str]) -> Result<Vec<String>, String> {
-    let mut all = Program { shown: Some(Vec::new()), constants: program.constants.clone(), ..Program::default() };
-    for it in atoms.iter() {
-        text::parse(&format!("{it}."), &mut all)?;
-    }
-    all.rules.extend(program.shows.iter().cloned());
-    let ground = ground(&all)?;
-    // All atoms are facts, so each rule's body is true or false.
-    Ok((0..ground.names.len()).filter(|it| ground.shown[*it] && ground.is_fact[*it]).map(|it| ground.names[it].clone()).collect())
+/// Grounds a program that has only its part `base` and no scripts.
+pub fn ground(program: &Program) -> Result<Ground, String> {
+    let mut grounder = Grounder::new();
+    grounder.step(program, &[("base".to_string(), Vec::new())])?;
+    Ok(grounder.ground(program))
 }
 
-pub fn ground(program: &Program) -> Result<Ground, String> {
-    let constants = Constants::new(&program.constants)?;
-    let (mut values, mut preds) = (Values::new(), Preds::new());
-    let mut compiled = Vec::new();
-    let mut compiler = Compiler::new(&mut values, &mut preds);
-    for rule in program.rules.iter() {
-        compiler.rule(rule, &constants, &mut compiled)?;
+/// The value of a term without variables.
+pub fn value(term: &Term, values: &mut Values) -> Result<u32, String> {
+    let mut preds = Preds::new();
+    let found = Compiler::new(values, &mut preds, &[]).value(term);
+    match found {
+        Some(it) => Ok(it),
+        None => Err("this isn't a term with one value".to_string()),
     }
-    for rule in conflicts(&compiled, compiler.preds).iter() {
-        compiler.rule(rule, &constants, &mut compiled)?;
+}
+
+/// What a constant of the program stands for.
+pub fn constant(program: &Program, name: &str, values: &mut Values) -> Result<Option<u32>, String> {
+    let given = Constants::new(&program.constants)?;
+    match given.values.get(name) {
+        Some(term) => value(term, values).map(Some),
+        None => Ok(None),
+    }
+}
+
+impl Grounder {
+    pub fn new() -> Grounder {
+        Grounder {
+            values: Values::new(),
+            preds: Preds::new(),
+            headed: HashSet::new(),
+            is_cost: Vec::new(),
+            tables: Vec::new(),
+            atoms: Vec::new(),
+            rules: Rules::new(),
+            eithers: Vec::new(),
+            theory: Theory::default(),
+            directives: Vec::new(),
+            externals: Vec::new(),
+            done: (0, 0),
+            is_trying: false,
+            opposite: HashMap::new(),
+            kinds: vec![Hidden::Not(usize::MAX)],
+            sums: Vec::new(),
+            extremes: Vec::new(),
+            wishes: Vec::new(),
+            asked: Vec::new(),
+            written: Vec::new(),
+            has_false: false,
+            sum_ids: HashMap::new(),
+            kept: None,
+            external_at: HashMap::new(),
+            by_hand: Vec::new(),
+            defined: RefCell::default(),
+        }
     }
 
-    let count = preds.names.len();
-    // For each predicate, those that it depends on.
-    let mut uses: Vec<Vec<usize>> = vec![Vec::new(); count];
-    // A predicate of the rule's head. The heads of one choice or disjunction are in one component.
-    let mut home: Vec<Option<usize>> = Vec::new();
-    for rule in compiled.iter() {
-        let mut heads = Vec::new();
-        let mut needs = Vec::new();
-        body_preds(&rule.body, &mut needs);
-        needs.append(&mut total_preds(rule));
-        match &rule.target {
-            Target::Constraint => {}
-            Target::Atom(atom) | Target::Free(atom) => heads.push(atom.pred),
-            Target::Bounded(_, parts, _) | Target::Either(parts) => {
-                for part in parts.iter() {
-                    heads.push(part.atom.pred);
-                    body_preds(&part.conds, &mut needs);
+    /// Grounds these parts of the program, each with values for its parameters, and adds to what is there from earlier steps.
+    pub fn step(&mut self, program: &Program, parts: &[(String, Vec<u32>)]) -> Result<(), String> {
+        self.add_parts(program, parts).map_err(|error| match error.strip_prefix("line ").and_then(|it| it.split_once(": ")) {
+            Some((line, rest)) => {
+                // The error came from a rule on this line.
+                let place = program.rules.iter().find(|it| it.line.to_string() == line).map(|it| it.place.text());
+                format!("{}: error: {rest}", place.unwrap_or_else(|| "<unknown>".to_string()))
+            }
+            None => error,
+        })
+    }
+
+    /// Notes what the program reads and nothing gives.
+    fn note_missing(&mut self, program: &Program, is_now: &[bool]) {
+        for it in program.mentions.iter().filter(|it| is_now.get(it.part).copied().unwrap_or(false)) {
+            let found = self.preds.find(&it.name, it.arity);
+            let is_there = found.is_some_and(|it| self.headed.contains(&it) || self.tables.get(it).is_some_and(|it| it.len() > 0));
+            if is_there || program.defined.iter().any(|a| a.0 == it.name && a.1 == it.arity) {
+                continue;
+            }
+            let what = if it.is_signature { "no atoms over signature occur in program" } else { "atom does not occur in any rule head" };
+            self.values.note(values::ATOM_UNDEFINED, format!("{}: info: {what}:\n  {}\n", it.place.text(), it.text));
+        }
+    }
+
+    fn add_parts(&mut self, program: &Program, parts: &[(String, Vec<u32>)]) -> Result<(), String> {
+        self.values.forget_notes();
+        let mut is_now = vec![false; program.parts.len()];
+        let mut compiled = Vec::new();
+        let given = Constants::new(&program.constants)?;
+        let mut is_done: Vec<&(String, Vec<u32>)> = Vec::new();
+        for it in parts.iter() {
+            if is_done.contains(&it) {
+                continue;
+            }
+            is_done.push(it);
+            let (name, arguments) = it;
+            let is_it = |block: &Block| block.name == *name && block.parameters.len() == arguments.len();
+            for (i, block) in program.parts.iter().enumerate() {
+                if !is_it(block) {
+                    continue;
+                }
+                is_now[i] = true;
+                let mut constants = Constants { values: given.values.clone() };
+                for (name, value) in block.parameters.iter().zip(arguments.iter()) {
+                    constants.values.insert(name.clone(), self.values.term(*value));
+                }
+                let mut compiler = Compiler::new(&mut self.values, &mut self.preds, &program.theories);
+                let mut helpers: Vec<text::Rule> = Vec::new();
+                for rule in program.rules.iter().filter(|it| it.part == i) {
+                    let Some((rule, more)) = text::without_unnamed(rule) else {
+                        compiler.rule(rule, &constants, &mut compiled)?;
+                        continue;
+                    };
+                    for it in more.iter() {
+                        if !helpers.iter().any(|a| a.head == it.head && a.body == it.body) {
+                            compiler.rule(it, &constants, &mut compiled)?;
+                            helpers.push(it.clone());
+                        }
+                    }
+                    compiler.rule(&rule, &constants, &mut compiled)?;
                 }
             }
         }
-        for i in 0..heads.len() {
-            uses[heads[i]].extend_from_slice(&needs);
-            uses[heads[i]].push(heads[(i + 1) % heads.len()]);
+        let new: HashSet<usize> = compiled.iter().flat_map(heads_of).collect();
+        self.headed.extend(new.iter().copied());
+        for rule in conflicts(&new, &self.headed, &self.preds).iter() {
+            Compiler::new(&mut self.values, &mut self.preds, &[]).rule(rule, &given, &mut compiled)?;
         }
-        home.push(heads.first().copied());
+        self.add_tables();
+        self.add_rules(&compiled)?;
+        self.note_missing(program, &is_now);
+        self.settle();
+        Ok(())
     }
 
-    let mut grounder = Grounder {
-        values,
-        is_cost: preds.names.iter().map(|it| it.0 == COST).collect(),
-        tables: Vec::new(),
-        atoms: Vec::new(),
-        rules: Vec::new(),
-        eithers: Vec::new(),
-        terms: preds.names.iter().map(|it| it.0.clone()).collect(),
-        is_trying: false,
-        opposite: Vec::new(),
-        sums: Vec::new(),
-        extremes: Vec::new(),
-        wishes: Vec::new(),
-        asked: Vec::new(),
-        sum_ids: HashMap::new(),
-        kept: None,
-    };
-    for _ in 0..count {
-        grounder.tables.push(Table::new());
-    }
-    for rule in compiled.iter() {
-        check_safety(rule, &mut grounder)?;
-    }
-    // Those plans asked for indexes that no rule may need.
-    for table in grounder.tables.iter_mut() {
-        *table = Table::new();
+    fn add_rules(&mut self, compiled: &[Compiled]) -> Result<(), String> {
+        let count = self.preds.names.len();
+        // For each predicate, those that it depends on, and those of them that aren't only under `not`.
+        let mut uses: Vec<Vec<usize>> = vec![Vec::new(); count];
+        let mut needed: Vec<Vec<usize>> = vec![Vec::new(); count];
+        // A predicate of the rule's head. The heads of one choice or disjunction are in one component.
+        let mut home: Vec<Option<usize>> = Vec::new();
+        for rule in compiled.iter() {
+            let heads = heads_of(rule);
+            let mut negative = Vec::new();
+            let mut needs = Vec::new();
+            for it in rule.body.iter() {
+                match it {
+                    Cond::Neg(1, atom) => negative.push(atom.pred),
+                    _ => body_preds(std::slice::from_ref(it), &mut needs),
+                }
+            }
+            needs.append(&mut total_preds(rule));
+            for it in theories::conditions(&rule.theories) {
+                body_preds(std::slice::from_ref(it), &mut needs);
+            }
+            if let Target::Bounded(_, parts, _) | Target::Either(parts) = &rule.target {
+                for part in parts.iter() {
+                    body_preds(&part.conds, &mut needs);
+                }
+            }
+            for i in 0..heads.len() {
+                let next = heads[(i + 1) % heads.len()];
+                needed[heads[i]].extend_from_slice(&needs);
+                needed[heads[i]].push(next);
+                uses[heads[i]].extend_from_slice(&needs);
+                uses[heads[i]].extend_from_slice(&negative);
+                uses[heads[i]].push(next);
+            }
+            home.push(heads.first().copied());
+        }
+        // This leaves indexes that no rule may need.
+        let mut tables: Vec<Table> = Vec::new();
+        tables.resize_with(count, || Table::new(0));
+        std::mem::swap(&mut self.tables, &mut tables);
+        let mut is_safe = Ok(());
+        for rule in compiled.iter() {
+            is_safe = is_safe.and_then(|_| check_safety(rule, self));
+        }
+        self.tables = tables;
+        is_safe?;
+
+        // Within a loop through `not`, some predicates can still come before others.
+        let mut components = Vec::new();
+        let mut place = vec![usize::MAX; count];
+        for all in components::find(&uses) {
+            if all.len() == 1 {
+                components.push(all);
+                continue;
+            }
+            for (i, it) in all.iter().enumerate() {
+                place[*it] = i;
+            }
+            let is_here = |it: usize| place[it] != usize::MAX;
+            let inner: Vec<Vec<usize>> =
+                all.iter().map(|it| needed[*it].iter().filter(|it| is_here(**it)).map(|it| place[*it]).collect()).collect();
+            for part in components::find(&inner) {
+                components.push(part.iter().map(|it| all[*it]).collect());
+            }
+            for it in all.iter() {
+                place[*it] = usize::MAX;
+            }
+        }
+        let mut component_of = vec![0; count];
+        for i in 0..components.len() {
+            for it in components[i].iter() {
+                component_of[*it] = i;
+            }
+        }
+        let mut rules_of: Vec<Vec<usize>> = vec![Vec::new(); components.len()];
+        let mut last = Vec::new();
+        for i in 0..compiled.len() {
+            match home[i] {
+                Some(it) => rules_of[component_of[it]].push(i),
+                None => last.push(i),
+            }
+        }
+        // What was complete in the step before gets more atoms now, and rules with `not` may come before these.
+        for i in (0..components.len()).filter(|it| !rules_of[*it].is_empty()) {
+            components[i].iter().for_each(|it| self.tables[*it].settled = false);
+        }
+        for i in 0..components.len() {
+            if !rules_of[i].is_empty() {
+                self.component(&components[i], &rules_of[i], compiled)?;
+            }
+            for pred in components[i].iter() {
+                let table = &mut self.tables[*pred];
+                table.settled = true;
+                table.is_current = false;
+                // Without rules, its atoms can come from elsewhere.
+                table.now = table.len();
+            }
+        }
+        for r in last {
+            let rule = &compiled[r];
+            self.run(rule, &[], &vec![Mode::Plain; rule.totals.len()])?;
+        }
+        self.check_asked()
     }
 
-    let components = components::find(&uses);
-    let mut component_of = vec![0; count];
-    for i in 0..components.len() {
-        for it in components[i].iter() {
-            component_of[*it] = i;
-        }
-    }
-    let mut rules_of: Vec<Vec<usize>> = vec![Vec::new(); components.len()];
-    let mut last = Vec::new();
-    for i in 0..compiled.len() {
-        match home[i] {
-            Some(it) => rules_of[component_of[it]].push(i),
-            None => last.push(i),
-        }
-    }
-
-    for i in 0..components.len() {
-        let is_here = |pred: usize| component_of[pred] == i;
-        for pred in components[i].iter() {
-            grounder.tables[*pred].is_current = true;
+    /// Grounds the rules of predicates that depend on each other.
+    fn component(&mut self, preds: &[usize], rules: &[usize], compiled: &[Compiled]) -> Result<(), String> {
+        let is_here = |pred: usize| preds.contains(&pred);
+        for pred in preds.iter() {
+            let table = &mut self.tables[*pred];
+            table.is_current = true;
+            table.settled = false;
+            // Atoms from earlier steps are new to these rules.
+            table.old = 0;
+            table.now = 0;
         }
         let mut again: Vec<(usize, Vec<bool>)> = Vec::new();
         // The rules with an aggregate or a head's condition about atoms of this component, since it isn't known yet which are possible.
         let mut waiting: Vec<(usize, Vec<Mode>)> = Vec::new();
-        let start = (grounder.rules.len(), grounder.eithers.len());
-        for r in rules_of[i].iter() {
+        let start = (self.rules.len(), self.eithers.len());
+        for r in rules.iter() {
             let rule = &compiled[*r];
             // Its heads have conditions on such atoms.
             let mut is_open = false;
@@ -713,15 +1061,14 @@ pub fn ground(program: &Program) -> Result<Ground, String> {
                 }
                 is_open = needs.iter().any(|it| is_here(*it));
             }
+            let mut read = Vec::new();
+            for it in theories::conditions(&rule.theories) {
+                body_preds(std::slice::from_ref(it), &mut read);
+            }
+            is_open = is_open || read.iter().any(|it| is_here(*it));
             let modes = modes(rule, &is_here);
             if is_open || total_preds(rule).iter().any(|it| is_here(*it)) {
-                if modes.iter().zip(rule.totals.iter()).any(|(mode, it)| *mode == Mode::Recursive && it.is_split) {
-                    return Err(format!(
-                        "line {}: an aggregate that depends on its own rule's head can't have `!=` yet",
-                        rule.line
-                    ));
-                }
-                grounder.attempt(rule, &modes)?;
+                self.attempt(rule, &modes)?;
                 waiting.push((*r, modes));
                 continue;
             }
@@ -734,16 +1081,16 @@ pub fn ground(program: &Program) -> Result<Ground, String> {
             if recursive.iter().any(|it| *it) {
                 again.push((*r, recursive));
             } else {
-                grounder.run(rule, &[], &modes)?;
+                self.run(rule, &[], &modes)?;
             }
         }
         // Each round's rules see what is there at its start.
         loop {
             let mut has_new = false;
-            for pred in components[i].iter() {
-                let table = &mut grounder.tables[*pred];
+            for pred in preds.iter() {
+                let table = &mut self.tables[*pred];
                 table.old = table.now;
-                table.now = table.list.len();
+                table.now = table.len();
                 has_new = has_new || table.now > table.old;
             }
             if !has_new {
@@ -765,131 +1112,488 @@ pub fn ground(program: &Program) -> Result<Ground, String> {
                         });
                     }
                     let rule = &compiled[*r];
-                    grounder.run(rule, &parts, &vec![Mode::Plain; rule.totals.len()])?;
+                    self.run(rule, &parts, &vec![Mode::Plain; rule.totals.len()])?;
                 }
             }
             for (r, modes) in waiting.iter() {
-                grounder.attempt(&compiled[*r], modes)?;
+                self.attempt(&compiled[*r], modes)?;
             }
         }
-        for pred in components[i].iter() {
-            grounder.tables[*pred].settled = true;
+        for pred in preds.iter() {
+            self.tables[*pred].settled = true;
         }
         if !waiting.is_empty() {
             let mut rules = Vec::new();
             for (r, modes) in waiting.iter() {
                 rules.push((&compiled[*r], modes));
             }
-            grounder.write_waiting(&components[i], start, &rules)?;
-        } else if grounder.eithers[start.1..].iter().any(|it| it.heads.iter().any(|it| it.is_plain() && grounder.atoms[it.atom].is_fact)) {
-            grounder.prune(&components[i], start, &[])?;
+            return self.write_waiting(preds, start, &rules);
         }
-        for pred in components[i].iter() {
-            grounder.tables[*pred].is_current = false;
+        if self.eithers[start.1..].iter().any(|it| it.heads.iter().any(|it| it.is_plain() && self.atoms[it.atom].is_fact)) {
+            self.prune(preds, start, &[])?;
         }
+        Ok(())
     }
-    for r in last {
-        let rule = &compiled[r];
-        grounder.run(rule, &[], &vec![Mode::Plain; rule.totals.len()])?;
-    }
-    grounder.check_asked()?;
-    Ok(finish(grounder, &preds, program))
-}
 
-/// Drops what was settled only after a rule was written, and names the atoms.
-fn finish(mut grounder: Grounder, preds: &Preds, program: &Program) -> Ground {
-    let mut rules = Vec::new();
-    let given = std::mem::take(&mut grounder.rules);
-    let atoms = &grounder.atoms;
-    for rule in given {
-        let Rule { head, mut pos, mut neg } = rule;
+    /// Drops what was settled only after a rule of this step was written.
+    fn settle(&mut self) {
+        let atoms = &self.atoms;
+        let first = self.done.0;
         // The sums' texts still have such conditions, and a proof compares these rules with them.
-        if matches!(&head, Head::Atom(it) if atoms[*it].pred == HIDDEN) {
-            rules.push(Rule { head, pos, neg });
-            continue;
-        }
-        if neg.iter().any(|it| atoms[*it].is_fact) {
-            continue;
-        }
-        pos.retain(|it| !atoms[*it].is_fact);
-        neg.retain(|it| atoms[*it].is_possible);
-        rules.push(Rule { head, pos, neg });
+        let is_kept = |rule: &Rule| matches!(&rule.head, Head::Atom(it) if atoms[*it].pred() == HIDDEN);
+        self.rules.change(|all| {
+            let mut new = all.split_off(first);
+            new.retain_mut(|rule| {
+                if is_kept(rule) {
+                    return true;
+                }
+                rule.pos.retain(|it| !atoms[*it].is_fact);
+                let can_hold = !rule.neg.iter().any(|it| atoms[*it].is_fact);
+                rule.neg.retain(|it| atoms[*it].is_possible);
+                can_hold
+            });
+            all.append(&mut new);
+        });
+        let mut at = 0;
+        let first = self.done.1;
+        self.eithers.retain_mut(|it| {
+            at += 1;
+            if at <= first {
+                return true;
+            }
+            let can_hold = !it.heads.iter().any(|it| it.is_plain() && atoms[it.atom].is_fact) && !it.neg.iter().any(|it| atoms[*it].is_fact);
+            it.pos.retain(|it| !atoms[*it].is_fact);
+            it.neg.retain(|it| atoms[*it].is_possible);
+            can_hold
+        });
+        self.done = (self.rules.len(), self.eithers.len());
+        self.atoms.iter_mut().for_each(|it| it.is_old = it.is_possible);
     }
-    let mut disjunctions = std::mem::take(&mut grounder.eithers);
-    let atoms = &grounder.atoms;
-    disjunctions.retain(|it| {
-        !it.heads.iter().any(|it| it.is_plain() && atoms[it.atom].is_fact) && !it.neg.iter().any(|it| atoms[*it].is_fact)
-    });
-    let mut eithers = Vec::new();
-    for it in disjunctions.iter_mut() {
-        it.pos.retain(|it| !atoms[*it].is_fact);
-        it.neg.retain(|it| atoms[*it].is_possible);
-        eithers.push(Either { heads: it.whole.clone(), pos: it.pos.clone(), neg: it.neg.clone() });
-    }
-    let mut more = whole_rules(&disjunctions, atoms.len());
-    let extra = more.len();
-    rules.append(&mut more);
 
-    let (mut names, mut shown, mut costs) = (Vec::new(), Vec::new(), Vec::new());
-    for atom in atoms.iter() {
-        let mut text = String::new();
-        if atom.pred == HIDDEN {
-            names.push(text);
-            shown.push(false);
-            costs.push(None);
-            continue;
+    /// The name of an atom's predicate and its arguments, unless it is hidden or a theory's.
+    pub fn atom_of(&self, id: usize) -> Option<(&str, &[u32])> {
+        let it = &self.atoms[id];
+        if it.pred() >= THEORY { None } else { Some((self.preds.names[it.pred()].0.as_str(), self.args_of(id))) }
+    }
+
+    /// The atom that looks like this term, if there is one.
+    pub fn find(&self, term: u32) -> Option<usize> {
+        let (name, at) = match self.values.get(term) {
+            Value::Sym(name) => (name, Vec::new()),
+            Value::Fun(name, at) => (name, at.to_vec()),
+            _ => return None,
+        };
+        let pred = self.preds.find(self.values.name_of(name), at.len())?;
+        let id = self.tables.get(pred)?.find(&at)?;
+        if self.atoms[id].is_possible { Some(id) } else { None }
+    }
+
+    /// The atom that looks like this term. If there is none yet, then it may come from a rule that is added by hand.
+    pub fn add_atom(&mut self, term: u32) -> Option<usize> {
+        let (name, at) = match self.values.get(term) {
+            Value::Sym(name) => (name, Vec::new()),
+            Value::Fun(name, at) => (name, at.to_vec()),
+            _ => return None,
+        };
+        let name = self.values.name_of(name).to_string();
+        let pred = self.preds.id(&name, at.len());
+        self.add_tables();
+        let id = self.atom(pred, &at);
+        if !self.atoms[id].is_possible {
+            self.headed.insert(pred);
+            self.by_hand.push(id);
         }
-        if grounder.is_cost[atom.pred] {
-            let cost = grounder.cost(&atom.at);
-            if let Some((weight, priority)) = cost {
+        self.derive(id);
+        self.atoms[id].is_old = true;
+        Some(id)
+    }
+
+    /// Rules out that an atom that was added by hand holds together with the one that has the other sign.
+    pub fn exclude_opposites(&mut self) {
+        for id in std::mem::take(&mut self.by_hand) {
+            let (name, arity) = self.preds.names[self.atoms[id].pred()].clone();
+            let other = match name.strip_prefix('-') {
+                Some(it) => it.to_string(),
+                None => format!("-{name}"),
+            };
+            let Some(pred) = self.preds.find(&other, arity) else { continue };
+            let found = self.tables.get(pred).and_then(|it| it.find(self.args_of(id)));
+            let Some(found) = found.filter(|it| self.atoms[*it].is_possible) else { continue };
+            self.rules.push(Rule { head: Head::Constraint, pos: vec![id.min(found), id.max(found)], neg: Vec::new() });
+        }
+    }
+
+    /// An atom that has no name in the program, but which rules added by hand may use.
+    pub fn add_nameless(&mut self) -> usize {
+        self.add_hidden(Hidden::Not(usize::MAX))
+    }
+
+    /// The names and arities of the predicates that programs can name, by their numbers.
+    pub fn signatures(&self) -> Vec<(usize, &str, usize)> {
+        let all = self.preds.names.iter().enumerate().take(self.tables.len());
+        all.filter(|it| !it.1.0.starts_with('#') && self.tables[it.0].len() > 0).map(|(i, it)| (i, it.0.as_str(), it.1)).collect()
+    }
+
+    /// The atoms of a predicate, in the order in which they came.
+    pub fn atoms_in(&self, pred: usize) -> impl Iterator<Item = usize> {
+        self.tables.get(pred).into_iter().flat_map(|it| it.atoms())
+    }
+
+    /// The atom at a place among those of its predicate.
+    pub fn atom_in(&self, pred: usize, at: usize) -> Option<usize> {
+        self.tables.get(pred).filter(|it| at < it.len()).map(|it| it.atom(at))
+    }
+
+    /// The place of an atom among those of its predicate.
+    pub fn place_of(&self, id: usize) -> (usize, usize) {
+        let pred = self.atoms[id].pred();
+        let table = &self.tables[pred];
+        // They come in the order of their numbers, most of the time.
+        let (mut low, mut high) = (0, table.len());
+        while low < high {
+            let middle = (low + high) / 2;
+            if table.atom(middle) < id {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        if low < table.len() && table.atom(low) == id {
+            return (pred, low);
+        }
+        (pred, table.atoms().position(|it| it == id).unwrap_or(0))
+    }
+
+    pub fn is_possible(&self, id: usize) -> bool {
+        self.atoms[id].is_possible
+    }
+
+    /// An atom as a term, unless it has no name.
+    pub fn value_of(&mut self, id: usize) -> Option<u32> {
+        let it = &self.atoms[id];
+        if it.pred() >= THEORY {
+            return None;
+        }
+        let name = self.values.name(&self.preds.names[it.pred()].0);
+        let at = self.tables[it.pred()].row(it.row);
+        Some(self.values.add(if at.is_empty() { Value::Sym(name) } else { Value::Fun(name, at) }))
+    }
+
+    /// Adds a theory's atom by hand, and gives the atom that says whether it holds. A directive has none, and gives 0.
+    pub fn add_theory_atom(&mut self, value: GroundTheoryAtom, is_directive: bool) -> usize {
+        self.place_theory_atom(value, is_directive, None).unwrap_or(0)
+    }
+
+    /// Whether it has atoms that say more than what a proof covers.
+    pub fn is_beyond_proofs(&self) -> bool {
+        self.has_false || self.preds.names.iter().any(|it| it.0 == text::ALL)
+    }
+
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+
+    pub fn disjunctions(&self) -> &[Disjunction] {
+        &self.eithers
+    }
+
+    /// The weight and the priority of an atom that stands for a cost.
+    pub fn cost_of(&self, id: usize) -> Option<(i64, i64)> {
+        let it = &self.atoms[id];
+        if it.pred() < THEORY && self.is_cost[it.pred()] { self.cost(self.args_of(id)) } else { None }
+    }
+
+    /// Whether a theory's atom has this number, and which.
+    pub fn theory_place(&self, id: usize) -> Option<usize> {
+        if self.atoms[id].pred() == THEORY { Some(self.atoms[id].row as usize) } else { None }
+    }
+
+    pub fn is_fact(&self, id: usize) -> bool {
+        self.atoms[id].is_fact
+    }
+
+    /// Whether it is external and no rule defines it.
+    pub fn is_external(&self, id: usize) -> bool {
+        self.external_at.get(&id).is_some_and(|it| self.externals[*it].1 != External::Released) && !self.is_defined(id)
+    }
+
+    /// Whether some rule or `#external` has it.
+    pub fn is_known(&self, id: usize) -> bool {
+        let it = &self.atoms[id];
+        it.is_possible && !(it.pred() == HIDDEN && it.row == 0) || self.external_at.contains_key(&id) || self.is_defined(id)
+    }
+
+    fn is_defined(&self, id: usize) -> bool {
+        let mut it = self.defined.borrow_mut();
+        let (rules, eithers, found) = &mut *it;
+        for it in self.rules[(*rules).min(self.rules.len())..].iter() {
+            match &it.head {
+                Head::Constraint => {}
+                Head::Atom(it) => {
+                    found.insert(*it);
+                }
+                Head::Among(it) => found.extend(it.atoms.iter().copied()),
+            }
+        }
+        for it in self.eithers[(*eithers).min(self.eithers.len())..].iter() {
+            found.extend(it.heads.iter().map(|it| it.atom));
+        }
+        (*rules, *eithers) = (self.rules.len(), self.eithers.len());
+        found.contains(&id)
+    }
+
+    /// Whether some constraint has nothing left that could be false.
+    pub fn is_conflicting(&self) -> bool {
+        self.rules.iter().any(|it| matches!(it.head, Head::Constraint) && it.pos.is_empty() && it.neg.is_empty())
+    }
+
+    pub fn atom_count(&self) -> usize {
+        self.atoms.len()
+    }
+
+    /// Sets the value of an external atom.
+    pub fn assign(&mut self, id: usize, value: External) {
+        if let Some(it) = self.external_at.get(&id) {
+            if self.externals[*it].1 != External::Released {
+                self.externals[*it].1 = value;
+            }
+        }
+    }
+
+    /// Whether there are external atoms that weren't released.
+    pub fn has_open_externals(&self) -> bool {
+        self.externals.iter().any(|it| it.1 != External::Released)
+    }
+
+    /// Settles an atom for good, as the search has found it. A later step may leave it out of rules then.
+    pub fn fix(&mut self, id: usize, is_true: bool) {
+        if self.external_at.contains_key(&id) || self.atoms[id].pred() >= THEORY {
+            return;
+        }
+        if is_true {
+            self.atoms[id].is_fact = self.atoms[id].is_possible;
+        } else {
+            self.atoms[id].is_possible = false;
+            self.atoms[id].is_old = false;
+        }
+    }
+
+    /// Costs that are there so far don't count any more, and may come again.
+    pub fn forget_costs(&mut self) {
+        for pred in 0..self.tables.len() {
+            if self.is_cost[pred] {
+                let table = std::mem::replace(&mut self.tables[pred], Table::new(self.preds.names[pred].1));
+                for id in table.known() {
+                    self.atoms[id].pred = HIDDEN as u32;
+                    self.atoms[id].row = 0;
+                }
+            }
+        }
+    }
+
+    /// Adds an external atom by hand, or changes its value.
+    pub fn declare(&mut self, id: usize, value: External) {
+        self.atoms[id].is_possible = true;
+        self.atoms[id].is_external = true;
+        match self.external_at.get(&id) {
+            Some(it) => self.externals[*it].1 = value,
+            None => {
+                self.external_at.insert(id, self.externals.len());
+                self.externals.push((id, value));
+            }
+        }
+    }
+
+    pub fn add_rule(&mut self, rule: Rule) {
+        self.rules.push(rule);
+        self.done.0 = self.rules.len();
+    }
+
+    pub fn add_either(&mut self, heads: Vec<usize>, pos: Vec<usize>, neg: Vec<usize>) {
+        let given: Vec<Given> = heads.iter().map(|it| Given { atom: *it, cond: (Vec::new(), Vec::new()) }).collect();
+        let needs = vec![Vec::new(); heads.len()];
+        self.eithers.push(Disjunction { heads: given, whole: heads, needs, some: None, pos, neg, line: 0, shown: None });
+        self.done.1 = self.eithers.len();
+    }
+
+    /// An atom for a cost that a rule added by hand gives.
+    pub fn add_cost(&mut self, weight: i64, priority: i64) -> usize {
+        let pred = self.preds.id(COST, 3);
+        self.add_tables();
+        // Each needs a tuple of its own.
+        let at = vec![self.values.add(Value::Num(weight)), self.values.add(Value::Num(priority)), self.values.add(Value::Num(self.atoms.len() as i64))];
+        let id = self.atom(pred, &at);
+        self.derive(id);
+        self.atoms[id].is_old = true;
+        id
+    }
+
+    /// The atom that is true if this one isn't.
+    pub fn opposite(&mut self, id: usize) -> usize {
+        let id = self.hidden(id);
+        self.done.0 = self.rules.len();
+        id
+    }
+
+    pub fn len(&self) -> usize {
+        self.atoms.len()
+    }
+
+    /// An atom's text, which is empty if it is hidden.
+    pub fn name_of(&self, id: usize) -> String {
+        let atom = &self.atoms[id];
+        let mut text = String::new();
+        if atom.pred() == THEORY {
+            text = self.theory_text(atom.row as usize);
+        } else if atom.pred() == HIDDEN {
+            // It has no text.
+        } else if self.is_cost[atom.pred()] {
+            if let Some((weight, priority)) = self.cost_of(id) {
                 text = format!("[{weight}@{priority}");
             }
-            for it in atom.at[2..].iter() {
+            for it in self.args_of(id)[2..].iter() {
                 text.push(',');
-                grounder.values.show(*it, &mut text);
+                self.values.show(*it, &mut text);
             }
             text.push(']');
-            names.push(text);
-            shown.push(false);
-            costs.push(cost);
-            continue;
+        } else {
+            let (name, arity) = &self.preds.names[atom.pred()];
+            text.push_str(name);
+            if *arity > 0 {
+                self.values.show_all(self.args_of(id), false, &mut text);
+            }
         }
-        costs.push(None);
-        let (name, arity) = &preds.names[atom.pred];
-        if name == SHOW {
-            grounder.values.show(atom.at[0], &mut text);
-            names.push(text);
-            shown.push(true);
-            continue;
-        }
-        text.push_str(name);
-        if *arity > 0 {
-            grounder.values.show_all(&atom.at, false, &mut text);
-        }
-        names.push(text);
-        shown.push(match &program.shown {
-            Some(all) => all.iter().any(|it| it.0 == *name && it.1 == *arity),
-            None => true,
-        });
+        text
     }
-    let sums = grounder.sum_texts(&names);
-    let wishes = grounder.wish_texts(&names);
-    let weights = grounder.sums.iter().map(|it| it.weights()).collect();
-    let recursive = grounder.sums.iter().map(|it| it.is_recursive).collect();
-    let hidden = grounder.atoms.iter().map(|it| it.hidden).collect();
-    Ground {
-        rules,
-        eithers,
-        disjunctions,
-        extra,
-        names,
-        hidden,
-        sums,
-        wishes,
-        weights,
-        recursive,
-        shown,
-        is_fact: grounder.atoms.iter().map(|it| it.is_fact).collect(),
-        costs,
+
+    pub fn is_named(&self, id: usize) -> bool {
+        self.atoms[id].pred() != HIDDEN
+    }
+
+    /// Whether it looks like an atom of the program.
+    pub fn has_plain_name(&self, id: usize) -> bool {
+        let pred = self.atoms[id].pred();
+        pred < THEORY && !self.is_cost[pred] && !self.preds.names[pred].0.starts_with('#')
+    }
+
+    /// Whether answers print it.
+    fn is_shown(&self, program: &Program, id: usize) -> bool {
+        let pred = self.atoms[id].pred();
+        pred < THEORY && !self.is_cost[pred] && self.lets_through(program, pred)
+    }
+
+    fn lets_through(&self, program: &Program, pred: usize) -> bool {
+        let (name, arity) = &self.preds.names[pred];
+        !name.starts_with('#') && program.shown.as_ref().is_none_or(|all| all.iter().any(|it| it.0 == *name && it.1 == *arity))
+    }
+
+    /// For each atom, whether answers print it.
+    pub fn shown(&self, program: &Program) -> Vec<bool> {
+        let of: Vec<bool> = (0..self.preds.names.len()).map(|it| !self.is_cost.get(it).copied().unwrap_or(false) && self.lets_through(program, it)).collect();
+        self.atoms.iter().map(|it| of.get(it.pred()).copied().unwrap_or(false)).collect()
+    }
+
+    /// The atoms that stand for costs, in order, each with its weight and its priority.
+    pub fn costs(&self) -> Vec<(usize, i64, i64)> {
+        let mut out = Vec::new();
+        for pred in (0..self.tables.len()).filter(|it| self.is_cost[*it]) {
+            out.extend(self.tables[pred].known().filter_map(|it| self.cost_of(it).map(|(weight, priority)| (it, weight, priority))));
+        }
+        out.sort();
+        out
+    }
+
+    /// What each atom stands for if it is hidden.
+    pub fn kinds(&self) -> impl Iterator<Item = Hidden> {
+        (0..self.atoms.len()).map(|it| self.kind_of(it))
+    }
+
+    /// The text of each sum, and how to write that it is at least 0, given all atoms' names.
+    pub fn texts(&self, names: &[String]) -> (Vec<String>, Vec<Option<String>>) {
+        (self.sum_texts(names), self.wish_texts(names))
+    }
+
+    /// Each sum's items: a weight, an atom, and whether that has to be true for the item to count.
+    pub fn weights(&self) -> Vec<Vec<(i64, usize, bool)>> {
+        self.sums.iter().map(|it| it.weights()).collect()
+    }
+
+    /// Whether each sum's items may depend on an atom whose rule needs it.
+    pub fn recursive(&self) -> Vec<bool> {
+        self.sums.iter().map(|it| it.is_recursive).collect()
+    }
+
+    /// The rules that only say what the atoms stand for that disjunctions have for a head with a condition.
+    pub fn whole_rules(&self) -> Vec<Rule> {
+        whole_rules(&self.eithers, self.atoms.len())
+    }
+
+    /// The disjunctions as the check takes them.
+    pub fn whole_eithers(&self) -> Vec<Either> {
+        self.eithers.iter().map(|it| Either { heads: it.whole.clone(), pos: it.pos.clone(), neg: it.neg.clone() }).collect()
+    }
+
+    /// All rules, and `more` after them.
+    pub fn lend_rules(&mut self, more: Vec<Rule>) -> std::rc::Rc<Vec<Rule>> {
+        self.rules.lend(more)
+    }
+
+    /// All that was grounded so far.
+    pub fn ground(&self, program: &Program) -> Ground {
+        let atoms = &self.atoms;
+        let mut rules: Vec<Rule> = self.rules.iter().map(copied).collect();
+        let mut eithers = Vec::new();
+        for it in self.eithers.iter() {
+            eithers.push(Either { heads: it.whole.clone(), pos: it.pos.clone(), neg: it.neg.clone() });
+        }
+        let mut more = whole_rules(&self.eithers, atoms.len());
+        let extra = more.len();
+        rules.append(&mut more);
+
+        let (mut names, mut shown, mut costs) = (Vec::new(), Vec::new(), Vec::new());
+        for id in 0..atoms.len() {
+            let text = self.name_of(id);
+            let cost = self.cost_of(id);
+            let is_shown = self.is_shown(program, id);
+            names.push(text);
+            shown.push(is_shown);
+            costs.push(cost);
+        }
+        let (sums, wishes) = self.texts(&names);
+        Ground {
+            rules,
+            eithers,
+            disjunctions: self.eithers.clone(),
+            extra,
+            hidden: (0..atoms.len()).map(|it| self.kind_of(it)).collect(),
+            sums,
+            wishes,
+            weights: self.weights(),
+            recursive: self.recursive(),
+            shown,
+            is_fact: atoms.iter().map(|it| it.is_fact).collect(),
+            costs,
+            names,
+        }
+    }
+
+    /// A theory atom without its elements' conditions, if there are none.
+    fn theory_text(&self, place: usize) -> String {
+        let (atom, _) = &self.theory.atoms[place];
+        let mut text = "&".to_string();
+        self.theory.show(atom.name, &mut text);
+        text.push('{');
+        for (i, it) in atom.elements.iter().enumerate() {
+            if i > 0 {
+                text.push(';');
+            }
+            self.theory.show_all(&self.theory.elements[*it as usize].tuple, &mut text);
+        }
+        text.push('}');
+        if let Some((operator, term)) = &atom.guard {
+            text.push_str(operator);
+            self.theory.show(*term, &mut text);
+        }
+        text
     }
 }

@@ -177,6 +177,9 @@ def our_optima(binary, text):
         results.append((run.returncode, lines, found))
     (_, lines, all), (code, _, one) = results
     count = [int(it.split(":")[1]) for it in lines if it.startswith("  Optimal    :")]
+    if not count and all and all[-1][0]:
+        # A single one isn't counted.
+        count = [1]
     if count:
         # The answers before these are those of the search for the least cost.
         all = all[len(all) - count[0]:]

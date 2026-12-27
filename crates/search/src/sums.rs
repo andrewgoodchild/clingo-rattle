@@ -4,7 +4,7 @@
 //! most that it can still come to. That settles such atoms, and they settle items that would make too much of a
 //! difference.
 
-use crate::proof::Hidden;
+use crate::proof::{Hidden, Kinds};
 use crate::solver::{Lit, NONE, Solver, Value, negate};
 
 struct Sum {
@@ -42,7 +42,7 @@ pub struct Sums {
 impl Sums {
     /// `weights` has each sum's items: a weight, an atom, and whether that has to be true for the item to count.
     /// `natives` says which sums this is to work out.
-    pub fn new(weights: &[Vec<(i64, usize, bool)>], hidden: &[Hidden], natives: &[bool]) -> Sums {
+    pub fn new(weights: &[Vec<(i64, usize, bool)>], hidden: &Kinds, natives: &[bool]) -> Sums {
         let mut sums = Vec::new();
         for all in weights.iter() {
             let mut low = 0;
@@ -64,19 +64,19 @@ impl Sums {
             let high = low + merged.iter().map(|it| it.1).sum::<i64>();
             sums.push(Sum { items: merged, base: low, low, high, tops: Vec::new() });
         }
-        let mut owners = vec![NONE; hidden.len()];
-        for (atom, it) in hidden.iter().enumerate() {
+        // Without such sums, these are empty.
+        let mut owners = Vec::new();
+        for (atom, it) in hidden.iter() {
             if let Hidden::Sum(sum, count, least) = it {
-                if natives[*sum] && *count == weights[*sum].len() {
-                    owners[atom] = *sum;
-                    sums[*sum].tops.push((*least, atom));
+                if natives[sum] && count == weights[sum].len() {
+                    owners.resize(hidden.len(), NONE);
+                    owners[atom] = sum;
+                    sums[sum].tops.push((least, atom));
                 }
             }
         }
         let mut users: Vec<Vec<User>> = Vec::new();
-        for _ in 0..2 * hidden.len() {
-            users.push(Vec::new());
-        }
+        users.resize_with(2 * owners.len(), Vec::new);
         let mut changed = Vec::new();
         for (sum, it) in sums.iter_mut().enumerate() {
             it.tops.sort();

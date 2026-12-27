@@ -5,7 +5,14 @@
 
 use crate::values::{Value, Values};
 use std::collections::HashMap;
-use text::{Aggregate, Element, Fold, Head, Literal, Member, Op, Rel, Rule, Term};
+use std::sync::Arc;
+use text::{
+    Aggregate, EDGE, EXTERNAL, Element, Fold, HEURISTIC, Head, Kind, Literal, Member, Op, PROJECT, Place, Rel, Rule, SHOW, Term, TheoryAtom, TheoryDef,
+    TheoryElement, TheoryTerm,
+};
+
+/// Where a term is, and how it is written, for messages.
+pub type Spot = Option<Arc<(Place, String)>>;
 
 /// A term over the numbered variables of its rule.
 #[derive(Clone)]
@@ -13,10 +20,10 @@ pub enum Expr {
     Const(u32),
     Var(usize),
     Fun(u32, Vec<Expr>),
-    Bin(Op, Box<Expr>, Box<Expr>),
-    Neg(Box<Expr>),
-    Not(Box<Expr>),
-    Abs(Box<Expr>),
+    Bin(Op, Box<Expr>, Box<Expr>, Spot),
+    Neg(Box<Expr>, Spot),
+    Not(Box<Expr>, Spot),
+    Abs(Box<Expr>, Spot),
 }
 
 #[derive(Clone)]
@@ -32,6 +39,45 @@ pub enum Cond {
     Neg(u8, Pattern),
     Compare(Expr, Rel, Expr),
     Range(Expr, Expr, Expr),
+    /// The first is any of the terms that a script's function gives.
+    Call(Expr, String, Vec<Expr>, Place),
+}
+
+/// A theory's term over the numbered variables of its rule.
+#[derive(Clone)]
+pub enum TheoryExpr {
+    Num(i64),
+    Sym(String),
+    Fun(String, Vec<TheoryExpr>),
+    Tuple(Vec<TheoryExpr>),
+    List(Vec<TheoryExpr>),
+    Set(Vec<TheoryExpr>),
+    Term(Expr),
+}
+
+pub struct TheoryMember {
+    pub tuple: Vec<TheoryExpr>,
+    pub conds: Vec<Cond>,
+}
+
+/// An atom such as `&sum{X : p(X)} <= 3`.
+pub struct TheoryUse {
+    /// `not` this many times, or `None` for the rule's head.
+    pub nots: Option<u8>,
+    pub is_directive: bool,
+    pub name: String,
+    pub args: Vec<Expr>,
+    pub members: Vec<TheoryMember>,
+    pub guard: Option<(String, TheoryExpr)>,
+}
+
+/// What a directive says about an atom, or on its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Topic {
+    Show,
+    Edge,
+    Heuristic,
+    Project,
 }
 
 pub struct Part {
@@ -46,6 +92,12 @@ pub enum Target {
     Free(Pattern),
     Bounded(Option<Expr>, Vec<Part>, Option<Expr>),
     Either(Vec<Part>),
+    /// An atom that is there without a rule, and its value: `true`, `false` or `free`.
+    External(Pattern, Expr),
+    /// The atom, if there is one, is in the body too.
+    Directive(Topic, Option<Pattern>, Vec<Expr>),
+    /// The one of the rule's theory atoms that is its head.
+    Theory,
 }
 
 /// Its total has to meet all guards.
@@ -53,8 +105,8 @@ pub struct Total {
     /// It has `not`, once or twice, so it is read in the answer. Without, it may give a value to a variable:
     /// `X = #count{..}`.
     pub is_negated: bool,
-    /// It is one of the two that an aggregate with `!=` was split into.
-    pub is_split: bool,
+    /// For each guard, whether it is one of the two that a `!=` was split into. Without any such guard it is empty.
+    pub split: Vec<bool>,
     pub fold: Fold,
     pub members: Vec<Counted>,
     pub guards: Vec<(Rel, Expr)>,
@@ -69,9 +121,11 @@ pub struct Counted {
 
 pub struct Compiled {
     pub line: usize,
+    pub place: Place,
     pub target: Target,
     pub body: Vec<Cond>,
     pub totals: Vec<Total>,
+    pub theories: Vec<TheoryUse>,
     pub vars: Vec<String>,
 }
 
@@ -87,6 +141,10 @@ impl Preds {
             names: Vec::new(),
             ids: HashMap::new(),
         }
+    }
+
+    pub fn find(&self, name: &str, arity: usize) -> Option<usize> {
+        self.ids.get(&(name.to_string(), arity)).copied()
     }
 
     pub fn id(&mut self, name: &str, arity: usize) -> usize {
@@ -107,19 +165,26 @@ pub struct Constants {
 }
 
 impl Constants {
-    pub fn new(given: &[(String, Term)]) -> Result<Constants, String> {
+    pub fn new(given: &[text::Constant]) -> Result<Constants, String> {
+        // `x=x` changes nothing.
+        let given: Vec<text::Constant> = given.iter().filter(|it| it.value != Term::Sym(it.name.clone())).cloned().collect();
         let mut out = Constants { values: HashMap::new() };
         // One may use another, whatever their order.
         for _ in 0..given.len() {
             let mut next = HashMap::new();
-            for (name, term) in given.iter() {
-                next.insert(name.clone(), out.replace(term));
+            for it in given.iter() {
+                next.insert(it.name.clone(), out.replace(&it.value));
+            }
+            if next == out.values {
+                break;
             }
             out.values = next;
         }
-        for (name, term) in given.iter() {
-            if given.iter().any(|it| mentions(&out.replace(term), &it.0)) {
-                return Err(format!("the constant `{name}` depends on itself"));
+        for it in given.iter() {
+            let whole = out.replace(&it.value);
+            if given.iter().any(|it| mentions(&whole, &it.name)) {
+                let what = format!("#const {}={}.", it.name, it.value.text());
+                return Err(format!("{}: error: cyclic constant definition:\n  {what}", it.place.text()));
             }
         }
         Ok(out)
@@ -133,11 +198,12 @@ impl Constants {
             },
             Term::Fun(name, all) => Term::Fun(name.clone(), all.iter().map(|it| self.replace(it)).collect()),
             Term::Pool(all) => Term::Pool(all.iter().map(|it| self.replace(it)).collect()),
-            Term::Bin(op, a, b) => Term::Bin(*op, Box::new(self.replace(a)), Box::new(self.replace(b))),
+            Term::Call(name, all, at) => Term::Call(name.clone(), all.iter().map(|it| self.replace(it)).collect(), at.clone()),
+            Term::Bin(op, a, b, at) => Term::Bin(*op, Box::new(self.replace(a)), Box::new(self.replace(b)), at.clone()),
             Term::Range(a, b) => Term::Range(Box::new(self.replace(a)), Box::new(self.replace(b))),
-            Term::Neg(a) => Term::Neg(Box::new(self.replace(a))),
-            Term::Not(a) => Term::Not(Box::new(self.replace(a))),
-            Term::Abs(a) => Term::Abs(Box::new(self.replace(a))),
+            Term::Neg(a, at) => Term::Neg(Box::new(self.replace(a)), at.clone()),
+            Term::Not(a, at) => Term::Not(Box::new(self.replace(a)), at.clone()),
+            Term::Abs(a, at) => Term::Abs(Box::new(self.replace(a)), at.clone()),
             _ => term.clone(),
         }
     }
@@ -157,9 +223,41 @@ impl Constants {
                 Literal::Atom(nots, atom) => Literal::Atom(*nots, self.in_atom(atom)),
                 Literal::Compare(a, rel, b) => Literal::Compare(self.replace(a), *rel, self.replace(b)),
                 Literal::Aggregate(it) => Literal::Aggregate(self.in_aggregate(it)),
+                Literal::Theory(nots, it) => Literal::Theory(*nots, self.in_theory(it)),
             });
         }
         out
+    }
+
+    fn in_theory(&self, it: &TheoryAtom) -> TheoryAtom {
+        let mut elements = Vec::new();
+        for it in it.elements.iter() {
+            elements.push(TheoryElement {
+                tuple: it.tuple.iter().map(|it| self.in_theory_term(it)).collect(),
+                condition: self.in_literals(&it.condition),
+            });
+        }
+        TheoryAtom {
+            name: self.in_atom(&it.name),
+            elements,
+            guard: it.guard.as_ref().map(|it| (it.0.clone(), self.in_theory_term(&it.1))),
+        }
+    }
+
+    fn in_theory_term(&self, term: &TheoryTerm) -> TheoryTerm {
+        let all = |list: &[TheoryTerm]| list.iter().map(|it| self.in_theory_term(it)).collect::<Vec<TheoryTerm>>();
+        match term {
+            TheoryTerm::Sym(name) => match self.values.get(name).and_then(as_theory_term) {
+                Some(it) => it,
+                None => term.clone(),
+            },
+            TheoryTerm::Fun(name, list) => TheoryTerm::Fun(name.clone(), all(list)),
+            TheoryTerm::Tuple(list) => TheoryTerm::Tuple(all(list)),
+            TheoryTerm::List(list) => TheoryTerm::List(all(list)),
+            TheoryTerm::Set(list) => TheoryTerm::Set(all(list)),
+            TheoryTerm::Mixed(list) => TheoryTerm::Mixed(list.iter().map(|it| (it.0.clone(), self.in_theory_term(&it.1))).collect()),
+            _ => term.clone(),
+        }
     }
 
     fn in_aggregate(&self, it: &Aggregate) -> Aggregate {
@@ -180,7 +278,7 @@ impl Constants {
             fold: it.fold,
             members,
             guards: it.guards.iter().map(|it| (it.0, self.replace(&it.1))).collect(),
-            is_split: it.is_split,
+            split: it.split.clone(),
         }
     }
 
@@ -211,21 +309,45 @@ impl Constants {
                 }
             }
             Head::Either(elements) => Head::Either(self.in_elements(elements)),
+            Head::Theory(it) => Head::Theory(self.in_theory(it)),
         };
         Rule {
             line: rule.line,
+            place: rule.place.clone(),
+            part: rule.part,
             head,
             body: self.in_literals(&rule.body),
         }
     }
 }
 
+/// A constant's value as a theory's term, if it is simple enough.
+fn as_theory_term(term: &Term) -> Option<TheoryTerm> {
+    Some(match term {
+        Term::Num(it) if *it >= 0 => TheoryTerm::Num(*it),
+        Term::Num(it) => TheoryTerm::Fun("-".to_string(), vec![TheoryTerm::Num(-*it)]),
+        Term::Str(it) => TheoryTerm::Str(it.clone()),
+        Term::Sym(it) => TheoryTerm::Sym(it.clone()),
+        Term::Inf => TheoryTerm::Inf,
+        Term::Sup => TheoryTerm::Sup,
+        Term::Fun(name, all) => {
+            let all = all.iter().map(as_theory_term).collect::<Option<Vec<TheoryTerm>>>()?;
+            if name.is_empty() { TheoryTerm::Tuple(all) } else { TheoryTerm::Fun(name.clone(), all) }
+        }
+        _ => return None,
+    })
+}
+
+fn spot(term: &Term, at: &Place) -> Spot {
+    at.0.as_ref().map(|_| Arc::new((at.clone(), term.text())))
+}
+
 fn mentions(term: &Term, name: &str) -> bool {
     match term {
         Term::Sym(it) => it == name,
-        Term::Fun(_, all) | Term::Pool(all) => all.iter().any(|it| mentions(it, name)),
-        Term::Bin(_, a, b) | Term::Range(a, b) => mentions(a, name) || mentions(b, name),
-        Term::Neg(a) | Term::Not(a) | Term::Abs(a) => mentions(a, name),
+        Term::Fun(_, all) | Term::Pool(all) | Term::Call(_, all, _) => all.iter().any(|it| mentions(it, name)),
+        Term::Bin(_, a, b, _) | Term::Range(a, b) => mentions(a, name) || mentions(b, name),
+        Term::Neg(a, _) | Term::Not(a, _) | Term::Abs(a, _) => mentions(a, name),
         _ => false,
     }
 }
@@ -253,7 +375,7 @@ fn unpool(term: &Term) -> Vec<Term> {
             }
             out
         }
-        Term::Fun(name, args) => {
+        Term::Fun(name, args) | Term::Call(name, args, _) => {
             let mut lists: Vec<Vec<Term>> = vec![Vec::new()];
             for arg in args.iter() {
                 let options = unpool(arg);
@@ -267,19 +389,23 @@ fn unpool(term: &Term) -> Vec<Term> {
                 }
                 lists = next;
             }
-            lists.into_iter().map(|it| Term::Fun(name.clone(), it)).collect()
+            let make = |it: Vec<Term>| match term {
+                Term::Call(_, _, at) => Term::Call(name.clone(), it, at.clone()),
+                _ => Term::Fun(name.clone(), it),
+            };
+            lists.into_iter().map(make).collect()
         }
-        Term::Bin(op, a, b) => pairs(a, b)
+        Term::Bin(op, a, b, at) => pairs(a, b)
             .into_iter()
-            .map(|(a, b)| Term::Bin(*op, Box::new(a), Box::new(b)))
+            .map(|(a, b)| Term::Bin(*op, Box::new(a), Box::new(b), at.clone()))
             .collect(),
         Term::Range(a, b) => pairs(a, b)
             .into_iter()
             .map(|(a, b)| Term::Range(Box::new(a), Box::new(b)))
             .collect(),
-        Term::Neg(a) => unpool(a).into_iter().map(|it| Term::Neg(Box::new(it))).collect(),
-        Term::Not(a) => unpool(a).into_iter().map(|it| Term::Not(Box::new(it))).collect(),
-        Term::Abs(a) => unpool(a).into_iter().map(|it| Term::Abs(Box::new(it))).collect(),
+        Term::Neg(a, at) => unpool(a).into_iter().map(|it| Term::Neg(Box::new(it), at.clone())).collect(),
+        Term::Not(a, at) => unpool(a).into_iter().map(|it| Term::Not(Box::new(it), at.clone())).collect(),
+        Term::Abs(a, at) => unpool(a).into_iter().map(|it| Term::Abs(Box::new(it), at.clone())).collect(),
         _ => vec![term.clone()],
     }
 }
@@ -311,6 +437,7 @@ fn alternatives(it: &Aggregate) -> Vec<Vec<Literal>> {
             }
         }
     }
+    let is_split: Vec<bool> = it.guards.iter().map(|it| it.0 == Rel::Ne).collect();
     let mut lists: Vec<Vec<(Rel, Term)>> = vec![Vec::new()];
     for (rel, term) in it.guards.iter() {
         let options = unpool(term);
@@ -341,7 +468,7 @@ fn alternatives(it: &Aggregate) -> Vec<Vec<Literal>> {
                     fold: it.fold,
                     members: members.clone(),
                     guards,
-                    is_split: it.nots == 0 && it.guards.iter().any(|it| it.0 == Rel::Ne),
+                    split: if it.nots == 0 && is_split.contains(&true) { is_split.clone() } else { Vec::new() },
                 })];
                 all.extend(rest.iter().map(|it| Literal::Compare(it.clone(), Rel::Eq, it.clone())));
                 out.push(all);
@@ -385,6 +512,7 @@ fn unpool_literals(all: &[Literal]) -> Vec<Vec<Literal>> {
                 .map(|(a, b)| vec![Literal::Compare(a, *rel, b)])
                 .collect(),
             Literal::Aggregate(it) => alternatives(it),
+            Literal::Theory(nots, it) => unpool_theory(it).into_iter().map(|it| vec![Literal::Theory(*nots, it)]).collect(),
         };
         let mut next = Vec::new();
         for list in lists.iter() {
@@ -399,6 +527,17 @@ fn unpool_literals(all: &[Literal]) -> Vec<Vec<Literal>> {
     lists
 }
 
+fn unpool_theory(it: &TheoryAtom) -> Vec<TheoryAtom> {
+    let mut elements = Vec::new();
+    for it in it.elements.iter() {
+        for condition in unpool_literals(&it.condition) {
+            elements.push(TheoryElement { tuple: it.tuple.clone(), condition });
+        }
+    }
+    let names = unpool(&it.name).into_iter();
+    names.map(|name| TheoryAtom { name, elements: elements.clone(), guard: it.guard.clone() }).collect()
+}
+
 /// Compiles the rules of a program, in order.
 pub struct Compiler<'a> {
     pub values: &'a mut Values,
@@ -406,26 +545,48 @@ pub struct Compiler<'a> {
     vars: Vec<String>,
     /// Aggregates of this rule whose members wait until all shared variables are known.
     waiting: Vec<(Aggregate, Vec<(Rel, Expr)>)>,
+    /// The same for theory atoms, with `not` this many times, or `None` for the head.
+    theory_atoms: Vec<(Option<u8>, TheoryAtom)>,
+    theories: &'a [TheoryDef],
     line: usize,
+    place: Place,
 }
 
 impl<'a> Compiler<'a> {
-    pub fn new(values: &'a mut Values, preds: &'a mut Preds) -> Compiler<'a> {
+    pub fn new(values: &'a mut Values, preds: &'a mut Preds, theories: &'a [TheoryDef]) -> Compiler<'a> {
         Compiler {
             values,
             preds,
             vars: Vec::new(),
             waiting: Vec::new(),
+            theory_atoms: Vec::new(),
+            theories,
             line: 0,
+            place: Place::default(),
         }
     }
 
     pub fn rule(&mut self, rule: &Rule, constants: &Constants, out: &mut Vec<Compiled>) -> Result<(), String> {
         let rule = constants.in_rule(rule);
         self.line = rule.line;
+        self.place = rule.place.clone();
         for body in unpool_literals(&rule.body) {
             match &rule.head {
                 Head::Constraint => self.push(Target::Constraint, Vec::new(), &body, out)?,
+                Head::Atom(Term::Fun(name, all)) if name.starts_with('#') && name != text::COST && !name.starts_with(text::ANY) && name != text::ALL => {
+                    for it in unpool(&Term::Fun(String::new(), all.clone())) {
+                        if let Term::Fun(_, all) = it {
+                            self.directive(name, &all, &body, out)?;
+                        }
+                    }
+                }
+                Head::Theory(atom) => {
+                    for atom in unpool_theory(atom) {
+                        self.vars.clear();
+                        self.theory_atoms.push((None, atom));
+                        self.push(Target::Theory, Vec::new(), &body, out)?;
+                    }
+                }
                 Head::Atom(atom) => {
                     for atom in unpool(atom) {
                         self.vars.clear();
@@ -450,7 +611,7 @@ impl<'a> Compiler<'a> {
                             let mut parts = self.parts(&[(atom.clone(), condition.clone())])?;
                             if let Some(mut part) = parts.pop() {
                                 conds.append(&mut part.conds);
-                                self.add(Target::Free(part.atom), conds, totals, out);
+                                self.add(Target::Free(part.atom), conds, totals, out)?;
                             }
                         }
                         continue;
@@ -486,8 +647,7 @@ impl<'a> Compiler<'a> {
         self.literals(body, &mut conds)?;
         let totals = self.totals()?;
         let parts = self.parts(all)?;
-        self.add(Target::Bounded(lower, parts, upper), conds, totals, out);
-        Ok(())
+        self.add(Target::Bounded(lower, parts, upper), conds, totals, out)
     }
 
     fn either(&mut self, all: &[(Term, Vec<Literal>)], body: &[Literal], out: &mut Vec<Compiled>) -> Result<(), String> {
@@ -496,8 +656,7 @@ impl<'a> Compiler<'a> {
         self.literals(body, &mut conds)?;
         let totals = self.totals()?;
         let parts = self.parts(all)?;
-        self.add(Target::Either(parts), conds, totals, out);
-        Ok(())
+        self.add(Target::Either(parts), conds, totals, out)
     }
 
     fn parts(&mut self, all: &[(Term, Vec<Literal>)]) -> Result<Vec<Part>, String> {
@@ -516,8 +675,135 @@ impl<'a> Compiler<'a> {
         Ok(parts)
     }
 
-    fn add(&mut self, target: Target, body: Vec<Cond>, totals: Vec<Total>, out: &mut Vec<Compiled>) {
-        out.push(Compiled { line: self.line, target, body, totals, vars: self.vars.clone() });
+    fn add(&mut self, target: Target, body: Vec<Cond>, totals: Vec<Total>, out: &mut Vec<Compiled>) -> Result<(), String> {
+        let theories = self.uses()?;
+        out.push(Compiled { line: self.line, place: self.place.clone(), target, body, totals, theories, vars: self.vars.clone() });
+        Ok(())
+    }
+
+    /// A rule whose head no program can write.
+    fn directive(&mut self, name: &str, all: &[Term], body: &[Literal], out: &mut Vec<Compiled>) -> Result<(), String> {
+        self.vars.clear();
+        let mut conds = Vec::new();
+        let topic = match name {
+            _ if name == SHOW => Topic::Show,
+            _ if name == EDGE => Topic::Edge,
+            _ if name == HEURISTIC => Topic::Heuristic,
+            _ if name == PROJECT => Topic::Project,
+            _ if name == EXTERNAL => {
+                let atom = self.pattern(&all[0], &mut conds)?;
+                let value = self.expr(&all[1], &mut conds)?;
+                return self.push(Target::External(atom, value), conds, body, out);
+            }
+            _ => return Err(format!("line {}: internal error: unknown directive `{name}`", self.line)),
+        };
+        let mut atom = None;
+        let mut rest = all;
+        if matches!(topic, Topic::Heuristic | Topic::Project) {
+            let it = self.pattern(&all[0], &mut conds)?;
+            conds.push(Cond::Pos(it.clone()));
+            atom = Some(it);
+            rest = &all[1..];
+        }
+        let mut more = Vec::new();
+        for it in rest.iter() {
+            more.push(self.expr(it, &mut conds)?);
+        }
+        self.push(Target::Directive(topic, atom, more), conds, body, out)
+    }
+
+    /// The theory atoms that wait.
+    fn uses(&mut self) -> Result<Vec<TheoryUse>, String> {
+        let mut out = Vec::new();
+        for (nots, it) in std::mem::take(&mut self.theory_atoms) {
+            let (name, terms) = match &it.name {
+                Term::Fun(name, all) => (name.clone(), all.clone()),
+                Term::Sym(name) => (name.clone(), Vec::new()),
+                _ => return Err(format!("line {}: this isn't a theory atom", self.line)),
+            };
+            let line = self.line;
+            let mut found = None;
+            for theory in self.theories.iter() {
+                for def in theory.atoms.iter() {
+                    if def.name == name && def.arity == terms.len() {
+                        found = Some((theory, def));
+                    }
+                }
+            }
+            let (theory, def) = match found {
+                Some(it) => it,
+                None => return Err(format!("{}: error: no definition found for theory atom:\n  {name}/{}", self.place.text(), terms.len())),
+            };
+            let is_right = match def.kind {
+                Kind::Any => true,
+                Kind::Head | Kind::Directive => nots.is_none(),
+                Kind::Body => nots.is_some(),
+            };
+            if !is_right {
+                return Err(format!("line {line}: the theory atom {name}/{} can't be used here", terms.len()));
+            }
+            let definition = |name: &str| match theory.terms.iter().find(|it| it.name == name) {
+                Some(it) => Ok(it),
+                None => Err(format!("line {line}: missing definition for the theory term `{name}`")),
+            };
+            // What these need is only known after the rule's body, so arithmetic stays in them.
+            let mut args = Vec::new();
+            for it in terms.iter() {
+                args.push(self.expr(it, &mut Vec::new())?);
+            }
+            let guard = match (&it.guard, &def.guard) {
+                (None, _) => None,
+                (Some((operator, term)), Some((operators, name))) if operators.contains(operator) => {
+                    let term = crate::theories::resolve(term, definition(name)?).map_err(|it| format!("line {line}: {it}"))?;
+                    Some((operator.clone(), self.theory_term(&term)))
+                }
+                (Some((operator, _)), _) => return Err(format!("line {line}: unexpected guard `{operator}` of the theory atom {name}")),
+            };
+            let terms = definition(&def.elements)?;
+            let mut members = Vec::new();
+            for it in it.elements.iter() {
+                let first = self.vars.len();
+                let (mut tuple, mut conds) = (Vec::new(), Vec::new());
+                for it in it.tuple.iter() {
+                    let term = crate::theories::resolve(it, terms).map_err(|it| format!("line {line}: {it}"))?;
+                    tuple.push(self.theory_term(&term));
+                }
+                self.literals(&it.condition, &mut conds)?;
+                for i in first..self.vars.len() {
+                    self.vars[i] = format!("{} ", self.vars[i]);
+                }
+                members.push(TheoryMember { tuple, conds });
+            }
+            out.push(TheoryUse { nots, is_directive: def.kind == Kind::Directive, name, args, members, guard });
+        }
+        Ok(out)
+    }
+
+    fn theory_term(&mut self, term: &TheoryTerm) -> TheoryExpr {
+        let list = |it: &mut Compiler, all: &[TheoryTerm]| {
+            let mut out = Vec::new();
+            for term in all.iter() {
+                out.push(it.theory_term(term));
+            }
+            out
+        };
+        match term {
+            TheoryTerm::Num(it) => TheoryExpr::Num(*it),
+            TheoryTerm::Sym(it) => TheoryExpr::Sym(it.clone()),
+            TheoryTerm::Str(it) => {
+                let name = self.values.name(it);
+                TheoryExpr::Term(Expr::Const(self.values.add(Value::Str(name))))
+            }
+            TheoryTerm::Inf => TheoryExpr::Sym("#inf".to_string()),
+            TheoryTerm::Sup => TheoryExpr::Sym("#sup".to_string()),
+            TheoryTerm::Var(it) => TheoryExpr::Term(Expr::Var(self.var(it))),
+            TheoryTerm::Fun(name, all) => TheoryExpr::Fun(name.clone(), list(self, all)),
+            TheoryTerm::Tuple(all) => TheoryExpr::Tuple(list(self, all)),
+            TheoryTerm::List(all) => TheoryExpr::List(list(self, all)),
+            TheoryTerm::Set(all) => TheoryExpr::Set(list(self, all)),
+            // `resolve` leaves none.
+            TheoryTerm::Mixed(_) => TheoryExpr::Tuple(Vec::new()),
+        }
     }
 
     fn push(
@@ -532,8 +818,7 @@ impl<'a> Compiler<'a> {
         }
         self.literals(body, &mut conds)?;
         let totals = self.totals()?;
-        self.add(target, conds, totals, out);
-        Ok(())
+        self.add(target, conds, totals, out)
     }
 
     /// The members of the aggregates that wait.
@@ -568,7 +853,7 @@ impl<'a> Compiler<'a> {
             }
             out.push(Total {
                 is_negated: it.nots != 0,
-                is_split: it.is_split,
+                split: it.split,
                 fold: it.fold,
                 members,
                 guards,
@@ -622,6 +907,7 @@ impl<'a> Compiler<'a> {
                     }
                     self.waiting.push((it.clone(), guards));
                 }
+                Literal::Theory(nots, it) => self.theory_atoms.push((Some(*nots), it.clone())),
             }
         }
         Ok(())
@@ -665,6 +951,16 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// The value of a term that has neither variables nor several values.
+    pub fn value(&mut self, term: &Term) -> Option<u32> {
+        let mut conds = Vec::new();
+        let expr = self.expr(term, &mut conds).ok()?;
+        if !conds.is_empty() || !self.vars.is_empty() {
+            return None;
+        }
+        crate::join::eval(&expr, &[], self.values)
+    }
+
     fn expr(&mut self, term: &Term, conds: &mut Vec<Cond>) -> Result<Expr, String> {
         Ok(match term {
             Term::Inf => Expr::Const(self.values.add(Value::Inf)),
@@ -694,24 +990,33 @@ impl<'a> Compiler<'a> {
                 if args.is_empty() {
                     Expr::Const(self.values.add(Value::Sym(name)))
                 } else if known.len() == args.len() {
-                    Expr::Const(self.values.add(Value::Fun(name, known)))
+                    Expr::Const(self.values.add(Value::Fun(name, &known)))
                 } else {
                     Expr::Fun(name, args)
                 }
             }
-            Term::Bin(op, a, b) => {
+            Term::Bin(op, a, b, at) => {
                 let a = self.expr(a, conds)?;
                 let b = self.expr(b, conds)?;
-                Expr::Bin(*op, Box::new(a), Box::new(b))
+                Expr::Bin(*op, Box::new(a), Box::new(b), spot(term, at))
             }
-            Term::Neg(a) => Expr::Neg(Box::new(self.expr(a, conds)?)),
-            Term::Not(a) => Expr::Not(Box::new(self.expr(a, conds)?)),
-            Term::Abs(a) => Expr::Abs(Box::new(self.expr(a, conds)?)),
+            Term::Neg(a, at) => Expr::Neg(Box::new(self.expr(a, conds)?), spot(term, at)),
+            Term::Not(a, at) => Expr::Not(Box::new(self.expr(a, conds)?), spot(term, at)),
+            Term::Abs(a, at) => Expr::Abs(Box::new(self.expr(a, conds)?), spot(term, at)),
             Term::Range(low, high) => {
                 let low = self.expr(low, conds)?;
                 let high = self.expr(high, conds)?;
                 let var = self.fresh();
                 conds.push(Cond::Range(Expr::Var(var), low, high));
+                Expr::Var(var)
+            }
+            Term::Call(name, all, at) => {
+                let mut args = Vec::new();
+                for it in all.iter() {
+                    args.push(self.expr(it, conds)?);
+                }
+                let var = self.fresh();
+                conds.push(Cond::Call(Expr::Var(var), name.clone(), args, at.clone()));
                 Expr::Var(var)
             }
             Term::Pool(_) => return Err(format!("line {}: a pool isn't allowed here", self.line)),

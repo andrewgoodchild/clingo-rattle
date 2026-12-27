@@ -1,9 +1,50 @@
 //! Reads the text of a logic program into rules. Nothing here is trusted by the proof of `stable`.
 
-mod lexer;
+pub mod lexer;
 mod parser;
+mod show;
+mod theory;
+mod unnamed;
 
-pub use parser::parse;
+pub use parser::{Reader, parse, parse_part, parse_placed, parse_term, place_of};
+use std::sync::Arc;
+pub use unnamed::without_unnamed;
+pub use theory::{variables as theory_variables, AtomDef, Kind, Operator, TermDef, TheoryAtom, TheoryDef, TheoryElement, TheoryTerm};
+
+/// Where something is in a file, with lines and columns from 1. `to` is the place after its end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub file: String,
+    pub from: (usize, usize),
+    pub to: (usize, usize),
+}
+
+impl Span {
+    /// As clingo writes it: `file:1:3-6`.
+    pub fn text(&self) -> String {
+        let (from, to) = (self.from, self.to);
+        if from.0 == to.0 {
+            return format!("{}:{}:{}-{}", self.file, from.0, from.1, to.1);
+        }
+        format!("{}:{}:{}-{}:{}", self.file, from.0, from.1, to.0, to.1)
+    }
+}
+
+/// Where a term is, for messages only: all places count as equal.
+#[derive(Clone, Debug, Default)]
+pub struct Place(pub Option<Arc<Span>>);
+
+impl PartialEq for Place {
+    fn eq(&self, _other: &Place) -> bool {
+        true
+    }
+}
+
+impl Place {
+    pub fn text(&self) -> String {
+        self.0.as_ref().map_or("<unknown>".to_string(), |it| it.text())
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Op {
@@ -29,13 +70,15 @@ pub enum Term {
     Var(String),
     /// A tuple has an empty name.
     Fun(String, Vec<Term>),
-    Bin(Op, Box<Term>, Box<Term>),
-    Neg(Box<Term>),
-    Not(Box<Term>),
-    Abs(Box<Term>),
+    Bin(Op, Box<Term>, Box<Term>, Place),
+    Neg(Box<Term>, Place),
+    Not(Box<Term>, Place),
+    Abs(Box<Term>, Place),
     Range(Box<Term>, Box<Term>),
     /// `p(1;2)` is the pool of `p(1)` and `p(2)`.
     Pool(Vec<Term>),
+    /// `@f(1)`, which stands for all terms that a script gives for it.
+    Call(String, Vec<Term>, Place),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,6 +98,8 @@ pub enum Literal {
     Compare(Term, Rel, Term),
     /// Only in a body.
     Aggregate(Aggregate),
+    /// `&name{..}` with `not` this many times, which is at most 2. Only in a body.
+    Theory(u8, TheoryAtom),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,8 +126,8 @@ pub struct Aggregate {
     pub members: Vec<Member>,
     /// The total is on the left.
     pub guards: Vec<(Rel, Term)>,
-    /// It is one of the two that an aggregate with `!=` was split into.
-    pub is_split: bool,
+    /// For each guard, whether it is one of the two that a `!=` was split into. Without any such guard it is empty.
+    pub split: Vec<bool>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -99,6 +144,9 @@ pub struct Element {
     pub condition: Vec<Literal>,
 }
 
+/// The predicate of atoms that stand for several together.
+pub const ALL: &str = "#all";
+
 /// The predicate of costs. `:~ body. [W@P,T]` becomes a rule for `#cost(W,P,T)`, and no program can write that name.
 pub const COST: &str = "#cost";
 
@@ -113,24 +161,136 @@ pub enum Head {
     },
     /// `a : c ; b`, with at least two elements or a condition.
     Either(Vec<Element>),
+    Theory(TheoryAtom),
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Rule {
     pub line: usize,
+    pub place: Place,
+    /// The program part that it is in, by its place in `Program::parts`.
+    pub part: usize,
     pub head: Head,
     pub body: Vec<Literal>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct Program {
-    pub rules: Vec<Rule>,
-    pub constants: Vec<(String, Term)>,
-    /// `None` shows every atom.
-    pub shown: Option<Vec<(String, usize)>>,
-    /// `#show t : body.` as a rule for `#show(t)`.
-    pub shows: Vec<Rule>,
+/// `#program name(x, y).`
+#[derive(Clone, PartialEq, Debug)]
+pub struct Block {
+    pub name: String,
+    pub parameters: Vec<String>,
 }
 
-/// The predicate of terms that an answer shows, which no program can write.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Script {
+    pub place: Place,
+    pub language: String,
+    pub code: String,
+}
+
+/// `#include "file".` or `#include <name>.`
+#[derive(Clone, PartialEq, Debug)]
+pub struct Include {
+    pub place: Place,
+    pub name: String,
+    pub is_builtin: bool,
+}
+
+/// An atom that is read somewhere, whose predicate some rule should give.
+#[derive(Clone, Debug)]
+pub struct Mention {
+    pub name: String,
+    pub arity: usize,
+    pub part: usize,
+    pub place: Place,
+    pub text: String,
+    /// It is `#show p/n.`, so any atom will do.
+    pub is_signature: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub rules: Vec<Rule>,
+    /// The first one is `base`, which has all that comes before any `#program`.
+    pub parts: Vec<Block>,
+    pub constants: Vec<Constant>,
+    /// `None` shows every atom.
+    pub shown: Option<Vec<(String, usize)>>,
+    /// `#project p/n.` for each of these. `None` if there is no `#project` at all.
+    pub projected: Option<Vec<(String, usize)>>,
+    pub scripts: Vec<Script>,
+    pub includes: Vec<Include>,
+    pub theories: Vec<TheoryDef>,
+    /// `#defined p/n.`
+    pub defined: Vec<(String, usize)>,
+    /// The file that is read now.
+    pub file: String,
+    /// Atoms outside of heads, each with its rule's part, where it is and how it is written, for warnings.
+    pub mentions: Vec<Mention>,
+}
+
+impl Default for Program {
+    fn default() -> Program {
+        Program {
+            rules: Vec::new(),
+            parts: vec![Block { name: "base".to_string(), parameters: Vec::new() }],
+            constants: Vec::new(),
+            shown: None,
+            projected: None,
+            scripts: Vec::new(),
+            includes: Vec::new(),
+            theories: Vec::new(),
+            defined: Vec::new(),
+            file: "<string>".to_string(),
+            mentions: Vec::new(),
+        }
+    }
+}
+
+/// `#const name = value.`
+#[derive(Clone, Debug)]
+pub struct Constant {
+    pub name: String,
+    pub value: Term,
+    /// One with `[override]`, or from the command line, wins over one that is only a default.
+    pub is_default: bool,
+    pub place: Place,
+}
+
+impl Program {
+    pub fn define(&mut self, it: Constant) -> Result<(), String> {
+        let Some(old) = self.constants.iter_mut().find(|old| old.name == it.name) else {
+            self.constants.push(it);
+            return Ok(());
+        };
+        if old.is_default && !it.is_default {
+            *old = it;
+        } else if old.is_default == it.is_default {
+            let what = format!("redefinition of constant:\n  #const {}={}.", it.name, it.value.text());
+            return Err(format!("error: {what}\n{}: note: constant also defined here", old.place.text()));
+        }
+        Ok(())
+    }
+}
+
+/// The predicates of directives, which no program can write. Each directive becomes a rule for one of them.
+/// `#show t : body.` is about `#show(t)`.
 pub const SHOW: &str = "#show";
+/// `#external(a, value)`.
+pub const EXTERNAL: &str = "#external";
+/// `#edge(from, to)`.
+pub const EDGE: &str = "#edge";
+/// `#heuristic(a, bias, priority, modifier)`.
+pub const HEURISTIC: &str = "#heuristic";
+/// `#project(a)`.
+pub const PROJECT: &str = "#project";
+/// The names of predicates that say that an atom with any value for `_` is there start with this.
+pub const ANY: &str = "#p_";
+
+/// The terms of a pool, or the term itself.
+pub fn pooled(term: &Term) -> Vec<Term> {
+    match term {
+        Term::Pool(all) => all.iter().flat_map(pooled).collect(),
+        _ => vec![term.clone()],
+    }
+}

@@ -38,6 +38,7 @@ p(#inf). p(#sup). p(a). p(f(a)). p(X) :- X = (#inf;#sup;1;a;"a";f(1);(1,2);()), 
 {a;b}. c :- not not a. :- not a, not b.
 {a;b;c} 2. d :- 1 {a;b;c} 1. e :- not {a;b} 1. f :- 2 {a;not b}. g :- {a : b; c : not a, b} = 1.
 1 {p(1..3)} 2. {q(X) : p(X)} = 1. 1 <= {r(X) : p(X)}. {s;t} >= 1.
+{a}. #sum{1 : b} >= q+1. #count{1 : c} != 1/0 :- a. {d;e} != q+1. {f;g} != X+1 :- X = (q;0).
 p(1..3). q(X) :- X = #count{Y : p(Y)}. q(X) :- #sum{Y : p(Y)} = X. r :- 1 < #sum{Y,a : p(Y); 5} < 100. s :- 5 #sum{Y : p(Y)}.
 p(1..3). q(X) :- X = #max{Y : p(Y)}. q(X) :- #min{Y : p(Y); a; : p(1)} = X. r :- 1 < #max{Y,a : p(Y); 5} < #sup. s :- not 5 #min{} a.
 p(1..3). r :- #sum+{-1; Y : p(Y)} <= 6. s :- not #count{1; : p(1)} >= 2. t :- 3 > #count{} >= 0. u :- 0 != #sum{1 : p(9)}.

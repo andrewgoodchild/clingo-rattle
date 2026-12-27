@@ -1,17 +1,29 @@
-use crate::lexer::{Token, tokens};
-use crate::{Aggregate, COST, Element, Fold, Head, Literal, Member, Op, Program, Rel, Rule, SHOW, Term};
+use crate::lexer::{Placed, Token, tokens};
+use crate::theory::{Text, TheoryAtom, TheoryElement};
+use crate::{
+    ALL, Aggregate, Block, COST, Constant, EDGE, EXTERNAL, Element, Fold, HEURISTIC, Head, Include, Literal, Member, Mention, Op, PROJECT, Place, Program,
+    Rel, Rule, SHOW, Script, Span, Term,
+};
+use std::sync::Arc;
 
 /// How deeply terms may nest, so that a hostile input can't overflow the stack.
 const MAX_DEPTH: usize = 200;
 
-struct Parser {
-    tokens: Vec<(Token, usize)>,
+struct Parser<'a> {
+    source: &'a str,
+    tokens: Vec<Placed>,
     at: usize,
     depth: usize,
     /// Each `_` becomes a variable of its own.
     unnamed: usize,
-    /// The program part `base`, or outside of any. Clingo leaves out the others unless it is told to use them.
-    is_base: bool,
+    /// The program part that rules are added to.
+    part: usize,
+    file: String,
+    /// Where all of this is said to be, if it isn't at its place in the text.
+    fixed: Option<Place>,
+    mentions: Vec<Mention>,
+    /// What is read is a head, which no rule has to give.
+    is_head: bool,
 }
 
 /// What a rule's head is read as.
@@ -28,24 +40,81 @@ struct Reading {
     against: Option<Literal>,
 }
 
-/// Adds the rules, constants and `#show`s of this text to `program`.
+/// Adds the rules, constants and directives of this text to `program`. Included files stay in the program's list.
 pub fn parse(source: &str, program: &mut Program) -> Result<(), String> {
-    let mut parser = Parser {
-        tokens: tokens(source)?,
-        at: 0,
-        depth: 0,
-        unnamed: 0,
-        is_base: true,
-    };
+    parse_part(source, 0, 0, program, &mut |it, _, _, program| {
+        program.includes.push(it);
+        Ok(false)
+    })
+}
+
+/// Reads a file that a text includes. It gets the part that the text is in, the part that the text started in, and the
+/// program. It returns whether it read the file now.
+pub type Reader<'a> = dyn FnMut(Include, usize, usize, &mut Program) -> Result<bool, String> + 'a;
+
+/// Puts an error that only has a line into the form of all others.
+fn positioned(error: String) -> String {
+    match error.strip_prefix("line ").and_then(|it| it.split_once(": ")) {
+        Some((line, rest)) => format!("{line}:1-2: error: {rest}"),
+        None => error,
+    }
+}
+
+/// The same, but what comes before any `#program` is in this part, and `read` reads the files that it includes. As in
+/// clingo, what comes after such a file is in the part `first`, whatever `#program` came before. Errors in this text start
+/// with its line, while those of `read` start with a file.
+pub fn parse_part(source: &str, part: usize, first: usize, program: &mut Program, read: &mut Reader) -> Result<(), String> {
+    let file = program.file.clone();
+    let placed = |error: String| format!("{file}:{}", positioned(error));
+    let mut parser = Parser::new(source).map_err(placed)?;
+    parser.part = part;
+    parser.file = file.clone();
     while *parser.peek() != Token::End {
-        let (rules, shows) = (program.rules.len(), program.shows.len());
-        parser.statement(program)?;
-        if !parser.is_base {
-            program.rules.truncate(rules);
-            program.shows.truncate(shows);
+        let count = program.includes.len();
+        parser.statement(program).map_err(placed)?;
+        if program.includes.len() > count && !program.includes[count].is_builtin {
+            let it = program.includes.remove(count);
+            if read(it, parser.part, first, program)? {
+                parser.part = first;
+            }
         }
     }
+    program.mentions.append(&mut parser.mentions);
     Ok(())
+}
+
+/// The same for a text that was written for something at this place. An error names that place.
+pub fn parse_placed(source: &str, part: Block, place: Place, program: &mut Program) -> Result<(), String> {
+    let at = place.text();
+    let moved = |error: String| match error.split_once(": ") {
+        Some((_, rest)) => format!("{at}: {rest}"),
+        None => error,
+    };
+    let mut parser = Parser::new(source).map_err(positioned).map_err(moved)?;
+    parser.part = place_of(part, program);
+    parser.fixed = Some(place.clone());
+    while *parser.peek() != Token::End {
+        parser.statement(program).map_err(positioned).map_err(moved)?;
+    }
+    program.mentions.append(&mut parser.mentions);
+    Ok(())
+}
+
+/// The number of this part, which is a new one if it has to be.
+pub fn place_of(part: Block, program: &mut Program) -> usize {
+    if let Some(it) = program.parts.iter().position(|it| *it == part) {
+        return it;
+    }
+    program.parts.push(part);
+    program.parts.len() - 1
+}
+
+/// One term, with nothing after it.
+pub fn parse_term(source: &str) -> Result<Term, String> {
+    let mut parser = Parser::new(source).map_err(positioned)?;
+    parser.file = "<string>".to_string();
+    let term = parser.term().map_err(positioned)?;
+    if *parser.peek() == Token::End { Ok(term) } else { parser.fail("the end of the term") }
 }
 
 fn negated(rel: Rel) -> Rel {
@@ -89,14 +158,14 @@ fn binary(mark: &str) -> Option<(Op, u8)> {
 /// `-p(X)` as an atom, whose name is `-p`. Any other term stays as it is.
 fn as_atom(term: Term) -> Term {
     let of = match term {
-        Term::Neg(of) if is_atom(&of) => *of,
+        Term::Neg(of, _) if is_atom(&of) => *of,
         _ => return term,
     };
     match of {
         Term::Sym(name) if !name.starts_with('-') => Term::Sym(format!("-{name}")),
         Term::Fun(name, all) if !name.starts_with('-') => Term::Fun(format!("-{name}"), all),
-        Term::Pool(all) => Term::Pool(all.into_iter().map(|it| as_atom(Term::Neg(Box::new(it)))).collect()),
-        _ => Term::Neg(Box::new(of)),
+        Term::Pool(all) => Term::Pool(all.into_iter().map(|it| as_atom(Term::Neg(Box::new(it), Place::default()))).collect()),
+        _ => Term::Neg(Box::new(of), Place::default()),
     }
 }
 
@@ -109,13 +178,50 @@ fn is_atom(term: &Term) -> bool {
     }
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
+    fn new(source: &'a str) -> Result<Parser<'a>, String> {
+        Ok(Parser { source, tokens: tokens(source)?, at: 0, depth: 0, unnamed: 0, part: 0, file: String::new(), fixed: None, mentions: Vec::new(), is_head: false })
+    }
+
     fn peek(&self) -> &Token {
-        &self.tokens[self.at].0
+        &self.tokens[self.at].token
     }
 
     fn line(&self) -> usize {
-        self.tokens[self.at].1
+        self.tokens[self.at].line
+    }
+
+    /// The line and the column of a place in the source.
+    fn position(&self, line: usize, at: usize) -> (usize, usize) {
+        let bytes = &self.source.as_bytes()[..at.min(self.source.len())];
+        let start = bytes.iter().rposition(|it| *it == b'\n').map_or(0, |it| it + 1);
+        // Clingo counts characters.
+        (line, bytes[start..].iter().filter(|it| **it & 0xC0 != 0x80).count() + 1 + (at - bytes.len()))
+    }
+
+    /// From this token up to the one before the next.
+    fn since(&self, start: usize) -> Place {
+        if let Some(it) = &self.fixed {
+            return it.clone();
+        }
+        let first = &self.tokens[start];
+        let last = &self.tokens[self.at.max(start + 1) - 1];
+        // No token but a script has several lines.
+        let line = if matches!(last.token, Token::Script(_, _)) { self.tokens[self.at].line } else { last.line };
+        let (from, to) = (self.position(first.line, first.at), self.position(line, last.end));
+        Place(Some(Arc::new(Span { file: self.file.clone(), from, to })))
+    }
+
+    /// Reads on from here with the lexer for theories.
+    fn theory_text(&self) -> Text<'a> {
+        Text::new(self.source.as_bytes(), self.tokens[self.at].at, self.line())
+    }
+
+    /// Goes on after what the lexer for theories has read.
+    fn resume(&mut self, text: &Text) {
+        while self.at + 1 < self.tokens.len() && self.tokens[self.at].at < text.at {
+            self.at += 1;
+        }
     }
 
     fn step(&mut self) {
@@ -126,14 +232,19 @@ impl Parser {
 
     fn fail<T>(&self, wanted: &str) -> Result<T, String> {
         let found = match self.peek() {
-            Token::Num(it) => format!("`{it}`"),
-            Token::Name(it) | Token::Var(it) => format!("`{it}`"),
+            Token::Num(it) => it.to_string(),
+            Token::Name(it) | Token::Var(it) => it.clone(),
             Token::Str(it) => format!("\"{it}\""),
-            Token::Directive(it) => format!("`#{it}`"),
-            Token::Mark(it) => format!("`{it}`"),
-            Token::End => "the end of the input".to_string(),
+            Token::Directive(it) => format!("#{it}"),
+            Token::Mark(it) => it.to_string(),
+            Token::Script(_, _) => "#script".to_string(),
+            Token::Bad(it) => it.clone(),
+            Token::End => "EOF".to_string(),
         };
-        Err(format!("line {}: expected {wanted}, found {found}", self.line()))
+        let at = &self.tokens[self.at];
+        let (from, to) = (self.position(at.line, at.at), self.position(at.line, at.end));
+        let kind = if matches!(at.token, Token::Bad(_)) { "lexer" } else { "syntax" };
+        Err(format!("{}:{}-{}: error: {kind} error, unexpected {found}, expecting {wanted}", from.0, from.1, to.1))
     }
 
     fn unsupported<T>(&self, what: &str) -> Result<T, String> {
@@ -169,7 +280,7 @@ impl Parser {
     }
 
     fn statement(&mut self, program: &mut Program) -> Result<(), String> {
-        let line = self.line();
+        let (line, start) = (self.line(), self.at);
         if let Token::Directive(it) = self.peek() {
             let directive = it.clone();
             let is_head = self.sees_aggregate() || matches!(directive.as_str(), "inf" | "sup" | "true" | "false");
@@ -178,6 +289,13 @@ impl Parser {
                 return self.directive(&directive, program);
             }
         }
+        if let Token::Script(language, code) = self.peek() {
+            let (language, code) = (language.clone(), code.clone());
+            self.step();
+            self.expect(".")?;
+            program.scripts.push(Script { place: self.since(start), language, code });
+            return Ok(());
+        }
         if self.sees(":~") {
             self.step();
             let body = if self.sees(".") { Vec::new() } else { self.literals(true)? };
@@ -185,7 +303,14 @@ impl Parser {
             self.expect("[")?;
             let head = self.cost(false)?;
             self.expect("]")?;
-            program.rules.push(Rule { line, head, body });
+            program.rules.push(Rule { line, place: self.since(start), part: self.part, head, body });
+            return Ok(());
+        }
+        if self.sees_theory() {
+            let head = Head::Theory(self.theory_atom()?);
+            let body = if self.takes(":-") && !self.sees(".") { self.literals(true)? } else { Vec::new() };
+            self.expect(".")?;
+            program.rules.push(Rule { line, place: self.since(start), part: self.part, head, body });
             return Ok(());
         }
         let reading = if self.sees(":-") { Reading::default() } else { self.head()? };
@@ -194,21 +319,22 @@ impl Parser {
             body = self.literals(true)?;
         }
         self.expect(".")?;
+        let place = self.since(start);
         let shared = shared_variables(&body);
         if let Some(it) = reading.needs.iter().find(|it| !shared.contains(it)) {
-            return Err(format!("line {line}: unsafe variables: {it}"));
+            return Err(format!("{}: error: unsafe variables: {it}", place.text().trim_start_matches(&format!("{}:", self.file))));
         }
         body.extend(reading.body);
         if let Some((lower, upper)) = reading.choice {
             let head = Head::Choice { lower, elements: reading.elements, upper };
-            program.rules.push(Rule { line, head, body: body.clone() });
+            program.rules.push(Rule { line, place: place.clone(), part: self.part, head, body: body.clone() });
             if let Some(it) = reading.against {
                 body.push(it);
-                program.rules.push(Rule { line, head: Head::Constraint, body });
+                program.rules.push(Rule { line, place, part: self.part, head: Head::Constraint, body });
             }
             return Ok(());
         }
-        for (mut elements, more) in self.spread(&reading.elements, &body, line)? {
+        for (mut elements, more) in self.spread(&reading.elements, &body, line, &mut program.rules)? {
             let mut body = body.clone();
             body.extend(more);
             let head = match &elements[..] {
@@ -216,13 +342,13 @@ impl Parser {
                 [it] if it.condition.is_empty() => Head::Atom(elements.remove(0).atom),
                 _ => Head::Either(elements),
             };
-            program.rules.push(Rule { line, head, body });
+            program.rules.push(Rule { line, place: place.clone(), part: self.part, head, body });
         }
         Ok(())
     }
 
     /// A disjunction with heads such as `p(1..2)`, of which all have to be true together, as several without.
-    fn spread(&mut self, elements: &[Element], body: &[Literal], line: usize) -> Result<Vec<(Vec<Element>, Vec<Literal>)>, String> {
+    fn spread(&mut self, elements: &[Element], body: &[Literal], line: usize, rules: &mut Vec<Rule>) -> Result<Vec<(Vec<Element>, Vec<Literal>)>, String> {
         let is_plain = |it: &[Element]| it.len() == 1 && it[0].condition.is_empty();
         if is_plain(elements) || !elements.iter().any(|it| has_many(&it.atom)) {
             return Ok(vec![(elements.to_vec(), Vec::new())]);
@@ -233,9 +359,9 @@ impl Parser {
             let mut own = Vec::new();
             variables(&it.atom, &mut own);
             if has_many(&it.atom) && !it.condition.is_empty() && own.iter().any(|it| !shared.contains(it)) {
-                return Err(format!(
-                    "line {line}: an interval or a pool in the head of a disjunction, with a variable of its condition, isn't supported yet"
-                ));
+                let head = self.together(it, own, line, rules);
+                out.iter_mut().for_each(|one| one.0.push(head.clone()));
+                continue;
             }
             let mut next = Vec::new();
             for (atom, more) in self.singles(&it.atom) {
@@ -249,6 +375,28 @@ impl Parser {
             out = next;
         }
         Ok(out)
+    }
+
+    /// A new atom that is true exactly if all atoms are that this head stands for, for one binding of its variables.
+    fn together(&mut self, it: &Element, names: Vec<String>, line: usize, rules: &mut Vec<Rule>) -> Element {
+        self.unnamed += 1;
+        let mut arguments = vec![Term::Num(self.part as i64), Term::Num(line as i64), Term::Num(self.unnamed as i64)];
+        arguments.extend(names.into_iter().map(Term::Var));
+        let whole = Term::Fun(ALL.to_string(), arguments);
+        let part = self.part;
+        let mut rule = |head: &Term, body: Vec<Literal>| {
+            rules.push(Rule { line, place: Place::default(), part, head: Head::Atom(head.clone()), body });
+        };
+        let mut needs = it.condition.clone();
+        let singles = self.singles(&it.atom);
+        for (atom, more) in singles {
+            let mut body = vec![Literal::Atom(0, whole.clone())];
+            body.extend(more.iter().cloned());
+            rule(&atom, body);
+            needs.push(if more.is_empty() { Literal::Atom(0, atom) } else { conditional(Literal::Atom(0, atom), more) });
+        }
+        rule(&whole, needs);
+        Element { atom: whole, condition: it.condition.clone() }
     }
 
     /// The atoms that this one stands for, each with a variable for an interval or a pool in it, and what that is.
@@ -266,20 +414,21 @@ impl Parser {
 
     fn single(&mut self, term: &Term, more: &mut Vec<Literal>) -> Term {
         match term {
-            Term::Pool(_) | Term::Range(_, _) => {
+            Term::Pool(_) | Term::Range(_, _) | Term::Call(_, _, _) => {
                 self.unnamed += 1;
-                let var = Term::Var(format!("_{}", self.unnamed));
+                // Unlike `_`, this has a value of its own.
+                let var = Term::Var(format!("__I{}", self.unnamed));
                 more.push(Literal::Compare(var.clone(), Rel::Eq, term.clone()));
                 var
             }
             Term::Fun(name, all) => Term::Fun(name.clone(), all.iter().map(|it| self.single(it, more)).collect()),
-            Term::Bin(op, a, b) => {
+            Term::Bin(op, a, b, at) => {
                 let a = self.single(a, more);
-                Term::Bin(*op, Box::new(a), Box::new(self.single(b, more)))
+                Term::Bin(*op, Box::new(a), Box::new(self.single(b, more)), at.clone())
             }
-            Term::Neg(a) => Term::Neg(Box::new(self.single(a, more))),
-            Term::Not(a) => Term::Not(Box::new(self.single(a, more))),
-            Term::Abs(a) => Term::Abs(Box::new(self.single(a, more))),
+            Term::Neg(a, at) => Term::Neg(Box::new(self.single(a, more)), at.clone()),
+            Term::Not(a, at) => Term::Not(Box::new(self.single(a, more)), at.clone()),
+            Term::Abs(a, at) => Term::Abs(Box::new(self.single(a, more)), at.clone()),
             _ => term.clone(),
         }
     }
@@ -288,7 +437,7 @@ impl Parser {
     fn cost(&mut self, is_gain: bool) -> Result<Head, String> {
         let weight = self.term()?;
         let priority = if self.takes("@") { self.term()? } else { Term::Num(0) };
-        let mut all = vec![if is_gain { Term::Neg(Box::new(weight)) } else { weight }, priority];
+        let mut all = vec![if is_gain { Term::Neg(Box::new(weight), Place::default()) } else { weight }, priority];
         while self.takes(",") {
             all.push(self.term()?);
         }
@@ -299,11 +448,11 @@ impl Parser {
     fn optimize(&mut self, is_gain: bool, program: &mut Program) -> Result<(), String> {
         self.expect("{")?;
         while !self.sees("}") {
-            let line = self.line();
+            let (line, start) = (self.line(), self.at);
             let head = self.cost(is_gain)?;
             let is_bare = !self.takes(":") || self.sees(";") || self.sees("}");
             let body = if is_bare { Vec::new() } else { self.literals(false)? };
-            program.rules.push(Rule { line, head, body });
+            program.rules.push(Rule { line, place: self.since(start), part: self.part, head, body });
             if !self.takes(";") {
                 break;
             }
@@ -313,17 +462,26 @@ impl Parser {
     }
 
     fn directive(&mut self, directive: &str, program: &mut Program) -> Result<(), String> {
+        let (line, start) = (self.line(), self.at - 1);
         match directive {
             "const" => {
                 let name = self.name()?;
                 self.expect("=")?;
                 let value = self.term()?;
                 self.expect(".")?;
-                // An earlier one is from the command line, which wins.
-                if !program.constants.iter().any(|it| it.0 == name) {
-                    program.constants.push((name, value));
+                let mut is_default = true;
+                if self.takes("[") {
+                    is_default = match self.name()?.as_str() {
+                        "default" => true,
+                        "override" => false,
+                        _ => return self.fail("`default` or `override`"),
+                    };
+                    self.expect("]")?;
                 }
-                Ok(())
+                let place = self.since(start);
+                let at = place.text();
+                let at = at.strip_prefix(&format!("{}:", self.file)).unwrap_or(&at).to_string();
+                program.define(Constant { name, value, is_default, place }).map_err(|it| format!("{at}: {it}"))
             }
             "minimize" | "minimise" => self.optimize(false, program),
             "maximize" | "maximise" => self.optimize(true, program),
@@ -337,6 +495,9 @@ impl Parser {
                 }
                 if let Some(it) = self.signature() {
                     self.expect(".")?;
+                    let (name, arity) = it.clone();
+                    let text = format!("{name}/{arity}");
+                    self.mentions.push(Mention { name, arity, part: self.part, place: self.since(start), text, is_signature: true });
                     if let Some(shown) = &mut program.shown {
                         shown.push(it);
                     }
@@ -346,61 +507,165 @@ impl Parser {
                 let line = self.line();
                 let head = Head::Atom(Term::Fun(SHOW.to_string(), vec![self.term()?]));
                 let body = self.end_with_body()?;
-                program.shows.push(Rule { line, head, body });
+                program.rules.push(Rule { line, place: self.since(start), part: self.part, head, body });
                 Ok(())
             }
-            // These only say how to search, or what is wanted from it by other options.
-            "defined" | "project" | "heuristic" => {
-                if self.signature().is_some() {
+            "defined" => match self.signature() {
+                Some(it) => {
+                    program.defined.push(it);
+                    self.expect(".")
+                }
+                None => self.fail("a name and an arity"),
+            },
+            "project" => {
+                let signature = self.signature();
+                let projected = program.projected.get_or_insert_with(Vec::new);
+                if let Some(it) = signature {
+                    projected.push(it);
                     return self.expect(".");
                 }
-                if directive == "defined" {
-                    return self.fail("a name and an arity");
-                }
-                self.atom()?;
-                self.end_with_body()?;
-                if directive == "heuristic" {
-                    self.expect("[")?;
-                    self.term()?;
-                    if self.takes("@") {
-                        self.term()?;
-                    }
-                    self.expect(",")?;
-                    self.term()?;
+                let atom = self.atom()?;
+                let body = self.end_with_body()?;
+                self.about(PROJECT, &atom, Vec::new(), body, (line, start), program);
+                Ok(())
+            }
+            "heuristic" => {
+                let atom = self.atom()?;
+                let body = self.end_with_body()?;
+                self.expect("[")?;
+                let bias = self.term()?;
+                let priority = if self.takes("@") { self.term()? } else { Term::Num(0) };
+                self.expect(",")?;
+                let modifier = self.term()?;
+                self.expect("]")?;
+                self.about(HEURISTIC, &atom, vec![bias, priority, modifier], body, (line, start), program);
+                Ok(())
+            }
+            "external" => {
+                let atom = self.atom()?;
+                let body = self.end_with_body()?;
+                let mut value = Term::Sym("false".to_string());
+                if self.takes("[") {
+                    value = self.term()?;
                     self.expect("]")?;
+                }
+                self.about(EXTERNAL, &atom, vec![value], body, (line, start), program);
+                Ok(())
+            }
+            "edge" => {
+                self.expect("(")?;
+                let mut pairs = Vec::new();
+                loop {
+                    let from = self.term()?;
+                    self.expect(",")?;
+                    pairs.push(vec![from, self.term()?]);
+                    if !self.takes(";") {
+                        break;
+                    }
+                }
+                self.expect(")")?;
+                let body = self.end_with_body()?;
+                for it in pairs {
+                    let head = Head::Atom(Term::Fun(EDGE.to_string(), it));
+                    program.rules.push(Rule { line, place: self.since(start), part: self.part, head, body: body.clone() });
                 }
                 Ok(())
             }
-            // It is false unless a rule gives it, as any other atom.
-            "external" => {
-                self.atom()?;
-                self.end_with_body()?;
-                if self.takes("[") {
-                    if self.term()? != Term::Sym("false".to_string()) {
-                        return self.unsupported("an `#external` that isn't false");
-                    }
-                    self.expect("]")?;
-                }
+            "include" => {
+                let (name, is_builtin) = if self.takes("<") {
+                    let name = self.name()?;
+                    self.expect(">")?;
+                    (name, true)
+                } else {
+                    let name = match self.peek() {
+                        Token::Str(it) => it.clone(),
+                        _ => return self.fail("a file's name in quotes"),
+                    };
+                    self.step();
+                    (name, false)
+                };
+                self.expect(".")?;
+                program.includes.push(Include { place: self.since(start), name, is_builtin });
                 Ok(())
+            }
+            "theory" => {
+                let mut text = self.theory_text();
+                let it = text.definition()?;
+                self.resume(&text);
+                program.theories.push(it);
+                self.expect(".")
             }
             "program" => {
                 let name = self.name()?;
-                let mut has_parameters = false;
+                let mut parameters = Vec::new();
                 if self.takes("(") {
                     while !self.sees(")") {
-                        self.name()?;
-                        has_parameters = true;
+                        parameters.push(self.name()?);
                         if !self.takes(",") {
                             break;
                         }
                     }
                     self.expect(")")?;
                 }
-                self.is_base = name == "base" && !has_parameters;
+                let part = Block { name, parameters };
+                self.part = place_of(part, program);
                 self.expect(".")
             }
             _ => Err(format!("line {}: `#{directive}` isn't supported yet", self.line())),
         }
+    }
+
+    /// A rule for a directive about an atom.
+    fn about(&mut self, name: &str, atom: &Term, more: Vec<Term>, body: Vec<Literal>, (line, start): (usize, usize), program: &mut Program) {
+        // A pool of atoms stands for a directive for each.
+        for atom in crate::pooled(atom) {
+            let mut all = vec![atom];
+            all.extend(more.iter().cloned());
+            let head = Head::Atom(Term::Fun(name.to_string(), all));
+            program.rules.push(Rule { line, place: self.since(start), part: self.part, head, body: body.clone() });
+        }
+    }
+
+    /// `&` before a name.
+    fn sees_theory(&self) -> bool {
+        self.sees("&") && matches!(self.tokens.get(self.at + 1).map(|it| &it.token), Some(Token::Name(it)) if it != "not")
+    }
+
+    fn theory_atom(&mut self) -> Result<TheoryAtom, String> {
+        self.expect("&")?;
+        let name = self.primary()?;
+        let (mut elements, mut guard) = (Vec::new(), None);
+        if self.takes("{") {
+            let mut text = self.theory_text();
+            while text.peek() != b'}' {
+                let mut tuple = Vec::new();
+                if text.peek() != b':' {
+                    tuple.push(text.term()?);
+                    while text.takes(b',') {
+                        tuple.push(text.term()?);
+                    }
+                }
+                let mut condition = Vec::new();
+                if text.takes(b':') {
+                    self.resume(&text);
+                    if !self.sees(";") && !self.sees("}") {
+                        condition = self.literals(false)?;
+                    }
+                    text = self.theory_text();
+                }
+                elements.push(TheoryElement { tuple, condition });
+                if !text.takes(b';') {
+                    break;
+                }
+            }
+            text.expect(b'}')?;
+            if let Some(it) = text.peek_operator() {
+                text.at += it.len();
+                guard = Some((it, text.term()?));
+            }
+            self.resume(&text);
+        }
+        Ok(TheoryAtom { name, elements, guard })
     }
 
     /// `p/2` or `-p/2`, if that is what comes, up to a `.`.
@@ -421,7 +686,29 @@ impl Parser {
         None
     }
 
+    /// Notes an atom that some rule should give, which was read since this token.
+    fn mention(&mut self, atom: &Term, start: usize) {
+        let place = self.since(start);
+        for it in crate::pooled(atom) {
+            let (name, arity) = match &it {
+                Term::Sym(name) => (name.clone(), 0),
+                Term::Fun(name, all) => (name.clone(), all.len()),
+                _ => continue,
+            };
+            self.mentions.push(Mention { name, arity, part: self.part, place: place.clone(), text: it.text(), is_signature: false });
+        }
+    }
+
+    /// Whether the term that starts at this token is in parentheses, perhaps after a `-`.
+    fn is_enclosed(&self, start: usize) -> bool {
+        let at = if self.tokens[start].token == Token::Mark("-") { start + 1 } else { start };
+        self.tokens[at].token == Token::Mark("(")
+    }
+
     fn atom(&mut self) -> Result<Term, String> {
+        if self.is_enclosed(self.at) {
+            return self.fail("an atom");
+        }
         let atom = self.term()?;
         let atom = as_atom(atom);
         if is_atom(&atom) { Ok(atom) } else { self.fail("an atom before this") }
@@ -460,14 +747,17 @@ impl Parser {
         let mut out = Reading::default();
         loop {
             let mut all = Vec::new();
-            self.literal(false, &mut all)?;
+            self.is_head = true;
+            let result = self.literal(false, &mut all);
+            self.is_head = false;
+            result?;
             match all.pop() {
                 Some(Literal::Atom(0, atom)) => {
                     let element = self.element(atom)?;
                     out.elements.push(element);
                 }
                 Some(last) => {
-                    if self.sees(":") && !matches!(last, Literal::Aggregate(_)) {
+                    if self.sees(":") && !matches!(last, Literal::Aggregate(_) | Literal::Theory(_, _)) {
                         return self.unsupported("a condition on such a head");
                     }
                     all.push(last);
@@ -513,12 +803,33 @@ impl Parser {
         Ok(Element { atom, condition })
     }
 
+    /// The tuple by which a literal counts in `{..}`, and its conditions, once for each part of a pool.
+    fn counted(&mut self, all: Vec<Literal>) -> Vec<(Vec<Term>, Vec<Literal>)> {
+        if let [Literal::Atom(nots, atom)] = &all[..] {
+            let nots = *nots;
+            let mut out = Vec::new();
+            // As clingo has it, so that an atom doesn't count again.
+            for (atom, mut condition) in self.singles(atom) {
+                condition.push(Literal::Atom(nots, atom.clone()));
+                out.push((vec![Term::Num(nots as i64), atom], condition));
+            }
+            return out;
+        }
+        let mut tuple = Vec::new();
+        for it in all.iter() {
+            if let Literal::Compare(a, rel, b) = it {
+                tuple.extend([Term::Num(3 + *rel as i64), a.clone(), b.clone()]);
+            }
+        }
+        vec![(tuple, all)]
+    }
+
     /// `{a : c; b} >= 1`, or `#sum{1 : a : c; 2 : b} >= 1`, after a guard on its left.
     fn choice(&mut self, left: Option<(Rel, Term)>) -> Result<Reading, String> {
         let is_set = self.sees("{");
         let fold = self.fold();
         self.expect("{")?;
-        let (mut elements, mut members) = (Vec::new(), Vec::new());
+        let (mut elements, mut members, mut has_others) = (Vec::new(), Vec::new(), false);
         while !self.sees("}") {
             let mut tuple = Vec::new();
             if !is_set {
@@ -530,14 +841,38 @@ impl Parser {
                 }
                 self.expect(":")?;
             }
-            let atom = self.atom()?;
+            let mut literals = Vec::new();
+            self.is_head = true;
+            let result = self.literal(false, &mut literals);
+            self.is_head = false;
+            result?;
+            let atom = match &literals[..] {
+                [Literal::Atom(0, atom)] => atom.clone(),
+                _ => {
+                    // This can't be chosen, but it counts.
+                    has_others = true;
+                    let condition = self.element(Term::Num(0))?.condition;
+                    for (own, mut all) in self.counted(literals) {
+                        all.extend(condition.iter().cloned());
+                        members.push(Member { tuple: if is_set { own } else { tuple.clone() }, is_atom: false, condition: all });
+                    }
+                    if !self.takes(";") {
+                        break;
+                    }
+                    continue;
+                }
+            };
             let mut element = self.element(atom)?;
             // Clingo leaves out an element without a weight, so its atom can't be chosen either.
-            let has_weight = is_set || fold == Fold::Count || !tuple.is_empty();
+            let is_ignored = fold == Fold::SumPlus && matches!(tuple.first(), Some(Term::Num(it)) if *it < 0);
+            let has_weight = !is_ignored && (is_set || fold == Fold::Count || !tuple.is_empty());
             if let (Fold::Sum | Fold::SumPlus, Some(it)) = (fold, tuple.first()) {
                 if !matches!(it, Term::Num(_)) {
-                    let same = Term::Bin(Op::Add, Box::new(it.clone()), Box::new(Term::Num(0)));
+                    let same = Term::Bin(Op::Add, Box::new(it.clone()), Box::new(Term::Num(0)), Place::default());
                     element.condition.push(Literal::Compare(same, Rel::Eq, it.clone()));
+                    if fold == Fold::SumPlus {
+                        element.condition.push(Literal::Compare(it.clone(), Rel::Ge, Term::Num(0)));
+                    }
                 }
             }
             let counted = if is_set { self.singles(&element.atom) } else { vec![(element.atom.clone(), Vec::new())] };
@@ -565,7 +900,8 @@ impl Parser {
 
         let mut out = Reading { elements, ..Reading::default() };
         let bounds = match &guards[..] {
-            _ if !is_set => None,
+            _ if !is_set || has_others && !guards.is_empty() => None,
+            _ if guards.iter().any(|it| has_pool(&it.1)) => None,
             [] => Some((None, None)),
             [(Rel::Ge, it)] => Some((Some(it.clone()), None)),
             [(Rel::Le, it)] => Some((None, Some(it.clone()))),
@@ -574,7 +910,14 @@ impl Parser {
             _ => None,
         };
         if bounds.is_none() && !guards.is_empty() {
-            out.against = Some(Literal::Aggregate(Aggregate { nots: 1, fold, members, guards, is_split: false }));
+            // If a guard has no value, there is nothing to choose either.
+            for (_, it) in guards.iter() {
+                let is_simple = matches!(it, Term::Num(_) | Term::Str(_) | Term::Var(_)) || matches!(it, Term::Fun(_, all) if all.is_empty());
+                if !is_simple {
+                    out.body.push(Literal::Compare(it.clone(), Rel::Eq, it.clone()));
+                }
+            }
+            out.against = Some(Literal::Aggregate(Aggregate { nots: 1, fold, members, guards, split: Vec::new() }));
         }
         out.choice = Some(bounds.unwrap_or((None, None)));
         Ok(out)
@@ -588,7 +931,7 @@ impl Parser {
             self.literal(in_body, &mut all)?;
             if in_body && self.takes(":") {
                 let literal = match all.pop() {
-                    Some(it) if all.len() == count && !matches!(it, Literal::Aggregate(_)) => it,
+                    Some(it) if all.len() == count && !matches!(it, Literal::Aggregate(_) | Literal::Theory(_, _)) => it,
                     _ => return self.fail("one literal before a condition, and"),
                 };
                 let is_bare = self.sees(";") || self.sees(".");
@@ -663,15 +1006,12 @@ impl Parser {
         self.expect("{")?;
         let mut members = Vec::new();
         while !self.sees("}") {
-            let mut heads = Vec::new();
+            let (mut heads, mut is_atom) = (Vec::new(), false);
             if is_set {
-                let nots = self.nots();
-                let atom = self.atom()?;
-                // As clingo has it, so that an atom doesn't count again.
-                for (atom, mut condition) in self.singles(&atom) {
-                    condition.push(Literal::Atom(nots, atom.clone()));
-                    heads.push((vec![Term::Num(nots as i64), atom], condition));
-                }
+                let mut literals = Vec::new();
+                self.literal(false, &mut literals)?;
+                is_atom = matches!(literals[..], [Literal::Atom(_, _)]);
+                heads = self.counted(literals);
             } else {
                 let mut tuple = Vec::new();
                 if !self.sees(":") {
@@ -686,7 +1026,7 @@ impl Parser {
             let more = if has_condition { self.literals(false)? } else { Vec::new() };
             for (tuple, mut condition) in heads {
                 condition.extend(more.iter().cloned());
-                members.push(Member { tuple, is_atom: is_set, condition });
+                members.push(Member { tuple, is_atom, condition });
             }
             if !self.takes(";") {
                 break;
@@ -705,12 +1045,19 @@ impl Parser {
             fold,
             members,
             guards,
-            is_split: false,
+            split: Vec::new(),
         }))
     }
 
     fn literal(&mut self, in_body: bool, all: &mut Vec<Literal>) -> Result<(), String> {
         let nots = self.nots();
+        if self.sees_theory() {
+            if !in_body {
+                return self.fail("no theory atom here");
+            }
+            all.push(Literal::Theory(nots, self.theory_atom()?));
+            return Ok(());
+        }
         if self.sees_aggregate() {
             all.push(self.aggregate(nots, None, in_body)?);
             return Ok(());
@@ -729,6 +1076,7 @@ impl Parser {
             }
         }
 
+        let first = self.at;
         let mut left = self.term()?;
         if self.sees_aggregate() {
             all.push(self.aggregate(nots, Some((Rel::Ge, left)), in_body)?);
@@ -765,8 +1113,11 @@ impl Parser {
         }
         if all.len() == start {
             let left = as_atom(left);
-            if !is_atom(&left) {
+            if !is_atom(&left) || self.is_enclosed(first) {
                 return self.fail("a comparison");
+            }
+            if !self.is_head {
+                self.mention(&left, first);
             }
             all.push(Literal::Atom(nots, left));
         }
@@ -780,7 +1131,7 @@ impl Parser {
             return Err(format!("line {}: this term nests too deeply", self.line()));
         }
         let mut term = self.binary(1)?;
-        if self.takes("..") {
+        while self.takes("..") {
             let end = self.binary(1)?;
             term = Term::Range(Box::new(term), Box::new(end));
         }
@@ -789,6 +1140,7 @@ impl Parser {
     }
 
     fn binary(&mut self, least: u8) -> Result<Term, String> {
+        let start = self.at;
         let mut left = self.unary()?;
         loop {
             let (op, level) = match self.peek() {
@@ -808,7 +1160,7 @@ impl Parser {
             }
             let right = self.binary(if op == Op::Pow { level } else { level + 1 })?;
             self.depth -= 1;
-            left = Term::Bin(op, Box::new(left), Box::new(right));
+            left = Term::Bin(op, Box::new(left), Box::new(right), self.since(start));
         }
     }
 
@@ -817,6 +1169,7 @@ impl Parser {
         if !is_minus && !self.sees("~") {
             return self.primary();
         }
+        let start = self.at;
         self.step();
         self.depth += 1;
         if self.depth > MAX_DEPTH {
@@ -826,8 +1179,8 @@ impl Parser {
         self.depth -= 1;
         Ok(match of {
             Term::Num(it) if is_minus => Term::Num(-it),
-            _ if is_minus => Term::Neg(Box::new(of)),
-            _ => Term::Not(Box::new(of)),
+            _ if is_minus => Term::Neg(Box::new(of), self.since(start)),
+            _ => Term::Not(Box::new(of), self.since(start)),
         })
     }
 
@@ -852,7 +1205,7 @@ impl Parser {
     }
 
     fn primary(&mut self) -> Result<Term, String> {
-        let token = self.peek().clone();
+        let (token, start) = (self.peek().clone(), self.at);
         match token {
             Token::Num(it) => {
                 self.step();
@@ -905,11 +1258,28 @@ impl Parser {
                 }
                 Ok(one_or_pool(all))
             }
+            Token::Mark("@") => {
+                self.step();
+                let name = self.name()?;
+                let mut all = Vec::new();
+                if self.takes("(") {
+                    for (arguments, _) in self.arguments()? {
+                        all.push(Term::Call(name.clone(), arguments, self.since(start)));
+                    }
+                } else {
+                    all.push(Term::Call(name, Vec::new(), self.since(start)));
+                }
+                Ok(one_or_pool(all))
+            }
             Token::Mark("|") => {
                 self.step();
-                let of = self.term()?;
+                let mut all = vec![self.term()?];
+                while self.takes(";") {
+                    all.push(self.term()?);
+                }
                 self.expect("|")?;
-                Ok(Term::Abs(Box::new(of)))
+                let place = self.since(start);
+                Ok(one_or_pool(all.into_iter().map(|it| Term::Abs(Box::new(it), place.clone())).collect()))
             }
             _ => self.fail("a term"),
         }
@@ -919,16 +1289,27 @@ impl Parser {
 /// `not` of these comparisons together, as a count of one that holds if they do.
 fn not_all(all: Vec<Literal>) -> Literal {
     let members = vec![Member { tuple: vec![Term::Num(1)], is_atom: false, condition: all }];
-    Literal::Aggregate(Aggregate { nots: 1, fold: Fold::Count, members, guards: vec![(Rel::Ge, Term::Num(1))], is_split: false })
+    Literal::Aggregate(Aggregate { nots: 1, fold: Fold::Count, members, guards: vec![(Rel::Ge, Term::Num(1))], split: Vec::new() })
 }
 
 /// Whether this stands for several terms.
+fn has_pool(term: &Term) -> bool {
+    match term {
+        Term::Pool(_) => true,
+        Term::Fun(_, all) | Term::Call(_, all, _) => all.iter().any(has_pool),
+        Term::Bin(_, a, b, _) => has_pool(a) || has_pool(b),
+        Term::Range(a, b) => has_pool(a) || has_pool(b),
+        Term::Neg(a, _) | Term::Not(a, _) | Term::Abs(a, _) => has_pool(a),
+        _ => false,
+    }
+}
+
 fn has_many(term: &Term) -> bool {
     match term {
-        Term::Pool(_) | Term::Range(_, _) => true,
+        Term::Pool(_) | Term::Range(_, _) | Term::Call(_, _, _) => true,
         Term::Fun(_, all) => all.iter().any(has_many),
-        Term::Bin(_, a, b) => has_many(a) || has_many(b),
-        Term::Neg(a) | Term::Not(a) | Term::Abs(a) => has_many(a),
+        Term::Bin(_, a, b, _) => has_many(a) || has_many(b),
+        Term::Neg(a, _) | Term::Not(a, _) | Term::Abs(a, _) => has_many(a),
         _ => false,
     }
 }
@@ -943,7 +1324,7 @@ fn conditional(literal: Literal, condition: Vec<Literal>) -> Literal {
                 variables(a, &mut names);
                 variables(b, &mut names);
             }
-            Literal::Aggregate(_) => {}
+            Literal::Aggregate(_) | Literal::Theory(_, _) => {}
         }
     }
     let tuple = |first: i64| {
@@ -957,7 +1338,7 @@ fn conditional(literal: Literal, condition: Vec<Literal>) -> Literal {
         Member { tuple: tuple(1), is_atom: false, condition },
         Member { tuple: tuple(0), is_atom: false, condition: both },
     ];
-    Literal::Aggregate(Aggregate { nots: 0, fold: Fold::All, members, guards: Vec::new(), is_split: false })
+    Literal::Aggregate(Aggregate { nots: 0, fold: Fold::All, members, guards: Vec::new(), split: Vec::new() })
 }
 
 /// The variables that a whole rule with this body shares.
@@ -971,6 +1352,7 @@ fn shared_variables(body: &[Literal]) -> Vec<String> {
                 variables(b, &mut out);
             }
             Literal::Aggregate(it) => it.guards.iter().for_each(|it| variables(&it.1, &mut out)),
+            Literal::Theory(_, it) => variables(&it.name, &mut out),
         }
     }
     out
@@ -981,7 +1363,7 @@ fn comparison_variables(all: &[Literal]) -> Vec<String> {
     let mut out = Vec::new();
     for it in all.iter() {
         match it {
-            Literal::Atom(_, _) => {}
+            Literal::Atom(_, _) | Literal::Theory(_, _) => {}
             Literal::Compare(_, _, _) => out.extend(shared_variables(std::slice::from_ref(it))),
             Literal::Aggregate(it) => it.members.iter().for_each(|it| out.extend(comparison_variables(&it.condition))),
         }
@@ -997,16 +1379,16 @@ fn variables(term: &Term, out: &mut Vec<String>) {
                 out.push(it.clone());
             }
         }
-        Term::Fun(_, all) | Term::Pool(all) => {
+        Term::Fun(_, all) | Term::Pool(all) | Term::Call(_, all, _) => {
             for it in all.iter() {
                 variables(it, out);
             }
         }
-        Term::Bin(_, a, b) | Term::Range(a, b) => {
+        Term::Bin(_, a, b, _) | Term::Range(a, b) => {
             variables(a, out);
             variables(b, out);
         }
-        Term::Neg(a) | Term::Not(a) | Term::Abs(a) => variables(a, out),
+        Term::Neg(a, _) | Term::Not(a, _) | Term::Abs(a, _) => variables(a, out),
         _ => {}
     }
 }

@@ -1,0 +1,11 @@
+--- a/rattle/compiler/cli/rattle/src/proved.rt
++++ b/rattle/compiler/cli/rattle/src/proved.rt
+@@ -131,7 +131,7 @@
+ ) -> Result<Vec<u8>, String> {
+     let is_bin = matches!(arguments.crate_type, CrateType::Bin);
+     let optimized = if matches!(arguments.level(), cli::arguments::Level::O3) {
+-        if !is_bin {
++        if !is_bin && !matches!(arguments.crate_type, CrateType::Cdylib) {
+             if arguments.refuses_fallback {
+                 return Err(String::from(
+                     "error: `-O3 --no-fallback` is not yet supported with `--crate-type cdylib|staticlib`",

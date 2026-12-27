@@ -4,14 +4,15 @@
 //! That `#max` is at least some term says that an item counts whose first term is. So this is a `#count` of these items
 //! that has to come to at least 1, and `#min` is the same with the order turned around.
 
-use crate::compile::{Expr, Total};
+use crate::compile::{Expr, Counted, Total};
 use crate::join::{Join, Plan, compares, eval};
+use crate::heads::{Disjunction, Given};
 use crate::values::Value;
 use crate::write::{after_colon, literals};
 use crate::{Atom, Grounder, HIDDEN};
 use stable::{Head, Rule};
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use text::{Fold, Rel};
 
 /// What an atom without a name stands for.
@@ -25,6 +26,8 @@ pub enum Hidden {
     Item(usize, usize),
     /// The first items of a sum come to at least this.
     Sum(usize, usize, i64),
+    /// A sum comes to something else than this, in a rule whose head its items may depend on.
+    Differs(usize, i64),
 }
 
 /// The positive and negative atoms of a condition.
@@ -48,6 +51,8 @@ pub struct Sum {
     /// For each item, an atom and whether it has to be true.
     signs: Vec<(usize, bool)>,
     atoms: HashMap<(usize, i64), usize>,
+    /// The atoms that say that the total is something else.
+    others: HashMap<i64, usize>,
     /// Some rule needs it for an atom that its items may depend on.
     pub is_recursive: bool,
 }
@@ -56,6 +61,7 @@ impl Sum {
     /// Drops the hidden atoms from this one on, whose rules are gone.
     pub fn forget(&mut self, first: usize) {
         self.atoms.retain(|_, it| *it < first);
+        self.others.retain(|_, it| *it < first);
         if self.signs.iter().any(|it| it.0 >= first) {
             self.signs.clear();
         }
@@ -92,11 +98,16 @@ pub struct Extreme {
     open: Vec<(u32, Item)>,
 }
 
-/// A condition in a body whose atoms may depend on its own rule's head.
+/// A sum that has to come to at least this, or must not.
+type Side = (usize, i64, bool);
+
+/// A hidden atom that is true if one of these sides holds, and whose rules read some items in the answer that may depend
+/// on this atom.
 pub struct Asked {
-    pub sum: usize,
-    pub atoms: Vec<usize>,
-    pub line: usize,
+    head: usize,
+    sides: Vec<Side>,
+    /// What the items stand for.
+    atoms: Vec<usize>,
 }
 
 /// What a body's `a : c` leaves: these literals, and these sums of `-1 : c` and `1 : a`, each of which has to come to at
@@ -112,14 +123,18 @@ const MOST_TOTALS: usize = 1_000_000;
 
 impl Grounder {
     pub fn add_hidden(&mut self, hidden: Hidden) -> usize {
+        let row = if hidden == Hidden::Not(usize::MAX) { 0 } else { self.kinds.len() as u32 };
+        if row > 0 {
+            self.kinds.push(hidden);
+        }
         self.atoms.push(Atom {
-            pred: HIDDEN,
-            at: Vec::new(),
+            pred: HIDDEN as u32,
+            row,
             is_possible: true,
             is_fact: false,
-            hidden,
+            is_old: true,
+            is_external: false,
         });
-        self.opposite.push(None);
         self.atoms.len() - 1
     }
 
@@ -139,7 +154,7 @@ impl Grounder {
             return Ok(*it);
         }
         if total.fold == Fold::All {
-            let wish = self.wish(total, plans, binding, mode, line)?;
+            let wish = self.wish(total, plans, binding);
             self.wishes.push(wish);
             seen.insert(key, (0, self.wishes.len() - 1));
             return Ok((0, self.wishes.len() - 1));
@@ -171,11 +186,6 @@ impl Grounder {
                         _ => continue,
                     },
                 };
-                if weight < 0 && mode == Mode::Recursive {
-                    return Err(format!(
-                        "line {line}: a `#sum` that depends on its own rule's head can't have negative numbers yet"
-                    ));
-                }
                 let place = match places.get(&tuple) {
                     Some(it) => *it,
                     None => {
@@ -214,26 +224,49 @@ impl Grounder {
         Ok((settled, sum))
     }
 
-    fn wish(&mut self, total: &Total, plans: &[Plan], binding: &[u32], mode: Mode, line: usize) -> Result<Wish, String> {
-        // For the values of its variables, the instances of the condition, and those with the literal too.
+    /// What is left of a member's condition for each binding, with its tuple but for the first term. Or only for the first.
+    fn instances(&mut self, member: &Counted, plan: &Plan, binding: &[u32], is_first: bool) -> Vec<(Body, Vec<u32>)> {
+        let mut join = Join::new(&self.tables, &mut self.values, binding.to_vec());
+        join.is_first = is_first;
+        join.run(&plan.steps);
+        let found = join.found;
+        let mut out = Vec::new();
+        for local in found.chunks(binding.len().max(1)) {
+            if let Some(cond) = self.body(&member.conds, local) {
+                if let Some(tuple) = self.tuple(&member.tuple[1..], local) {
+                    out.push((cond, tuple));
+                }
+            }
+        }
+        out
+    }
+
+    fn wish(&mut self, total: &Total, plans: &[Plan], binding: &[u32]) -> Wish {
+        // The instances of the condition, and those with the literal too, each with the values of its variables.
+        let is_asked = |member: &Counted| matches!(member.tuple.first(), Some(Expr::Const(it)) if self.values.number(*it) == Some(1));
+        let asked: Vec<bool> = total.members.iter().map(is_asked).collect();
+        let mut found: Vec<Vec<(Body, Vec<u32>)>> = Vec::new();
+        found.resize_with(asked.len(), Vec::new);
+        for i in (0..asked.len()).filter(|it| !asked[*it]) {
+            found[i] = self.instances(&total.members[i], &plans[i], binding, false);
+        }
+        let is_met = found.iter().any(|it| !it.is_empty());
+        for i in (0..asked.len()).filter(|it| asked[*it]) {
+            // Without an instance where the literal holds too, one that surely holds is enough.
+            if !is_met && self.instances(&total.members[i], &plans[i], binding, true).iter().any(|it| it.0.0.is_empty() && it.0.1.is_empty()) {
+                return None;
+            }
+            found[i] = self.instances(&total.members[i], &plans[i], binding, false);
+        }
         let mut places: HashMap<Vec<u32>, usize> = HashMap::new();
         let mut groups: Vec<(Vec<Body>, Vec<Body>)> = Vec::new();
-        for i in 0..total.members.len() {
-            let member = &total.members[i];
-            let mut join = Join::new(&self.tables, &mut self.values, binding.to_vec());
-            join.run(&plans[i].steps);
-            let found = join.found;
-            for local in found.chunks(binding.len().max(1)) {
-                let (cond, tuple) = match (self.body(&member.conds, local), self.tuple(&member.tuple, local)) {
-                    (Some(cond), Some(tuple)) => (cond, tuple),
-                    _ => continue,
-                };
-                let place = *places.entry(tuple[1..].to_vec()).or_insert(groups.len());
+        for (i, all) in found.into_iter().enumerate() {
+            for (cond, tuple) in all {
+                let place = *places.entry(tuple).or_insert(groups.len());
                 if place == groups.len() {
                     groups.push((Vec::new(), Vec::new()));
                 }
-                let is_asked = self.values.number(tuple[0]) == Some(1);
-                let list = if is_asked { &mut groups[place].0 } else { &mut groups[place].1 };
+                let list = if asked[i] { &mut groups[place].0 } else { &mut groups[place].1 };
                 if !list.contains(&cond) {
                     list.push(cond);
                 }
@@ -250,7 +283,7 @@ impl Grounder {
                 }
                 let is_settled = cond.0.is_empty() && cond.1.is_empty();
                 if is_settled && left.is_empty() {
-                    return Ok(None);
+                    return None;
                 }
                 if is_settled && left.len() == 1 {
                     let (mut pos, mut neg) = left.remove(0);
@@ -258,8 +291,6 @@ impl Grounder {
                     body.1.append(&mut neg);
                     continue;
                 }
-                let current: Vec<usize> =
-                    cond.0.iter().copied().filter(|it| self.tables[self.atoms[*it].pred].is_current).collect();
                 let mut items = Vec::new();
                 if !is_settled {
                     items.push(Item { weight: -1, tuple: vec![less], conds: vec![cond] });
@@ -270,13 +301,10 @@ impl Grounder {
                 }
                 let least = if is_settled { 1 } else { 0 };
                 let sum = self.sum(Fold::Sum, items);
-                if mode == Mode::Recursive && !current.is_empty() {
-                    self.asked.push(Asked { sum, atoms: current, line });
-                }
                 sums.push((sum, least));
             }
         }
-        Ok(Some((body, sums)))
+        Some((body, sums))
     }
 
     fn extreme(&mut self, is_max: bool, items: Vec<(Item, bool)>) -> usize {
@@ -365,6 +393,7 @@ impl Grounder {
             high,
             signs: Vec::new(),
             atoms: HashMap::new(),
+            others: HashMap::new(),
             is_recursive: false,
         });
         id
@@ -430,11 +459,21 @@ impl Grounder {
         if self.sums[sum].signs.is_empty() && count > 0 {
             self.write_items(sum);
         }
+        // What may depend on the head, and makes the total smaller.
+        let current = if mode == Mode::Recursive { self.current(sum, -1) } else { Vec::new() };
+        if !is_true && !current.is_empty() {
+            // Then `not` isn't enough, so this asks how large the total is with all numbers turned around.
+            let sum = self.turned(sum);
+            return self.threshold((-settled, sum), 1 - least, true, mode, body);
+        }
         let mut left = Vec::new();
         let mut own: Body = (Vec::new(), Vec::new());
         let can_hold = self.require(sum, count, least - settled, is_true, &mut own, &mut left);
         if mode != Mode::Plain {
             self.sums[sum].is_recursive = true;
+        }
+        if let (false, Some(head)) = (current.is_empty(), own.0.first()) {
+            self.asked.push(Asked { head: *head, sides: vec![(sum, least - settled, true)], atoms: current });
         }
         if mode == Mode::InAnswer {
             // It isn't enough here that it holds because of the rule's own head, but `not not` allows that.
@@ -458,7 +497,7 @@ impl Grounder {
             if self.require(sum, count - 1, sometimes, true, &mut one, &mut left) {
                 if is_true != (weight > 0) {
                     one.1.push(item);
-                } else if !is_true && self.atoms[item].pred != HIDDEN && self.tables[self.atoms[item].pred].is_current {
+                } else if !is_true && self.atoms[item].pred() != HIDDEN && self.tables[self.atoms[item].pred()].is_current {
                     // The item needs `not` of the atom, so what holds without the item needs `not not`, and no rule for it.
                     let opposite = self.hidden(item);
                     one.1.push(opposite);
@@ -482,13 +521,16 @@ impl Grounder {
             body.1.append(&mut neg);
             return Ok(sums.into_iter().all(|(sum, least)| self.threshold((0, sum), least, true, mode, body)));
         }
-        for (rel, expr) in given.guards.iter() {
+        for (i, (rel, expr)) in given.guards.iter().enumerate() {
+            let is_split = mode == Mode::Recursive && given.split.get(i) == Some(&true);
             let value = match eval(expr, binding, &mut self.values) {
                 Some(it) => it,
                 None => return Ok(false),
             };
             let is_max = given.fold == Fold::Max;
             let can_hold = match self.values.number(value) {
+                _ if is_split && (is_max || given.fold == Fold::Min) => self.misses(total.1, value, body),
+                Some(it) if is_split => self.differs(total, it, body),
                 _ if is_max || given.fold == Fold::Min => match (rel, is_max) {
                     (Rel::Ge, true) | (Rel::Le, false) => self.reach(total.1, value, false, true, mode, body),
                     (Rel::Gt, true) | (Rel::Lt, false) => self.reach(total.1, value, true, true, mode, body),
@@ -521,10 +563,99 @@ impl Grounder {
         Ok(true)
     }
 
-    /// A sum counts on it that its condition doesn't depend on whether the sum is enough, and a disjunction reads its heads'
-    /// conditions in the answer, which is only right if they don't depend on the heads. This goes by the atoms, since one
-    /// step of a plan may depend on the step before it.
-    pub fn check_asked(&self) -> Result<(), String> {
+    /// The atoms of items that may depend on the head whose rule is written now, if their number has this sign.
+    fn current(&mut self, sum: usize, sign: i64) -> Vec<usize> {
+        let is_current = |it: usize| {
+            let pred = self.atoms[it].pred();
+            pred < self.tables.len() && self.tables[pred].is_current
+        };
+        let mut is_any = false;
+        for item in self.sums[sum].items.iter().filter(|it| it.weight * sign > 0) {
+            is_any = is_any || item.conds.iter().any(|it| it.0.iter().any(|it| is_current(*it)));
+        }
+        if !is_any {
+            return Vec::new();
+        }
+        if self.sums[sum].signs.is_empty() {
+            self.write_items(sum);
+        }
+        let it = &self.sums[sum];
+        it.items.iter().zip(it.signs.iter()).filter(|(item, sign_of)| item.weight * sign > 0 && sign_of.1).map(|it| it.1.0).collect()
+    }
+
+    /// The same sum with all numbers turned around.
+    fn turned(&mut self, sum: usize) -> usize {
+        let is_count = self.sums[sum].fold == 0;
+        let mut items = self.sums[sum].items.clone();
+        for item in items.iter_mut() {
+            item.weight = -item.weight;
+            let weight = self.values.add(Value::Num(item.weight));
+            if is_count { item.tuple.insert(0, weight) } else { item.tuple[0] = weight }
+        }
+        self.sum(Fold::Sum, items)
+    }
+
+    /// Adds to the body that the total isn't this number, where its items may depend on the rule's head.
+    fn differs(&mut self, (settled, sum): (i64, usize), value: i64, body: &mut Body) -> bool {
+        let value = value - settled;
+        let count = self.sums[sum].items.len();
+        let (low, high) = (self.sums[sum].low[count], self.sums[sum].high[count]);
+        if value < low || value > high || low == high {
+            return value != low;
+        }
+        self.sums[sum].is_recursive = true;
+        if let Some(it) = self.sums[sum].others.get(&value) {
+            body.0.push(*it);
+            return true;
+        }
+        let head = self.add_hidden(Hidden::Differs(sum, value));
+        self.sums[sum].others.insert(value, head);
+        body.0.push(head);
+        let mut atoms = self.current(sum, 1);
+        atoms.append(&mut self.current(sum, -1));
+        let sides = vec![(sum, value + 1, true), (sum, value, false)];
+        for (sum, least, is_true) in sides.iter() {
+            let mut body = (Vec::new(), Vec::new());
+            if self.threshold((0, *sum), *least, *is_true, Mode::Plain, &mut body) {
+                self.rules.push(Rule { head: Head::Atom(head), pos: body.0, neg: body.1 });
+            }
+        }
+        if !atoms.is_empty() {
+            self.asked.push(Asked { head, sides, atoms });
+        }
+        true
+    }
+
+    /// The same for a `#min` or a `#max`. It holds if some item is better, or if none is as good. So each that is as good
+    /// counts -1, and a better one makes up for all of these.
+    fn misses(&mut self, which: usize, value: u32, body: &mut Body) -> bool {
+        let it = &self.extremes[which];
+        if self.is_better(it.is_max, it.settled, value) {
+            return true;
+        }
+        let is_settled = it.settled == value;
+        let (better, same): (Vec<_>, Vec<_>) = it.open.iter().filter(|it| !self.is_better(self.extremes[which].is_max, value, it.0)).cloned().partition(|it| it.0 != value);
+        // If a settled item is as good, then only a better one helps.
+        let count = if is_settled { 1 } else { same.len() as i64 };
+        let mut items = Vec::new();
+        for (weight, all) in [(count.max(1), better), (-1, same)] {
+            if weight < 0 && is_settled {
+                continue;
+            }
+            for (_, mut item) in all {
+                item.tuple.insert(0, self.values.add(Value::Num(weight)));
+                item.weight = weight;
+                items.push(item);
+            }
+        }
+        items.sort_by(|a, b| (a.weight.abs(), a.weight, &a.tuple).cmp(&(b.weight.abs(), b.weight, &b.tuple)));
+        let sum = self.sum(Fold::Sum, items);
+        self.threshold((0, sum), if is_settled { 1 } else { 0 }, true, Mode::Recursive, body)
+    }
+
+    /// What reads an item in the answer is only right if the item doesn't depend on that. This goes by the atoms, since one
+    /// step of a plan may depend on the step before it. Where an item does, new rules are written.
+    pub fn check_asked(&mut self) -> Result<(), String> {
         if self.asked.is_empty() && self.eithers.iter().all(|it| it.heads.iter().all(|it| it.cond.0.is_empty())) {
             return Ok(());
         }
@@ -552,35 +683,174 @@ impl Grounder {
                 }
             }
         }
-        let mut pairs = Vec::new();
         for it in self.asked.iter() {
-            for total in self.sums[it.sum].atoms.values() {
-                uses[*total].extend_from_slice(&it.atoms);
-                pairs.extend(it.atoms.iter().map(|atom| (*total, *atom, it.line, false)));
-            }
+            uses[it.head].extend_from_slice(&it.atoms);
         }
-        for it in self.eithers.iter().filter(|it| can_hold(&it.pos, &it.neg)) {
+        let mut pairs = Vec::new();
+        for (i, it) in self.eithers.iter().enumerate().filter(|it| can_hold(&it.1.pos, &it.1.neg)) {
             for head in it.heads.iter().filter(|it| can_hold(&it.cond.0, &it.cond.1)) {
                 uses[head.atom].extend_from_slice(&head.cond.0);
-                pairs.extend(head.cond.0.iter().map(|atom| (head.atom, *atom, it.line, true)));
+                pairs.extend(head.cond.0.iter().map(|atom| (head.atom, *atom, i)));
             }
         }
         let mut component_of = vec![0; self.atoms.len()];
-        for (i, all) in crate::components::find(&uses).iter().enumerate() {
+        for (i, all) in tables::components::find(&uses).iter().enumerate() {
             for it in all.iter() {
                 component_of[*it] = i;
             }
         }
-        match pairs.iter().find(|it| component_of[it.0] == component_of[it.1]) {
-            Some((_, _, line, true)) => {
-                Err(format!("line {line}: a condition in a disjunction can't depend on the disjunction's heads yet"))
-            }
-            Some(it) => Err(format!(
-                "line {}: a condition in a body can't depend on its own rule's head yet, only what is before the `:` can",
-                it.2
-            )),
-            None => Ok(()),
+        pairs.retain(|it| component_of[it.0] == component_of[it.1]);
+        let mut done = HashSet::new();
+        let first = self.done.1;
+        for i in pairs.into_iter().map(|it| it.2).filter(|it| *it >= first) {
+            self.write_looped(i);
         }
+        for it in std::mem::take(&mut self.asked) {
+            let is_same = |atom: usize| component_of[it.head] == component_of[atom];
+            if it.atoms.iter().any(|it| is_same(*it)) && done.insert(it.head) {
+                self.write_asked(it.head, &it.sides, &is_same);
+            }
+        }
+        if !done.is_empty() {
+            // The rules that they had are only right without such a loop.
+            let first = self.done.0;
+            self.rules.change(|all| {
+                let mut new = all.split_off(first);
+                new.retain(|it| !matches!(&it.head, Head::Atom(it) if done.contains(it)));
+                all.append(&mut new);
+            });
+            for (head, body) in std::mem::take(&mut self.written) {
+                self.rules.push(Rule { head: Head::Atom(head), pos: body.0, neg: body.1 });
+            }
+            self.has_false = true;
+        }
+        Ok(())
+    }
+
+    /// Writes a disjunction whose conditions depend on its heads. As clingo does it, an atom for a head with its condition
+    /// takes the head's place, and the head needs both that and the condition.
+    fn write_looped(&mut self, at: usize) {
+        if self.eithers[at].shown.is_some() {
+            return;
+        }
+        let heads = self.eithers[at].heads.clone();
+        let mut whole = Vec::new();
+        for (i, it) in heads.iter().enumerate() {
+            if it.is_plain() {
+                whole.push(it.atom);
+                continue;
+            }
+            // Another disjunction may have the same head and condition, but not in a loop. So this atom is its own.
+            let own = self.add_nameless();
+            let (pos, neg) = it.cond.clone();
+            for atom in self.eithers[at].needs[i].clone() {
+                self.rules.push(Rule { head: Head::Constraint, pos: vec![own, atom], neg: Vec::new() });
+            }
+            for (head, more) in [(it.atom, own), (own, it.atom)] {
+                let mut pos = pos.clone();
+                pos.push(more);
+                self.rules.push(Rule { head: Head::Atom(head), pos, neg: neg.clone() });
+            }
+            whole.push(own);
+        }
+        let given = |atom: &usize| Given { atom: *atom, cond: (Vec::new(), Vec::new()) };
+        let it = &mut self.eithers[at];
+        it.heads = whole.iter().map(given).collect();
+        it.whole = whole;
+        it.needs = vec![Vec::new(); heads.len()];
+        it.some = None;
+        it.shown = Some(heads);
+        self.has_false = true;
+    }
+
+    /// Writes rules for a hidden atom that says that one of these sides holds, where some of the items depend on it. As
+    /// Alviano, Faber and Gebser do it, an atom stands for `not` of such an item, and it is true too whenever the hidden
+    /// atom is. So what the hidden atom needs has to hold for all smaller sets of atoms as well.
+    fn write_asked(&mut self, head: usize, sides: &[Side], is_same: &dyn Fn(usize) -> bool) {
+        let mut without: HashMap<usize, usize> = HashMap::new();
+        for (sum, least, is_true) in sides.iter() {
+            let sign = if *is_true { 1 } else { -1 };
+            let mut least = if *is_true { *least } else { 1 - *least };
+            let all: Vec<(i64, usize, bool)> = self.sums[*sum].weights();
+            let mut items = Vec::new();
+            for (i, (weight, atom, is_positive)) in all.into_iter().enumerate() {
+                let weight = weight * sign;
+                let cond: Body = match (weight > 0, is_positive) {
+                    (true, true) => (vec![atom], Vec::new()),
+                    (true, false) => (Vec::new(), vec![atom]),
+                    (false, false) => (Vec::new(), vec![self.hidden(atom)]),
+                    (false, true) if !is_same(atom) => (Vec::new(), vec![atom]),
+                    (false, true) => {
+                        let it = match without.get(&atom) {
+                            Some(it) => *it,
+                            None => self.without(atom, head, is_same),
+                        };
+                        without.insert(atom, it);
+                        (vec![it], Vec::new())
+                    }
+                };
+                if weight < 0 {
+                    least -= weight;
+                }
+                let tuple = vec![self.values.add(Value::Num(weight.abs())), self.values.add(Value::Num(i as i64))];
+                items.push(Item { weight: weight.abs(), tuple, conds: vec![cond] });
+            }
+            items.sort_by_key(|it| it.weight);
+            let sum = self.sum(Fold::Sum, items);
+            let mut body = (Vec::new(), Vec::new());
+            if self.threshold((0, sum), least, true, Mode::Plain, &mut body) {
+                self.written.push((head, body));
+            }
+            self.sums[sum].is_recursive = true;
+        }
+    }
+
+    /// An atom that is true if this one isn't, and also if `head` is.
+    fn without(&mut self, atom: usize, head: usize, is_same: &dyn Fn(usize) -> bool) -> usize {
+        let it = self.add_nameless();
+        let mut whole = self.holding(atom, is_same);
+        whole.push(it);
+        self.rules.push(Rule { head: Head::Atom(it), pos: Vec::new(), neg: vec![atom] });
+        self.rules.push(Rule { head: Head::Atom(it), pos: vec![head], neg: Vec::new() });
+        let given = |atom: usize| Given { atom, cond: (Vec::new(), Vec::new()) };
+        let neg = vec![self.hidden(head)];
+        self.eithers.push(Disjunction {
+            heads: whole.iter().map(|it| given(*it)).collect(),
+            needs: vec![Vec::new(); whole.len()],
+            whole,
+            some: None,
+            pos: Vec::new(),
+            neg,
+            line: 0,
+            shown: Some(Vec::new()),
+        });
+        it
+    }
+
+    /// Atoms of which one has to be true for this one to be. If this one stands for an item with several literals, these
+    /// stand for its conditions. Each of them leads to its literals, so that no smaller set can have it without these.
+    fn holding(&mut self, atom: usize, is_same: &dyn Fn(usize) -> bool) -> Vec<usize> {
+        let (sum, item) = match self.kind_of(atom) {
+            Hidden::Item(sum, item) => (sum, item),
+            _ => return vec![atom],
+        };
+        let mut all = Vec::new();
+        for (pos, neg) in self.sums[sum].items[item].conds.clone() {
+            let own = self.add_nameless();
+            for it in pos.iter() {
+                if is_same(*it) {
+                    self.written.push((*it, (vec![own], Vec::new())));
+                } else {
+                    self.rules.push(Rule { head: Head::Constraint, pos: vec![own], neg: vec![*it] });
+                }
+            }
+            for it in neg.iter() {
+                self.rules.push(Rule { head: Head::Constraint, pos: vec![own, *it], neg: Vec::new() });
+            }
+            self.rules.push(Rule { head: Head::Atom(own), pos, neg });
+            all.push(own);
+        }
+        all
     }
 
     /// Each value that the total may have.
@@ -644,7 +914,7 @@ impl Grounder {
     }
 
     fn literal_texts(&self, body: &Body, names: &[String]) -> Vec<String> {
-        literals(body, names, &|it| self.atoms[it].hidden)
+        literals(body, names, &|it| self.kind_of(it))
     }
 
     /// Each sum as clingo writes it, once all atoms have names.

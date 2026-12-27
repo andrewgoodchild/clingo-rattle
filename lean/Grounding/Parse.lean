@@ -891,6 +891,11 @@ def asBounds : List (Rel × Term) → Option (Option Term × Option Term)
   | [(.ge, t), (.le, u)] => some (some t, some u)
   | _ => none
 
+/-- That this guard has a value. Without one, clingo leaves out the whole rule. -/
+def hasValue : Rel × Term → List Lit
+  | (_, .val _) | (_, .var _) | (_, .fn _ []) => []
+  | (_, t) => [.cmp t .eq t]
+
 /-- A choice with a constraint on what it chooses. -/
 def limited (env : Env) (n : Nat) (left : List (Rel × Term)) (toks : List Token) : Read (List Item) := do
   let (fold, isSet, toks) := match toks with
@@ -912,7 +917,7 @@ def limited (env : Env) (n : Nat) (left : List (Rel × Term)) (toks : List Token
   | none =>
     let count : Agg := ⟨.neg, fold, es.flatMap (·.2), guards⟩
     -- With a rule for each, a condition on one of these atoms doesn't tie the others to it.
-    let each := es.map fun (e, _) => .rule ⟨.choice none [e] none, b.lits, b.aggs, b.conds⟩
+    let each := es.map fun (e, _) => .rule ⟨.choice none [e] none, b.lits ++ guards.flatMap hasValue, b.aggs, b.conds⟩
     return (each ++ [.rule ⟨.constraint, b.lits, b.aggs ++ [count], b.conds⟩], toks)
 
 def wideRule (env : Env) (n : Nat) (toks : List Token) : Read (List Item) :=

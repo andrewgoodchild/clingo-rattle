@@ -18,7 +18,8 @@ struct Item {
 pub struct Costs {
     /// The highest priority comes first.
     pub priorities: Vec<i64>,
-    weights: Vec<Option<(i64, i64)>>,
+    /// Variables with their weights and priorities.
+    weights: Vec<(usize, i64, i64)>,
     /// By literal. For a negative weight, it is the atom's negation that costs more.
     items: Vec<Option<Item>>,
     /// For each priority its literals, those that cost the most first.
@@ -37,14 +38,15 @@ pub struct Costs {
     is_changed: bool,
     /// Each group that was split.
     pub splits: Vec<Split>,
+    first: Vec<i64>,
     /// A literal that says that each group has a true literal, or `NONE`. It is true, and `base` relies on it.
     pub given: Lit,
 }
 
 impl Costs {
-    /// `weights` has a weight and a priority for each atom that costs something.
-    pub fn new(weights: &[Option<(i64, i64)>]) -> Costs {
-        let mut priorities: Vec<i64> = weights.iter().flatten().map(|it| it.1).collect();
+    /// `weights` has the variables that cost something, each with its weight and its priority.
+    pub fn new(weights: Vec<(usize, i64, i64)>) -> Costs {
+        let mut priorities: Vec<i64> = weights.iter().map(|it| it.2).collect();
         priorities.sort_by(|a, b| b.cmp(a));
         priorities.dedup();
         let mut out = Costs {
@@ -52,7 +54,7 @@ impl Costs {
             base: vec![0; priorities.len()],
             low: Vec::new(),
             priorities,
-            weights: weights.to_vec(),
+            weights: Vec::new(),
             items: Vec::new(),
             counted: Vec::new(),
             seen: 0,
@@ -60,16 +62,12 @@ impl Costs {
             is_strict: true,
             is_changed: true,
             splits: Vec::new(),
+            first: Vec::new(),
             given: NONE,
         };
-        for _ in 0..2 * weights.len() {
-            out.items.push(None);
-        }
-        for (atom, it) in weights.iter().enumerate() {
-            let (weight, level) = match it {
-                Some((weight, priority)) if *weight != 0 => (*weight, out.level(*priority)),
-                _ => continue,
-            };
+        out.items.resize_with(2 * weights.iter().map(|it| it.0 + 1).max().unwrap_or(0), || None);
+        for &(atom, weight, priority) in weights.iter().filter(|it| it.1 != 0) {
+            let level = out.level(priority);
             let lit = if weight > 0 { 2 * atom } else { 2 * atom + 1 };
             out.base[level] += weight.min(0);
             out.items[lit] = Some(Item { level, amount: weight.abs() });
@@ -78,7 +76,20 @@ impl Costs {
         for level in 0..out.order.len() {
             out.sort(level);
         }
+        out.weights = weights;
         out.low = out.base.clone();
+        out.first = out.base.clone();
+        out
+    }
+
+    /// What was known to be the least cost after each split.
+    pub fn lowers(&self) -> Vec<Vec<i64>> {
+        let mut now = self.first.clone();
+        let mut out = Vec::new();
+        for it in self.splits.iter() {
+            now[it.level] += it.weight;
+            out.push(now.clone());
+        }
         out
     }
 
@@ -173,10 +184,10 @@ impl Costs {
     }
 
     /// What an answer costs, by priority.
-    pub fn of(&self, model: &[bool]) -> Vec<i64> {
+    pub fn of(&self, model: &dyn Fn(usize) -> bool) -> Vec<i64> {
         let mut out = vec![0; self.priorities.len()];
-        for (atom, it) in self.weights.iter().enumerate() {
-            if let (Some((weight, priority)), true) = (it, model[atom]) {
+        for (atom, weight, priority) in self.weights.iter() {
+            if model(*atom) {
                 out[self.level(*priority)] += *weight;
             }
         }

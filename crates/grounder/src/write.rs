@@ -35,6 +35,7 @@ impl Ground {
     fn aggregate(&self, atom: usize) -> Option<String> {
         match self.hidden[atom] {
             Hidden::Sum(sum, _, least) => Some(format!("{least}<={}", self.sums[sum])),
+            Hidden::Differs(sum, value) => Some(format!("{value}!={}", self.sums[sum])),
             _ => None,
         }
     }
@@ -54,6 +55,10 @@ impl Ground {
         let mut out = String::new();
         // The last rules only say what a head with a condition stands for.
         for rule in self.rules[..self.rules.len() - self.extra].iter() {
+            // It says what a head with a condition stands for.
+            if rule.pos.iter().any(|it| self.names[*it].is_empty() && self.aggregate(*it).is_none()) {
+                continue;
+            }
             let mut line = String::new();
             // The weight, priority and tuple of a weak constraint come last.
             let mut cost = "";
@@ -84,9 +89,13 @@ impl Ground {
             }
             self.write_rule(line, cost, &rule.pos, &rule.neg, &opposite, &mut out);
         }
-        for it in self.disjunctions.iter() {
+        for it in self.disjunctions.iter(){
+            let given = it.shown.as_ref().unwrap_or(&it.heads);
+            if given.is_empty() {
+                continue;
+            }
             let mut heads: Vec<String> = Vec::new();
-            for head in it.heads.iter() {
+            for head in given.iter() {
                 let mut text = self.names[head.atom].clone();
                 if !head.is_plain() {
                     let all = literals(&head.cond, &self.names, &|it| self.hidden[it]);

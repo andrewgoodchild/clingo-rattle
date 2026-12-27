@@ -1,47 +1,106 @@
 //! Finds the bindings of a rule's variables that meet its conditions.
 
-use crate::compile::{Cond, Expr, Pattern};
+use crate::compile::{Cond, Expr, Pattern, Spot};
 use crate::values::{Value, Values};
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use text::{Op, Rel};
+use tables::{Ids, hash};
+use text::{Op, Place, Rel};
 
 pub const UNBOUND: u32 = u32::MAX;
 
-/// The atoms of a predicate that some rule may derive, in the order that they were found.
+const NONE: u32 = u32::MAX;
+
+/// The atoms of a predicate. Each has a row for its arguments.
 pub struct Table {
+    arity: usize,
     /// Its component has been grounded, so no more atoms will come.
     pub settled: bool,
     /// Its component is being grounded, so its atoms may depend on a rule that is written now.
     pub is_current: bool,
-    pub list: Vec<usize>,
-    pub args: Vec<Vec<u32>>,
-    pub ids: HashMap<Vec<u32>, usize>,
+    rows: Vec<u32>,
+    /// The atom of each row.
+    atoms: Vec<u32>,
+    ids: Ids,
+    /// The rows of the atoms that some rule may derive, in the order that they were found.
+    list: Vec<u32>,
     indexes: Vec<Index>,
-    /// `list[..old]` was there before the last round, and `list[old..now]` came in it.
+    /// The first `old` of the list were there before the last round, and those up to `now` came in it.
     pub old: usize,
     pub now: usize,
 }
 
-/// The places in a table of the atoms that have these values at `places`.
+/// The places in the list of the atoms that have the same values at `places`.
 struct Index {
     places: Vec<usize>,
-    found: HashMap<Vec<u32>, Vec<u32>>,
-    upto: usize,
+    /// Finds a group of such atoms.
+    ids: Ids,
+    /// The last atom of each group.
+    last: Vec<u32>,
+    /// For each atom, the one before it in its group.
+    before: Vec<u32>,
 }
 
 impl Table {
-    pub fn new() -> Table {
+    pub fn new(arity: usize) -> Table {
         Table {
+            arity,
             settled: false,
             is_current: false,
+            rows: Vec::new(),
+            atoms: Vec::new(),
+            ids: Ids::new(),
             list: Vec::new(),
-            args: Vec::new(),
-            ids: HashMap::new(),
             indexes: Vec::new(),
             old: 0,
             now: 0,
         }
+    }
+
+    pub fn row(&self, row: u32) -> &[u32] {
+        &self.rows[row as usize * self.arity..(row as usize + 1) * self.arity]
+    }
+
+    /// The arguments of an atom in the list.
+    fn args(&self, at: usize) -> &[u32] {
+        self.row(self.list[at])
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    /// An atom in the list.
+    pub fn atom(&self, at: usize) -> usize {
+        self.atoms[self.list[at] as usize] as usize
+    }
+
+    pub fn atoms(&self) -> impl Iterator<Item = usize> {
+        self.list.iter().map(|it| self.atoms[*it as usize] as usize)
+    }
+
+    /// All that have a row.
+    pub fn known(&self) -> impl Iterator<Item = usize> {
+        self.atoms.iter().map(|it| *it as usize)
+    }
+
+    pub fn find(&self, args: &[u32]) -> Option<usize> {
+        self.ids.find(hash(0, args.iter().copied()), |it| self.row(it) == args).map(|it| self.atoms[it as usize] as usize)
+    }
+
+    /// Gives a row to an atom that has none yet.
+    pub fn add(&mut self, args: &[u32], atom: usize) -> u32 {
+        let row = self.atoms.len() as u32;
+        self.atoms.push(atom as u32);
+        self.rows.extend_from_slice(args);
+        let (rows, arity) = (&self.rows, self.arity);
+        self.ids.add(hash(0, args.iter().copied()), row, |it| {
+            hash(0, rows[it as usize * arity..(it as usize + 1) * arity].iter().copied())
+        });
+        row
+    }
+
+    pub fn derive(&mut self, row: u32) {
+        self.list.push(row);
     }
 
     fn index_on(&mut self, places: &[usize]) -> usize {
@@ -50,23 +109,42 @@ impl Table {
                 return i;
             }
         }
-        self.indexes.push(Index {
-            places: places.to_vec(),
-            found: HashMap::new(),
-            upto: 0,
-        });
+        self.indexes.push(Index { places: places.to_vec(), ids: Ids::new(), last: Vec::new(), before: Vec::new() });
         self.indexes.len() - 1
     }
 
     pub fn update_indexes(&mut self) {
+        let (rows, list, arity) = (&self.rows, &self.list, self.arity);
         for index in self.indexes.iter_mut() {
-            while index.upto < self.args.len() {
-                let args = &self.args[index.upto];
-                let key: Vec<u32> = index.places.iter().map(|it| args[*it]).collect();
-                index.found.entry(key).or_insert_with(Vec::new).push(index.upto as u32);
-                index.upto += 1;
+            let Index { places, ids, last, before } = index;
+            let value = |at: u32, place: usize| rows[list[at as usize] as usize * arity + place];
+            let hash_of = |at: u32| hash(0, places.iter().map(|it| value(at, *it)));
+            while before.len() < list.len() {
+                let at = before.len() as u32;
+                let hash = hash_of(at);
+                match ids.find(hash, |it| places.iter().all(|place| value(last[it as usize], *place) == value(at, *place))) {
+                    Some(it) => {
+                        before.push(last[it as usize]);
+                        last[it as usize] = at;
+                    }
+                    None => {
+                        let group = last.len() as u32;
+                        last.push(at);
+                        before.push(NONE);
+                        ids.add(hash, group, |it| hash_of(last[it as usize]));
+                    }
+                }
             }
         }
+    }
+
+    /// The last atom with this key at the index's places.
+    fn last(&self, index: &Index, key: &[u32]) -> u32 {
+        let is_it = |it: u32| {
+            let args = self.args(index.last[it as usize] as usize);
+            index.places.iter().zip(key).all(|(place, value)| args[*place] == *value)
+        };
+        index.ids.find(hash(0, key.iter().copied()), is_it).map_or(NONE, |it| index.last[it as usize])
     }
 }
 
@@ -89,6 +167,7 @@ pub enum Step {
     /// Matches the first with the value of the second.
     Assign(Expr, Expr),
     Range(Expr, Expr, Expr),
+    Call(Expr, String, Vec<Expr>, Place),
 }
 
 pub struct Plan {
@@ -100,8 +179,8 @@ fn is_bound(expr: &Expr, bound: &[bool]) -> bool {
         Expr::Const(_) => true,
         Expr::Var(it) => bound[*it],
         Expr::Fun(_, all) => all.iter().all(|it| is_bound(it, bound)),
-        Expr::Bin(_, a, b) => is_bound(a, bound) && is_bound(b, bound),
-        Expr::Neg(a) | Expr::Not(a) | Expr::Abs(a) => is_bound(a, bound),
+        Expr::Bin(_, a, b, _) => is_bound(a, bound) && is_bound(b, bound),
+        Expr::Neg(a, _) | Expr::Not(a, _) | Expr::Abs(a, _) => is_bound(a, bound),
     }
 }
 
@@ -123,11 +202,11 @@ fn bind(expr: &Expr, bound: &mut [bool]) {
                 bind(it, bound);
             }
         }
-        Expr::Bin(_, a, b) => {
+        Expr::Bin(_, a, b, _) => {
             bind(a, bound);
             bind(b, bound);
         }
-        Expr::Neg(a) | Expr::Not(a) | Expr::Abs(a) => bind(a, bound),
+        Expr::Neg(a, _) | Expr::Not(a, _) | Expr::Abs(a, _) => bind(a, bound),
     }
 }
 
@@ -148,39 +227,39 @@ fn solve(value: &Expr, expr: &Expr, bound: &[bool], values: &Values) -> Option<(
     loop {
         match expr {
             Expr::Var(_) => return Some((expr, value)),
-            Expr::Neg(a) => {
-                value = Expr::Neg(Box::new(value));
+            Expr::Neg(a, _) => {
+                value = Expr::Neg(Box::new(value), None);
                 expr = *a;
             }
-            Expr::Bin(Op::Add, a, b) => {
+            Expr::Bin(Op::Add, a, b, _) => {
                 if is_bound(&b, bound) {
-                    value = Expr::Bin(Op::Sub, Box::new(value), b);
+                    value = Expr::Bin(Op::Sub, Box::new(value), b, None);
                     expr = *a;
                 } else if is_bound(&a, bound) {
-                    value = Expr::Bin(Op::Sub, Box::new(value), a);
+                    value = Expr::Bin(Op::Sub, Box::new(value), a, None);
                     expr = *b;
                 } else {
                     return None;
                 }
             }
-            Expr::Bin(Op::Sub, a, b) => {
+            Expr::Bin(Op::Sub, a, b, _) => {
                 if is_bound(&b, bound) {
-                    value = Expr::Bin(Op::Add, Box::new(value), b);
+                    value = Expr::Bin(Op::Add, Box::new(value), b, None);
                     expr = *a;
                 } else if is_bound(&a, bound) {
-                    value = Expr::Bin(Op::Sub, a, Box::new(value));
+                    value = Expr::Bin(Op::Sub, a, Box::new(value), None);
                     expr = *b;
                 } else {
                     return None;
                 }
             }
-            Expr::Bin(Op::Mul, a, b) => {
+            Expr::Bin(Op::Mul, a, b, _) => {
                 // The original equation is tested too, so a remainder is caught there.
                 if is_factor(&b, values) {
-                    value = Expr::Bin(Op::Div, Box::new(value), b);
+                    value = Expr::Bin(Op::Div, Box::new(value), b, None);
                     expr = *a;
                 } else if is_factor(&a, values) {
-                    value = Expr::Bin(Op::Div, Box::new(value), a);
+                    value = Expr::Bin(Op::Div, Box::new(value), a, None);
                     expr = *b;
                 } else {
                     return None;
@@ -308,6 +387,12 @@ pub fn plan_left(
                     }
                     16
                 }
+                Cond::Call(a, _, args, _) => {
+                    if !args.iter().all(|it| is_bound(it, bound)) || !can_match(a, bound) {
+                        continue;
+                    }
+                    16
+                }
                 _ => continue,
             };
             let is_better = match best {
@@ -340,6 +425,10 @@ pub fn plan_left(
             }
             Cond::Range(a, low, high) => {
                 steps.push(Step::Range(a.clone(), low.clone(), high.clone()));
+                bind(a, bound);
+            }
+            Cond::Call(a, name, args, at) => {
+                steps.push(Step::Call(a.clone(), name.clone(), args.clone(), at.clone()));
                 bind(a, bound);
             }
             _ => {}
@@ -383,6 +472,10 @@ pub fn mark_cond(cond: &Cond, used: &mut [bool]) {
             bind(a, used);
             bind(b, used);
             bind(c, used);
+        }
+        Cond::Call(a, _, args, _) => {
+            bind(a, used);
+            args.iter().for_each(|it| bind(it, used));
         }
     }
 }
@@ -442,15 +535,22 @@ pub fn eval(expr: &Expr, binding: &[u32], values: &mut Values) -> Option<u32> {
         Expr::Const(it) => Some(*it),
         Expr::Var(it) => Some(binding[*it]),
         Expr::Fun(name, all) => {
-            let mut args = Vec::new();
+            let start = values.start();
             for it in all.iter() {
-                args.push(eval(it, binding, values)?);
+                match eval(it, binding, values) {
+                    Some(it) => values.push(it),
+                    None => {
+                        values.drop_from(start);
+                        return None;
+                    }
+                }
             }
-            Some(values.add(Value::Fun(*name, args)))
+            Some(values.finish(*name, start))
         }
-        Expr::Neg(a) => {
+        Expr::Neg(a, at) => {
             let of = eval(a, binding, values)?;
-            values.negated(of)
+            let found = values.negated(of);
+            told(found, at, values)
         }
         _ => {
             let number = eval_number(expr, binding, values)?;
@@ -459,19 +559,34 @@ pub fn eval(expr: &Expr, binding: &[u32], values: &mut Values) -> Option<u32> {
     }
 }
 
+/// Notes that something isn't defined, if that is so, once for each place in the program.
+fn told<T>(found: Option<T>, at: &Spot, values: &mut Values) -> Option<T> {
+    if let (None, Some(it)) = (&found, at) {
+        values.note_undefined(it);
+    }
+    found
+}
+
+/// A number that an operation at this place needs.
+fn operand(expr: &Expr, at: &Spot, binding: &[u32], values: &mut Values) -> Option<i64> {
+    let found = eval_number(expr, binding, values);
+    // Otherwise, a message about what is inside is there already.
+    if matches!(expr, Expr::Const(_) | Expr::Var(_) | Expr::Fun(_, _)) { told(found, at, values) } else { found }
+}
+
 fn eval_number(expr: &Expr, binding: &[u32], values: &mut Values) -> Option<i64> {
     match expr {
         Expr::Const(it) => values.number(*it),
         Expr::Var(it) => values.number(binding[*it]),
         Expr::Fun(_, _) => None,
-        Expr::Bin(op, a, b) => {
-            let a = eval_number(a, binding, values)?;
-            let b = eval_number(b, binding, values)?;
-            compute(*op, a, b)
+        Expr::Bin(op, a, b, at) => {
+            let a = operand(a, at, binding, values)?;
+            let b = operand(b, at, binding, values)?;
+            told(compute(*op, a, b), at, values)
         }
-        Expr::Neg(a) => Some(wrap(-eval_number(a, binding, values)?)),
-        Expr::Not(a) => Some(!eval_number(a, binding, values)?),
-        Expr::Abs(a) => Some(wrap(eval_number(a, binding, values)?.abs())),
+        Expr::Neg(a, at) => Some(wrap(-operand(a, at, binding, values)?)),
+        Expr::Not(a, at) => Some(!operand(a, at, binding, values)?),
+        Expr::Abs(a, at) => Some(wrap(operand(a, at, binding, values)?.abs())),
     }
 }
 
@@ -494,6 +609,10 @@ pub struct Join<'a> {
     trail: Vec<usize>,
     /// Each binding that was found, one after the other.
     pub found: Vec<u32>,
+    /// Atoms that have yet to be visited, for all scans that go on.
+    waiting: Vec<u32>,
+    /// Stop with the first binding.
+    pub is_first: bool,
 }
 
 impl<'a> Join<'a> {
@@ -504,6 +623,8 @@ impl<'a> Join<'a> {
             binding,
             trail: Vec::new(),
             found: Vec::new(),
+            waiting: Vec::new(),
+            is_first: false,
         }
     }
 
@@ -527,12 +648,12 @@ impl<'a> Join<'a> {
                 self.binding[*it] == value
             }
             Expr::Fun(name, all) => {
-                let args = match self.values.get(value) {
-                    Value::Fun(other, args) if other == name && args.len() == all.len() => args.clone(),
-                    _ => return false,
+                let start = match self.values.arguments_of(value, *name, all.len()) {
+                    Some(it) => it,
+                    None => return false,
                 };
                 for i in 0..all.len() {
-                    if !self.matches(&all[i], args[i]) {
+                    if !self.matches(&all[i], self.values.argument(start + i)) {
                         return false;
                     }
                 }
@@ -572,7 +693,7 @@ impl<'a> Join<'a> {
                 let high = eval_number(high, &self.binding, self.values);
                 if let (Some(low), Some(high)) = (low, high) {
                     let mut at = low;
-                    while at <= high {
+                    while at <= high && !self.is_done() {
                         let value = self.values.add(Value::Num(at));
                         if self.matches(pattern, value) {
                             self.run(rest);
@@ -580,6 +701,21 @@ impl<'a> Join<'a> {
                         self.undo(mark);
                         at += 1;
                     }
+                }
+            }
+            Step::Call(pattern, name, args, at) => {
+                let mut given = Vec::new();
+                for it in args.iter() {
+                    match eval(it, &self.binding, self.values) {
+                        Some(it) => given.push(it),
+                        None => return,
+                    }
+                }
+                for value in self.values.call(name, &given, at) {
+                    if self.matches(pattern, value) {
+                        self.run(rest);
+                    }
+                    self.undo(mark);
                 }
             }
             Step::Scan {
@@ -600,31 +736,47 @@ impl<'a> Join<'a> {
                     Some(it) => &table.indexes[*it],
                     None => {
                         for at in from..to {
-                            self.visit(args, &table.args[at], rest);
+                            self.visit(args, table.args(at), rest);
                             self.undo(mark);
+                            if self.is_done() {
+                                return;
+                            }
                         }
                         return;
                     }
                 };
-                let mut key = Vec::new();
+                let start = self.values.start();
                 for place in places.iter() {
                     match eval(&args[*place], &self.binding, self.values) {
-                        Some(it) => key.push(it),
-                        None => return,
+                        Some(it) => self.values.push(it),
+                        None => {
+                            self.values.drop_from(start);
+                            return;
+                        }
                     }
                 }
-                if let Some(all) = index.found.get(&key) {
-                    let start = all.partition_point(|it| (*it as usize) < from);
-                    for at in all[start..].iter() {
-                        if *at as usize >= to {
-                            break;
-                        }
-                        self.visit(args, &table.args[*at as usize], rest);
+                let mut at = table.last(index, self.values.since(start));
+                self.values.drop_from(start);
+                // The last come first, so this turns them round.
+                let start = self.waiting.len();
+                while at != NONE && at as usize >= from {
+                    if (at as usize) < to {
+                        self.waiting.push(at);
+                    }
+                    at = index.before[at as usize];
+                }
+                while self.waiting.len() > start && !self.is_done() {
+                    if let Some(at) = self.waiting.pop() {
+                        self.visit(args, table.args(at as usize), rest);
                         self.undo(mark);
                     }
                 }
             }
         }
+    }
+
+    fn is_done(&self) -> bool {
+        self.is_first && !self.found.is_empty()
     }
 
     fn visit(&mut self, args: &[Expr], values: &[u32], rest: &[Step]) {

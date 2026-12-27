@@ -9,7 +9,19 @@ pub enum Token {
     Directive(String),
     /// Punctuation and operators.
     Mark(&'static str),
+    /// `#script (language) code #end`, without the last `.`.
+    Script(String, String),
+    /// What is an error outside of a theory atom.
+    Bad(String),
     End,
+}
+
+/// A token, its line, and where it starts.
+pub struct Placed {
+    pub token: Token,
+    pub line: usize,
+    pub at: usize,
+    pub end: usize,
 }
 
 const MARKS: [&str; 34] = [
@@ -17,16 +29,16 @@ const MARKS: [&str; 34] = [
     "*", "/", "\\", "^", "?", "&", "~", "|", "<", ">", "=", "@", "$",
 ];
 
-fn is_word(b: u8) -> bool {
+pub fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'\''
 }
 
 /// The text of these bytes, which came from a `&str` and were cut only beside ASCII.
-fn text_of(bytes: &[u8]) -> String {
+pub fn text_of(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn number(bytes: &[u8], at: &mut usize, line: usize) -> Result<i64, String> {
+pub fn number(bytes: &[u8], at: &mut usize, line: usize) -> Result<i64, String> {
     let radix = if bytes[*at] == b'0' && *at + 1 < bytes.len() {
         match bytes[*at + 1] {
             b'x' => 16,
@@ -59,7 +71,7 @@ fn number(bytes: &[u8], at: &mut usize, line: usize) -> Result<i64, String> {
     Ok(value)
 }
 
-fn string(bytes: &[u8], at: &mut usize, line: usize) -> Result<String, String> {
+pub fn string(bytes: &[u8], at: &mut usize, line: usize) -> Result<String, String> {
     let mut out: Vec<u8> = Vec::new();
     *at += 1;
     loop {
@@ -86,10 +98,50 @@ fn string(bytes: &[u8], at: &mut usize, line: usize) -> Result<String, String> {
     }
 }
 
-/// Each token, with its line.
-pub fn tokens(source: &str) -> Result<Vec<(Token, usize)>, String> {
+/// The language and the code after `#script`.
+fn script(bytes: &[u8], at: &mut usize, line: &mut usize) -> Result<Token, String> {
+    let first = *line;
+    let fail = |what: &str| Err(format!("line {first}: {what}"));
+    let skip = |at: &mut usize| {
+        while *at < bytes.len() && (bytes[*at] == b' ' || bytes[*at] == b'\t') {
+            *at += 1;
+        }
+    };
+    skip(at);
+    if *at >= bytes.len() || bytes[*at] != b'(' {
+        return fail("`#script` needs a language in parentheses");
+    }
+    *at += 1;
+    skip(at);
+    let start = *at;
+    while *at < bytes.len() && is_word(bytes[*at]) {
+        *at += 1;
+    }
+    let language = text_of(&bytes[start..*at]);
+    skip(at);
+    if *at >= bytes.len() || bytes[*at] != b')' {
+        return fail("`#script` needs a language in parentheses");
+    }
+    *at += 1;
+    let start = *at;
+    while !bytes[*at..].starts_with(b"#end") {
+        if *at >= bytes.len() {
+            return fail("this script has no `#end`");
+        }
+        if bytes[*at] == b'\n' {
+            *line += 1;
+        }
+        *at += 1;
+    }
+    let code = text_of(&bytes[start..*at]);
+    *at += 4;
+    Ok(Token::Script(language, code))
+}
+
+/// The tokens of the text.
+pub fn tokens(source: &str) -> Result<Vec<Placed>, String> {
     let bytes = source.as_bytes();
-    let mut out: Vec<(Token, usize)> = Vec::new();
+    let mut out: Vec<Placed> = Vec::new();
     let (mut at, mut line) = (0, 1);
     while at < bytes.len() {
         let b = bytes[at];
@@ -111,53 +163,67 @@ pub fn tokens(source: &str) -> Result<Vec<(Token, usize)>, String> {
                 at += 1;
             }
             at += 2;
-        } else if b == b'%' {
+        } else if b == b'%' || bytes[at..].starts_with(b"#!") {
             while at < bytes.len() && bytes[at] != b'\n' {
                 at += 1;
             }
-        } else if b.is_ascii_digit() {
-            let value = number(bytes, &mut at, line)?;
-            out.push((Token::Num(value), line));
-        } else if b == b'"' {
-            let text = string(bytes, &mut at, line)?;
-            out.push((Token::Str(text), line));
-        } else if b == b'#' {
-            let start = at + 1;
-            at += 1;
-            while at < bytes.len() && is_word(bytes[at]) {
-                at += 1;
-            }
-            if &bytes[start..at] == b"sum" && at < bytes.len() && bytes[at] == b'+' {
-                at += 1;
-            }
-            out.push((Token::Directive(text_of(&bytes[start..at])), line));
-        } else if is_word(b) {
-            let start = at;
-            while at < bytes.len() && is_word(bytes[at]) {
-                at += 1;
-            }
-            let mut first = start;
-            while first < at && bytes[first] == b'_' {
-                first += 1;
-            }
-            let word = text_of(&bytes[start..at]);
-            let is_name = first < at && bytes[first].is_ascii_lowercase();
-            out.push((if is_name { Token::Name(word) } else { Token::Var(word) }, line));
         } else {
-            let mut found = false;
-            for mark in MARKS.iter() {
-                if bytes[at..].starts_with(mark.as_bytes()) {
-                    out.push((Token::Mark(*mark), line));
-                    at += mark.len();
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                return Err(format!("line {line}: unexpected character"));
-            }
+            let (start, first) = (at, line);
+            let token = token(bytes, &mut at, &mut line)?;
+            out.push(Placed { token, line: first, at: start, end: at });
         }
     }
-    out.push((Token::End, line));
+    out.push(Placed { token: Token::End, line, at, end: at + 1 });
     Ok(out)
+}
+
+/// The token that starts here.
+fn token(bytes: &[u8], at: &mut usize, line: &mut usize) -> Result<Token, String> {
+    let b = bytes[*at];
+    if b.is_ascii_digit() {
+        return Ok(Token::Num(number(bytes, at, *line)?));
+    }
+    if b == b'"' {
+        // In a theory atom too, but it may hold what only that allows.
+        return Ok(Token::Str(string(bytes, at, *line)?));
+    }
+    if b == b'#' {
+        let start = *at + 1;
+        *at += 1;
+        while *at < bytes.len() && is_word(bytes[*at]) {
+            *at += 1;
+        }
+        if &bytes[start..*at] == b"script" {
+            return script(bytes, at, line);
+        }
+        if &bytes[start..*at] == b"sum" && *at < bytes.len() && bytes[*at] == b'+' {
+            *at += 1;
+        }
+        return Ok(Token::Directive(text_of(&bytes[start..*at])));
+    }
+    if is_word(b) {
+        let start = *at;
+        while *at < bytes.len() && is_word(bytes[*at]) {
+            *at += 1;
+        }
+        let mut first = start;
+        while first < *at && matches!(bytes[first], b'_' | b'\'') {
+            first += 1;
+        }
+        let word = text_of(&bytes[start..*at]);
+        let is_name = first < *at && bytes[first].is_ascii_lowercase();
+        return Ok(if is_name { Token::Name(word) } else { Token::Var(word) });
+    }
+    for mark in MARKS.iter() {
+        if bytes[*at..].starts_with(mark.as_bytes()) {
+            *at += mark.len();
+            return Ok(Token::Mark(*mark));
+        }
+    }
+    let start = *at;
+    *at += 1;
+    while *at < bytes.len() && !bytes[*at].is_ascii() {
+        *at += 1;
+    }
+    Ok(Token::Bad(text_of(&bytes[start..*at])))
 }

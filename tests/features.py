@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Compares build/clingo with real clingo on small programs, one or more for each part of the language.
+
+    tests/features.py CLINGO [--ours CLINGO] [--messages] [--jobs N]
+
+CLINGO is the program to compare with, version 5.8. The answers have to be the same, and so do costs and whether there is
+an answer at all. --ours names another program than build/clingo, such as the one that tests/upstream.py builds, which knows
+scripts too. With --messages, this lists the programs whose warnings and errors read differently too.
+"""
+
+import argparse
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+OURS = Path(__file__).resolve().parent.parent / "build" / "clingo"
+VERDICTS = ("SATISFIABLE", "UNSATISFIABLE", "UNKNOWN", "OPTIMUM FOUND")
+
+PROGRAMS = [
+    "{b(1..2)}. a(_) : b(1).",
+    "a(X) : b(X) :- c. b(1). {c}.",
+    "a(1;2) : b ; c. {b}.",
+    "a(X;X+1) : b(X) ; c. b(1..2).",
+    "{a(1..3)}. b :- 1 != #count{X:a(X)}. ",
+    "{a;b}. a :- 1 != #count{1:a;2:b}.",
+    "a :- #sum{-1:a;1:b} >= 0. {b}.",
+    "{b}. a :- #sum{-1:a;1:b} <= 0.",
+    "p :- #count{1:p} != 1.",
+    "#minimize{}. a.",
+    "#minimize{1,X:p(X)}. {q}.",
+    "{a}. #minimize{0:a}.",
+    "{a}. :~ a. [1@2]",
+    "p(|1;-2|).",
+    "p(1..2..3).",
+    "a(|X|) :- X=-2..2.",
+    "'a.",
+    "a' :- b'. {b'}.",
+    "_a. _a(1).",
+    "__X :- a.",
+    "a(X). b(X) :- c.",
+    "a :- not b(X).",
+    "{a(X):b(Y)}.",
+    "a. b(X,Y) :- X<Y.",
+    "a :- X = 1.. . b.",
+    "a :- . b. c :- d d. e.",
+    "a(. b.",
+    "p(\"x\\y\").",
+    "p(\"a\\nb\\\"c\\\\\").",
+    "#show a : b. {b}.",
+    "#show X : p(X). {p(1..2)}.",
+    "#show. a.",
+    "#show a/0. #show -b/1. a. -b(1). c.",
+    "#project a/1. {a(1)}. {b}.",
+    "#defined x/1. a :- x(1).",
+    "a :- b : c. {b;c}.",
+    "a :- b : c, d. {b;c;d}.",
+    "a :- #true : c. {c}.",
+    "a :- #false : c. {c}.",
+    "a :- not b : c. {b;c}.",
+    "a :- not not b : c. {b;c}.",
+    "#true. a.",
+    "#false. a.",
+    ":- #true.",
+    "#false :- a. {a}.",
+    "not a. {a}.",
+    "not not a. {a}.",
+    "not a :- b. {a;b}.",
+    "not a ; b. {a}.",
+    "not not a | b.",
+    "{not a}. {a}.",
+    "1 {a : #true ; b} 1.",
+    "a ; b ; not c. {c}.",
+    "a : b, not c ; d. {b;c}.",
+    "X = 1 :- a(X). a(1..2).",
+    "1 < X < 3 :- a(X). a(2).",
+    "1 < X < 3 :- a(X). {a(2..4)}.",
+    "#count{X:a(X):b(X)} = 1. b(1..2).",
+    "#sum{X,Y:a(X,Y):b(X),c(Y)} >= 3. b(1..2). c(1).",
+    "#sum+{1:a;-1:b} = 1.",
+    "#min{1:a;2:b} = 1.",
+    "#max{X:a(X):b(X)} < 2. b(1..3).",
+    "a :- X = #sum{1:b;2:c}, X > 1. {b;c}.",
+    "a(X) :- X = #count{b;c}. {b;c}.",
+    "a(X) :- X = #min{1:b;2:c}. {b;c}.",
+    "a(X) :- #count{b;c} = X. {b;c}.",
+    "a(X) :- #inf < X < 3, X = 1..5.",
+    "a(X) :- b(X), X != (1,2). b((1,2)). b(()). b((1,)).",
+    "a(1,2) . b(X) :- a(X,_).",
+    "a(#inf). a(#sup). b(X) :- a(X), X > 5.",
+    "a(f(1),-f(1),-1,-(-2)).",
+    "-a(1). a(1).",
+    "-a. {a}.",
+    "a(X) :- X = 7/2. b(X) :- X = -7/2. c(X):-X=-7\\2. d(2**3**2). e(~5). f(5&3,5?2,5^1).",
+    "a(1/0). b.",
+    "a(x+1). b.",
+    "a(X+1) :- b(X). b(1). b(x).",
+    "a(X) :- b(X+1). b(3).",
+    "a(X) :- b(2*X). b(3;4).",
+    "a(X) :- b(X*Y), Y=2. b(4).",
+    "a((1;2),(3;4)).",
+    "a(1;2,3).",
+    "a(1..2,1..2).",
+    "a(;1).",
+    "a(1;).",
+    "(a;b).",
+    "a :- (b;c). {b;c}.",
+    "a :- b(1;2). {b(1..2)}.",
+    "#const x=3. a(x).",
+    "#const x=y. #const y=3. a(x).",
+    "#const x=x. a.",
+    "#const x=3. #const x=4. a(x).",
+    "#const x=1+2. a(1..x).",
+    "#external a. b :- a.",
+    "#external a. [true] b :- a.",
+    "#external a. [free] b :- a.",
+    "#external a(X) : X=1..2. [free]",
+    "#heuristic a. [1,true] {a}.",
+    "#edge (1,2):a. #edge (2,1):b. {a;b}.",
+    "#edge (1,2;2,1). a.",
+    "a:-b. b:-a. {c}. a:-c.",
+    "a;b. a:-b. b:-a.",
+    "{a;b;c}. :- 2{a;b;c}.",
+    "{a;b;c} = 2.",
+    "{a;b;c} != 2.",
+    "1{a;b;c}2 != 3.",
+    "2 = {a;b;c} = 2.",
+    "a. #show b.",
+    "#show a(X) : b(X), not c. b(1). {c}.",
+    "a :- b, c ; d. {b;c;d}.",
+    "a.%* c *% b. % d",
+    "%* unclosed",
+    "a. #!x",
+    "&t{}.",
+    "#include \"nothere.lp\".",
+    "#program p. a. #program base. b.",
+    "#program p(x). a(x).",
+    "#maximize{X@2,Y:a(X,Y)}. {a(1..2,1..2)}.",
+    "#minimize{X:a(X)}. {a(1..2)}. :-not a(2). ",
+    "{a}. #minimize{1:a;-1:b}. {b}.",
+    "{a(1..2)}. #minimize{x:a(1)}.",
+    "{a}. #minimize{1@x:a}.",
+    "a(X) :- X = @f(1).",
+    "a(@f).",
+    "#script(lua) #end.",
+    "#script(foo) #end. a.",
+    "#theory t{x{+:1,binary,left};&a/0:x,any}. &a{1+2}. {b}.",
+    "#theory t{x{};&a/0:x,{<=},x,head}. &a{1:b}<=3 :- b. {b}.",
+    "&a{1}.",
+    "{d}. a:c;b. c:-a. a:-d.",
+    "{b;c}. a:c;b. c:-a.",
+    "a:c;b. c:-a. c:-b.",
+    "a(_);c.",
+    "{not p(1..2)}. {p(1..2)}.",
+    "{a;b}. c :- {not a; not not b; a} != 2.",
+    "a :- #max{1:a;2:b} != 2. {b}.",
+    "a :- #min{1:a;2:b} != 1. {b}.",
+    "a :- 1 != #sum{1:a;-1:b} != 3. b :- a.",
+    "{a;b} = (1;2).",
+    "(0;1) {a;b} 1.",
+    "{a(1;2)} (1;2).",
+    "{a} = (1;q+1).",
+    "#sum{1:a}>=q+1.",
+    "#count{1:b} = 1/0 :- c. {c}.",
+    "1/0 < {a} 2.",
+    "#sum{1:a}!=b+1. c.",
+    "{a(X):X=1..2} != X+1 :- X=(a;3).",
+    "{a} != f(q+1).",
+]
+
+
+def outcome(clingo, program):
+    words = [clingo, "0", "--opt-mode=enum", "-Wall"]
+    try:
+        done = subprocess.run(words, input=program, capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        return "timeout", "timeout", ""
+    if done.returncode not in (10, 20, 30):
+        return "refused", "", done.stderr.strip()
+    lines = done.stdout.split("\n") + ["", ""]
+    answers = []
+    for i, line in enumerate(lines):
+        if line.startswith("Answer:"):
+            cost = lines[i + 2] if lines[i + 2].startswith("Optimization") else ""
+            answers.append((" ".join(sorted(lines[i + 1].split())), cost))
+    return [it for it in lines if it in VERDICTS], sorted(answers), done.stderr.strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("clingo")
+    parser.add_argument("--ours", default=OURS)
+    parser.add_argument("--messages", action="store_true")
+    parser.add_argument("--jobs", type=int, default=4)
+    args = parser.parse_args()
+    with ThreadPoolExecutor(args.jobs) as pool:
+        found = list(pool.map(lambda it: (outcome(args.ours, it), outcome(args.clingo, it)), PROGRAMS))
+    wrong = others = 0
+    for program, (ours, real) in zip(PROGRAMS, found):
+        if ours[:2] != real[:2]:
+            wrong += 1
+            print(f"--- {program}\n ours {ours}\n real {real}")
+        elif ours[2] != real[2]:
+            others += 1
+            if args.messages:
+                print(f"--- {program}\n ours {ours[2]}\n real {real[2]}")
+    print(f"{len(PROGRAMS)} programs: {wrong} differ, {others} only in their messages")
+    sys.exit(1 if wrong else 0)
+
+
+if __name__ == "__main__":
+    main()

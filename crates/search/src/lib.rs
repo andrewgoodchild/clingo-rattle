@@ -9,9 +9,11 @@
 //! better one. They share only the best answer. One looks for ever cheaper answers. The other assumes that nothing that
 //! costs more is true, and raises what an answer costs at least each time that this fails.
 
-mod components;
 mod costs;
+mod fast;
 mod heap;
+mod inner;
+pub mod helpers;
 mod loops;
 mod proof;
 mod smaller;
@@ -20,14 +22,20 @@ mod sums;
 mod tallies;
 
 use costs::Costs;
+pub use helpers::{Checks, Helper, Hint, Linear, Modifier, View};
+use helpers::{Acyclic, Helped};
+use inner::{Found, Inner};
 use loops::Loops;
 use minimal::{Either, Step};
 use proof::{Goal, Log, Meaning, Why};
-pub use proof::{Hidden, Names, Parts};
-use solver::{Lit, NONE, Solver, Value, negate};
+pub use proof::{Hidden, Kinds, Names, Parts};
+pub use solver::{Lit, Solver, Value, negate};
+use solver::NONE;
 use stable::{Head, Rule};
-use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use sums::Sums;
+use tables::{Ids, Lists, components, hash};
 use tallies::Tallies;
 
 /// How many conflicts it may take to make a core smaller.
@@ -35,6 +43,11 @@ const SHRINKING: usize = 1000;
 
 /// How many clauses one way to the least cost looks at before it is the other's turn.
 const TURN: usize = 10_000_000;
+
+/// The strongly connected components of a graph, where each node has a list of others.
+pub fn components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    components::find(edges)
+}
 
 pub struct Answer {
     /// For each atom, whether it is true.
@@ -45,6 +58,71 @@ pub struct Answer {
     pub steps: Vec<Step>,
     /// What it costs, by priority, with the highest one first.
     pub costs: Vec<i64>,
+    /// With `Mode::Brave` and `Mode::Cautious`, what is known so far of each of the setup's atoms.
+    pub known: Option<Vec<bool>>,
+}
+
+/// What to look for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Mode {
+    #[default]
+    Answers,
+    /// What is true in some answer.
+    Brave,
+    /// What is true in all.
+    Cautious,
+}
+
+/// What else a search has to keep to. A proof can't tell of any of this.
+#[derive(Default)]
+pub struct Setup {
+    pub assumptions: Vec<Lit>,
+    /// From, to, and the literal that says that the edge is there.
+    pub edges: Vec<(usize, usize, Lit)>,
+    pub hints: Vec<Hint>,
+    pub helpers: Vec<Box<dyn Helper>>,
+    /// Answers that differ only elsewhere count as one. The other modes are about these too.
+    pub project: Option<Vec<usize>>,
+    pub mode: Mode,
+    /// Whether costs only are shown, and nothing cheaper is looked for.
+    pub is_listing: bool,
+    /// Answers may cost no more than this.
+    pub bound: Option<Vec<i64>>,
+    /// Clauses that aren't in the program.
+    pub clauses: Vec<Vec<Lit>>,
+    pub linear: Vec<Linear>,
+    /// So many variables come right after the one that is always true. Nothing is about them but what else is here.
+    pub extra: usize,
+    /// Another thread sets it to end the search.
+    pub stop: Option<Arc<AtomicBool>>,
+    /// Whether to find out what holds in all answers, as far as propagation tells.
+    pub is_settling: bool,
+    /// Whether `find_optima` will be asked for all answers of the least cost.
+    pub is_two_step: bool,
+}
+
+impl Setup {
+    fn is_plain(&self) -> bool {
+        self.assumptions.is_empty()
+            && self.edges.is_empty()
+            && self.hints.is_empty()
+            && self.helpers.is_empty()
+            && self.project.is_none()
+            && self.mode == Mode::Answers
+            && !self.is_listing
+            && self.bound.is_none()
+            && self.clauses.is_empty()
+            && self.linear.is_empty()
+    }
+}
+
+/// How much work a search was.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Effort {
+    pub choices: usize,
+    pub conflicts: usize,
+    pub restarts: usize,
+    pub variables: usize,
 }
 
 pub struct Search<'a> {
@@ -53,6 +131,11 @@ pub struct Search<'a> {
     now: usize,
     names: &'a Names<'a>,
     is_proving: bool,
+    /// There is only one way.
+    /// What ways did that are gone.
+    spent: Effort,
+    is_single: bool,
+    pub is_stopped: bool,
 }
 
 enum Event {
@@ -61,6 +144,7 @@ enum Event {
     Done,
     /// Its turn is over.
     Pause,
+    Stopped,
 }
 
 struct Way<'a> {
@@ -72,6 +156,14 @@ struct Way<'a> {
     atoms: usize,
     solver: Solver,
     loops: Loops,
+    /// The atoms that `inner` is about, the number of each atom's loop, and what finds those of them without support.
+    in_inner: Vec<usize>,
+    loop_of: Vec<usize>,
+    inner: Option<Inner>,
+    /// Whether it looks before all variables are set, since it found something the last time.
+    is_looking: bool,
+    /// For `lost_clause`, the place of each atom in its list.
+    marks: Vec<u32>,
     costs: Costs,
     sums: Sums,
     tallies: Tallies,
@@ -84,13 +176,30 @@ struct Way<'a> {
     best: Option<Vec<i64>>,
     goal: Goal,
     /// The atoms that have names.
-    named: Vec<usize>,
     meanings: Vec<Meaning>,
     lists: Vec<Vec<usize>>,
     /// How many answers it has found.
     answers: usize,
     restarts: usize,
     until_restart: usize,
+    setup: Setup,
+    helpers: Vec<Helped>,
+    /// So many of the setup's assumptions are true, unless it has gone back since.
+    held: usize,
+    /// Which of the assumptions contradict each other, once the search has ended because of that.
+    core: Vec<Lit>,
+    is_refuted: bool,
+    known: Option<Vec<bool>>,
+    /// A clause that is false.
+    pending: Option<usize>,
+    /// Variables that hints want last.
+    late: Vec<usize>,
+    settled: Option<Vec<Option<bool>>>,
+    /// With helpers of others, the first assumption, which says that an answer has to be new and cheaper than the best one.
+    /// What is learned from that tells so, and once it is dropped, the search can go on with the same solver.
+    tag: Lit,
+    /// For each atom, the rules whose bodies need it, once an answer was found.
+    needed_by: Option<Lists>,
 }
 
 /// A rule that an atom is a head of.
@@ -99,21 +208,17 @@ struct Support {
     rule: usize,
     /// What the rule needs for this head.
     body: Lit,
-    /// For a disjunction, the atom that says that this head is there and that its condition holds.
-    whole: usize,
 }
 
-struct Builder {
+struct Builder<'a> {
     solver: Solver,
     /// A literal that is always true.
     yes: Lit,
-    bodies: HashMap<(Vec<usize>, Vec<usize>), usize>,
-    /// Each body's literal, and its positive atoms.
-    found: Vec<(Lit, Vec<usize>)>,
-    /// What each atom without a name stands for, if it isn't about a sum.
+    bodies: Bodies,
+    /// What each atom without a name stands for, if it isn't about a sum. This and `is_wish` are only for proofs.
     hidden: Vec<Option<Meaning>>,
     /// Which atoms are about sums.
-    kinds: Vec<Hidden>,
+    kinds: &'a Kinds,
     /// Which of them the ground program's text has as `a : c`.
     is_wish: Vec<bool>,
     /// If a body has this sum, then it comes before the others in the meaning.
@@ -124,11 +229,67 @@ struct Builder {
     lists: Vec<Vec<usize>>,
 }
 
+/// The different bodies of rules.
+pub struct Bodies {
+    lits: Vec<Lit>,
+    /// The atoms of each, first the positive ones.
+    atoms: Lists,
+    /// How many of these are positive.
+    counts: Vec<u32>,
+    ids: Ids,
+}
+
+fn body_hash(count: usize, atoms: impl Iterator<Item = u32>) -> u64 {
+    hash(count as u32, atoms)
+}
+
+impl Bodies {
+    pub fn len(&self) -> usize {
+        self.lits.len()
+    }
+
+    /// The literal that says whether it holds.
+    pub fn lit(&self, body: usize) -> Lit {
+        self.lits[body]
+    }
+
+    pub fn pos(&self, body: usize) -> &[u32] {
+        &self.atoms.of(body)[..self.counts[body] as usize]
+    }
+
+    fn find(&self, hash: u64, rule: &Rule) -> Option<usize> {
+        let is_it = |it: u32| {
+            let all = self.atoms.of(it as usize);
+            self.counts[it as usize] as usize == rule.pos.len()
+                && all.len() == rule.pos.len() + rule.neg.len()
+                && all.iter().zip(rule.pos.iter().chain(rule.neg.iter())).all(|(a, b)| *a as usize == *b)
+        };
+        self.ids.find(hash, is_it).map(|it| it as usize)
+    }
+
+    fn add(&mut self, hash: u64, rule: &Rule, lit: Lit) -> usize {
+        let id = self.lits.len();
+        self.lits.push(lit);
+        self.counts.push(rule.pos.len() as u32);
+        self.atoms.push(rule.pos.iter().chain(rule.neg.iter()).copied());
+        let (atoms, counts) = (&self.atoms, &self.counts);
+        self.ids.add(hash, id as u32, |it| body_hash(counts[it as usize] as usize, atoms.of(it as usize).iter().copied()));
+        id
+    }
+}
+
+/// The bodies of each atom, each once and in order.
+fn grouped(atoms: usize, mut pairs: Vec<(u32, u32)>) -> Lists {
+    pairs.sort();
+    pairs.dedup();
+    Lists::from(atoms, |add| pairs.iter().for_each(|it| add(it.0 as usize, it.1 as usize)))
+}
+
 /// An atom without a name that isn't about a sum stands for `not` of another, or else a constant is left of that.
 fn hidden(rules: &[Rule], names: &Names) -> Vec<Option<Meaning>> {
     let mut out = Vec::new();
-    for (name, kind) in names.atoms.iter().zip(names.hidden.iter()) {
-        out.push(if name.is_empty() && *kind == Hidden::No { Some(Meaning::Never) } else { None });
+    for (atom, is_named) in names.is_named.iter().enumerate() {
+        out.push(if !is_named && names.hidden.of(atom) == Hidden::No { Some(Meaning::Never) } else { None });
     }
     for rule in rules.iter() {
         if let Head::Atom(atom) = &rule.head {
@@ -140,7 +301,7 @@ fn hidden(rules: &[Rule], names: &Names) -> Vec<Option<Meaning>> {
     out
 }
 
-impl Builder {
+impl<'a> Builder<'a> {
     fn add_var(&mut self, meaning: Meaning) -> usize {
         if self.solver.log.is_some() {
             self.meanings.push(meaning);
@@ -155,7 +316,7 @@ impl Builder {
             return Meaning::Never;
         }
         // Sums come last, and those of conditional literals after all others, as in the ground program's text.
-        let is_plain = |it: &usize| self.kinds[*it] == Hidden::No;
+        let is_plain = |it: &usize| self.kinds.of(*it) == Hidden::No;
         for atom in rule.pos.iter().filter(|it| is_plain(*it)) {
             match &self.hidden[*atom] {
                 None => all.push((*atom, true)),
@@ -193,9 +354,9 @@ impl Builder {
     }
 
     fn body(&mut self, rule: &Rule) -> usize {
-        let key = (rule.pos.clone(), rule.neg.clone());
-        if let Some(it) = self.bodies.get(&key) {
-            return *it;
+        let hash = body_hash(rule.pos.len(), rule.pos.iter().chain(rule.neg.iter()).map(|it| *it as u32));
+        if let Some(it) = self.bodies.find(hash, rule) {
+            return it;
         }
         let mut lits: Vec<Lit> = Vec::new();
         lits.extend(rule.pos.iter().map(|it| 2 * *it));
@@ -215,9 +376,7 @@ impl Builder {
             self.solver.add(&all, Why::Meaning);
             lit
         };
-        self.found.push((lit, rule.pos.clone()));
-        self.bodies.insert(key, self.found.len() - 1);
-        self.found.len() - 1
+        self.bodies.add(hash, rule, lit)
     }
 
     /// Literals that say whether at least 1, 2 and up to `most` of these are true. Each is fixed by them.
@@ -310,9 +469,9 @@ fn is_native(kind: Hidden, natives: &[bool]) -> bool {
 
 fn natives(names: &Names) -> Vec<bool> {
     let mut counts = vec![0; names.weights.len()];
-    for it in names.hidden.iter() {
+    for (_, it) in names.hidden.iter() {
         if let Hidden::Sum(sum, _, _) = it {
-            counts[*sum] += 1;
+            counts[sum] += 1;
         }
     }
     // Only rules can tell what depends on itself.
@@ -340,6 +499,14 @@ fn loops_of(rules: &[Rule], eithers: &[Either], atoms: usize) -> Vec<usize> {
     out
 }
 
+/// The atoms that a rule needs. Those of `eithers` have numbers after the others.
+fn pos_of<'a>(rules: &'a [Rule], eithers: &'a [Either], i: usize) -> &'a [usize] {
+    match rules.get(i) {
+        Some(it) => &it.pos,
+        None => &eithers[i - rules.len()].pos,
+    }
+}
+
 /// The restarts' lengths: 1, 1, 2, 1, 1, 2, 4, ..
 fn luby(mut i: usize) -> usize {
     loop {
@@ -358,12 +525,73 @@ impl<'a> Search<'a> {
     /// With `is_proving`, `proof` can tell why there are no more answers. If answers have costs, each is cheaper than the
     /// one before.
     pub fn new(rules: &'a [Rule], eithers: &'a [Either], names: &'a Names<'a>, is_proving: bool) -> Search<'a> {
-        let has_costs = names.costs.iter().any(|it| it.is_some());
+        Search::with(rules, eithers, names, is_proving, Setup::default())
+    }
+
+    pub fn with(rules: &'a [Rule], eithers: &'a [Either], names: &'a Names<'a>, is_proving: bool, setup: Setup) -> Search<'a> {
+        let has_costs = !names.costs.is_empty();
+        let is_single = !setup.is_plain();
         Search {
-            ways: vec![Way::new(rules, eithers, names, is_proving, has_costs)],
+            ways: vec![Way::new(rules, eithers, names, is_proving, has_costs && !is_single, setup)],
             now: 0,
             names,
             is_proving,
+            is_single,
+            is_stopped: false,
+            spent: Effort::default(),
+        }
+    }
+
+    fn effort_of(way: &Way) -> Effort {
+        Effort { choices: way.solver.choices, conflicts: way.solver.conflicts, restarts: way.restarts, variables: way.solver.var_count() }
+    }
+
+    pub fn effort(&self) -> Effort {
+        let mut out = self.spent;
+        for it in self.ways.iter() {
+            let own = Search::effort_of(it);
+            out.choices += own.choices;
+            out.conflicts += own.conflicts;
+            out.restarts += own.restarts;
+            out.variables = own.variables;
+        }
+        out
+    }
+
+    /// What each atom is in all answers, as far as that was known when the first one was found.
+    pub fn settled(&self) -> Option<&Vec<Option<bool>>> {
+        self.ways.iter().find_map(|it| it.settled.as_ref())
+    }
+
+    /// What answers were found to cost at least, one after the other.
+    pub fn lowers(&self) -> Vec<Vec<i64>> {
+        if self.ways[0].is_rising { self.ways[0].costs.lowers() } else { Vec::new() }
+    }
+
+    /// Which assumptions contradict each other, once there are no more answers. Without any, there would be none either way.
+    pub fn core(&self) -> &[Lit] {
+        &self.ways[self.now].core
+    }
+
+    /// Rules out answers in which all of these are false, from now on.
+    pub fn add_clause(&mut self, lits: &[Lit]) {
+        for way in self.ways.iter_mut() {
+            way.setup.clauses.push(lits.to_vec());
+            if way.pending.is_none() {
+                way.pending = way.solver.add_anywhere(lits, true);
+            }
+        }
+    }
+
+    /// The solver, for example to see what is settled already.
+    pub fn solver(&self) -> &Solver {
+        &self.ways[self.now].solver
+    }
+
+    /// Tells the helpers that all is undone.
+    pub fn finish(&mut self) {
+        for way in self.ways.iter_mut() {
+            way.finish();
         }
     }
 
@@ -381,11 +609,25 @@ impl<'a> Search<'a> {
                     return Some(it);
                 }
                 Event::Done => return None,
+                Event::Stopped => {
+                    self.is_stopped = true;
+                    return None;
+                }
                 Event::Pause => {}
+            }
+            if self.is_single {
+                continue;
             }
             if self.ways.len() == 1 {
                 let first = &self.ways[0];
-                let mut other = Way::new(first.rules, first.eithers, self.names, self.is_proving, false);
+                let setup = Setup {
+                    stop: first.setup.stop.clone(),
+                    clauses: first.setup.clauses.clone(),
+                    is_settling: first.setup.is_settling,
+                    is_two_step: first.setup.is_two_step,
+                    ..Setup::default()
+                };
+                let mut other = Way::new(first.rules, first.eithers, self.names, self.is_proving, false, setup);
                 if let Some(costs) = &first.best {
                     other.improve(first.goal.clone(), costs);
                 }
@@ -395,14 +637,55 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// Finds out what follows without a decision, before the search.
+    pub fn simplify(&mut self) {
+        let way = &mut self.ways[0];
+        if !way.setup.is_settling || !way.helpers.is_empty() || way.solver.is_closed {
+            return;
+        }
+        way.pending = way.settle();
+        if way.pending.is_none() && !way.solver.is_closed {
+            way.note_settled();
+        }
+    }
+
+    /// Changes what to look for, before the first answer.
+    pub fn look_for(&mut self, mode: Mode, project: Option<Vec<usize>>) {
+        for way in self.ways.iter_mut() {
+            way.setup.mode = mode;
+            way.setup.project = project.clone();
+        }
+    }
+
     /// Looks for all answers that cost no more than this from now on, which has to be the least that one costs. It takes
     /// the way that found this out.
-    pub fn find_optima(&mut self, costs: &[i64]) {
-        let (rules, eithers) = (self.ways[self.now].rules, self.ways[self.now].eithers);
-        let mut way = Way::new(rules, eithers, self.names, self.is_proving, self.now == 0);
+    pub fn find_optima(&mut self, costs: &[i64], mode: Mode, project: Option<Vec<usize>>) {
+        self.finish();
+        let spent = self.effort();
+        // One that can take its bound back keeps all that it has learned.
+        let is_open = |it: &Way| it.tag != NONE && !it.solver.is_closed;
+        let next = if is_open(&self.ways[self.now]) { Some(self.now) } else { self.ways.iter().position(is_open) };
+        if let Some(next) = next {
+            self.ways = vec![self.ways.swap_remove(next)];
+            // What this one did is counted with it.
+            let own = Search::effort_of(&self.ways[0]);
+            self.spent = Effort { choices: spent.choices - own.choices, conflicts: spent.conflicts - own.conflicts, restarts: spent.restarts - own.restarts, ..spent };
+            self.now = 0;
+            self.is_single = true;
+            return self.ways[0].go_on(costs, mode, project);
+        }
+        let old = &mut self.ways[self.now];
+        let (rules, eithers) = (old.rules, old.eithers);
+        let mut setup = std::mem::take(&mut old.setup);
+        setup.helpers = std::mem::take(&mut old.helpers).into_iter().filter(|it| !it.is_built_in).map(|it| it.helper).collect();
+        setup.mode = mode;
+        setup.project = project;
+        let is_rising = self.now == 0 && !self.is_single;
+        let mut way = Way::new(rules, eithers, self.names, self.is_proving, is_rising, setup);
         way.costs.limit(costs, false);
         way.goal = Goal::Optima;
         self.ways = vec![way];
+        self.spent = spent;
         self.now = 0;
     }
 
@@ -422,33 +705,33 @@ impl<'a> Search<'a> {
 }
 
 impl<'a> Way<'a> {
-    fn new(rules: &'a [Rule], eithers: &'a [Either], names: &'a Names<'a>, is_proving: bool, is_rising: bool) -> Way<'a> {
-        let atoms = names.atoms.len();
+    fn new(rules: &'a [Rule], eithers: &'a [Either], names: &'a Names<'a>, is_proving: bool, is_rising: bool, mut setup: Setup) -> Way<'a> {
+        let atoms = names.hidden.len();
         let natives = natives(names);
         let mut solver = Solver::new();
+        solver.reserve(atoms + 1);
         if is_proving {
             solver.log = Some(Log::new());
         }
         let mut builder = Builder {
             solver,
             yes: 2 * atoms,
-            bodies: HashMap::new(),
-            found: Vec::new(),
-            hidden: hidden(rules, names),
-            kinds: names.hidden.to_vec(),
-            is_wish: names.hidden.iter().map(|it| matches!(it, Hidden::Sum(sum, _, 0) if names.wishes[*sum])).collect(),
+            bodies: Bodies { lits: Vec::new(), atoms: Lists::new(), counts: Vec::new(), ids: Ids::new() },
+            hidden: if is_proving { hidden(rules, names) } else { Vec::new() },
+            kinds: names.hidden,
+            is_wish: (0..if is_proving { atoms } else { 0 }).map(|it| matches!(names.hidden.of(it), Hidden::Sum(sum, _, 0) if names.wishes[sum])).collect(),
             leading: NONE,
             meanings: Vec::new(),
             lists: Vec::new(),
         };
         for atom in 0..atoms {
-            let meaning = match &builder.hidden[atom] {
+            let meaning = match builder.hidden.get(atom).unwrap_or(&None) {
                 None => Meaning::Atom(atom),
                 Some(Meaning::All(of)) => Meaning::All(of.clone()),
                 Some(_) => Meaning::Never,
             };
             let var = builder.add_var(meaning);
-            if let Hidden::Sum(sum, count, _) = names.hidden[atom] {
+            if let Hidden::Sum(sum, count, _) = names.hidden.of(atom) {
                 if natives[sum] && count < names.weights[sum].len() {
                     // Nothing in the search is about it.
                     builder.solver.fix(var);
@@ -457,18 +740,22 @@ impl<'a> Way<'a> {
         }
         builder.add_var(Meaning::All(Vec::new()));
         builder.solver.add(&[2 * atoms], Why::Meaning);
+        for _ in 0..setup.extra {
+            builder.add_var(Meaning::Never);
+        }
 
-        let mut supports: Vec<Vec<usize>> = vec![Vec::new(); atoms];
+        // Atoms, each with one of its bodies.
+        let mut supports: Vec<(u32, u32)> = Vec::new();
         let mut rules_of: Vec<Vec<Support>> = Vec::new();
         rules_of.resize_with(if eithers.is_empty() { 0 } else { atoms }, Vec::new);
         for (i, rule) in rules[..rules.len() - names.extra].iter().enumerate() {
             if let Head::Atom(atom) = &rule.head {
-                if is_native(names.hidden[*atom], &natives) {
+                if is_native(names.hidden.of(*atom), &natives) {
                     continue;
                 }
             }
             let body = builder.body(rule);
-            let lit = builder.found[body].0;
+            let lit = builder.bodies.lit(body);
             if !eithers.is_empty() {
                 let heads = match &rule.head {
                     Head::Constraint => &[][..],
@@ -476,7 +763,7 @@ impl<'a> Way<'a> {
                     Head::Among(choice) => &choice.atoms[..],
                 };
                 for atom in heads.iter() {
-                    rules_of[*atom].push(Support { rule: i, body: lit, whole: *atom });
+                    rules_of[*atom].push(Support { rule: i, body: lit });
                 }
             }
             let is_omitted = is_proving && builder.is_omitted(rule);
@@ -486,25 +773,23 @@ impl<'a> Way<'a> {
                     builder.solver.add(&[negate(lit)], why);
                 }
                 Head::Atom(atom) => {
-                    let is_plain = !is_omitted && builder.hidden[*atom].is_none();
-                    let why = match defined(names.hidden[*atom]) {
+                    let is_plain = !is_proving || !is_omitted && builder.hidden[*atom].is_none();
+                    let why = match defined(names.hidden.of(*atom)) {
                         Some(it) => it,
                         None if is_plain => Why::Rule,
                         None => Why::Meaning,
                     };
                     builder.solver.add(&[negate(lit), 2 * *atom], why);
-                    supports[*atom].push(body);
+                    supports.push((*atom as u32, body as u32));
                 }
                 Head::Among(choice) => {
-                    for atom in choice.atoms.iter() {
-                        supports[*atom].push(body);
-                    }
+                    supports.extend(choice.atoms.iter().map(|it| (*it as u32, body as u32)));
                     builder.bounds(lit, &choice.atoms, choice.lower, choice.upper, is_omitted);
                 }
             }
         }
         // What supports an atom while its loop is looked at: a head in the same loop may be false without it.
-        let mut in_loops = supports.clone();
+        let mut in_loops = if eithers.is_empty() { Vec::new() } else { supports.clone() };
         let loop_of = if eithers.is_empty() { Vec::new() } else { loops_of(rules, eithers, atoms) };
         for (i, it) in eithers.iter().enumerate() {
             let parts = &names.parts[i];
@@ -517,15 +802,15 @@ impl<'a> Way<'a> {
                 builder.leading = some;
                 let body = builder.body(&rule);
                 builder.leading = NONE;
-                builder.solver.add(&[negate(builder.found[body].0)], Why::Constraint);
+                builder.solver.add(&[negate(builder.bodies.lit(body))], Why::Constraint);
             }
             for (k, atom) in parts.atoms.iter().enumerate() {
                 let mut needs = it.neg.clone();
                 needs.extend_from_slice(&parts.needs[k]);
                 rule.neg = needs.clone();
                 let body = builder.body(&rule);
-                let lit = builder.found[body].0;
-                rules_of[*atom].push(Support { rule: rules.len() + i, body: lit, whole: it.heads[k] });
+                let lit = builder.bodies.lit(body);
+                rules_of[*atom].push(Support { rule: rules.len() + i, body: lit });
                 // The other heads. With another condition, this one isn't one of them.
                 let others: Vec<usize> = (0..it.heads.len()).filter(|m| parts.atoms[*m] != *atom).map(|m| it.heads[m]).collect();
                 // If a head has no condition, then its clause says all that the others would.
@@ -537,23 +822,22 @@ impl<'a> Way<'a> {
                 for (list, is_whole) in [(&mut supports, true), (&mut in_loops, false)] {
                     rule.neg = needs.clone();
                     rule.neg.extend(others.iter().filter(|it| is_whole || loop_of[**it] != loop_of[*atom]));
-                    list[*atom].push(builder.body(&rule));
+                    list.push((*atom as u32, builder.body(&rule) as u32));
                 }
             }
         }
+        let supports = grouped(atoms, supports);
+        let mut clause = Vec::new();
         for atom in 0..atoms {
-            if is_native(names.hidden[atom], &natives) {
+            if is_native(names.hidden.of(atom), &natives) {
                 continue;
             }
-            in_loops[atom].sort();
-            in_loops[atom].dedup();
-            supports[atom].sort();
-            supports[atom].dedup();
-            let mut clause = vec![2 * atom + 1];
-            clause.extend(supports[atom].iter().map(|it| builder.found[*it].0));
-            let why = match defined(names.hidden[atom]) {
+            clause.clear();
+            clause.push(2 * atom + 1);
+            clause.extend(supports.of(atom).iter().map(|it| builder.bodies.lit(*it as usize)));
+            let why = match defined(names.hidden.of(atom)) {
                 Some(it) => it,
-                None if builder.hidden[atom].is_none() => Why::Loop(vec![atom]),
+                None if is_proving && builder.hidden[atom].is_none() => Why::Loop(vec![atom]),
                 None => Why::Meaning,
             };
             builder.solver.add(&clause, why);
@@ -562,15 +846,60 @@ impl<'a> Way<'a> {
         for (greater, less) in sums.pairs() {
             builder.solver.add(&[2 * greater + 1, 2 * less], Why::Total);
         }
-        let costs = Costs::new(names.costs);
+        for it in setup.clauses.iter() {
+            builder.solver.add(it, Why::Meaning);
+        }
+        let mut helpers: Vec<Helped> = std::mem::take(&mut setup.helpers).into_iter().map(|it| Helped::new(it, false)).collect();
+        for it in std::mem::take(&mut setup.linear) {
+            helpers.push(Helped::new(Box::new(it), true));
+        }
+        if !setup.edges.is_empty() {
+            helpers.push(Helped::new(Box::new(Acyclic::new(std::mem::take(&mut setup.edges))), true));
+        }
+        let mut weights = names.costs.to_vec();
+        let mut at = 0;
+        while at < helpers.len() && !builder.solver.is_closed {
+            let solver = &mut builder.solver;
+            // It is there to see what follows from facts.
+            if solver.propagate().is_some() {
+                solver.is_closed = true;
+                break;
+            }
+            let (wanted, linear) = helpers[at].init(solver);
+            for (lit, weight, priority) in wanted {
+                let var = solver.add_var();
+                solver.add_anywhere(&[2 * var + 1, lit], true);
+                solver.add_anywhere(&[2 * var, negate(lit)], true);
+                weights.push((var, weight, priority));
+            }
+            helpers.extend(linear.into_iter().map(|it| Helped::new(Box::new(it), true)));
+            at += 1;
+        }
+        let has_costs = !weights.is_empty();
+        let mut costs = Costs::new(weights);
+        if let Some(it) = &setup.bound {
+            costs.limit(&it[..it.len().min(costs.priorities.len())], false);
+        }
         for it in costs.cheap() {
             builder.solver.prefer(it);
         }
-        let loops = Loops::new(in_loops, builder.found);
+        let mut tag = NONE;
+        if !is_rising && !is_proving && (setup.is_two_step || helpers.iter().any(|it| !it.is_built_in)) {
+            tag = 2 * builder.solver.add_var();
+            setup.assumptions.insert(0, tag);
+            costs.given = tag;
+        }
+        let in_inner = inner::needed(atoms, &loop_of, &mut eithers.iter().enumerate().map(|(i, _)| &names.parts[i].atoms[..]));
+        let loops = Loops::new(if eithers.is_empty() { supports } else { grouped(atoms, in_loops) }, &builder.bodies);
         Way {
             rules,
             eithers,
             rules_of,
+            in_inner,
+            loop_of,
+            inner: None,
+            is_looking: false,
+            marks: Vec::new(),
             names,
             atoms,
             solver: builder.solver,
@@ -582,14 +911,52 @@ impl<'a> Way<'a> {
             assumed: Vec::new(),
             checked: 0,
             best: None,
-            goal: if names.costs.iter().any(|it| it.is_some()) { Goal::Optimum(None) } else { Goal::All },
-            named: (0..atoms).filter(|it| !names.atoms[*it].is_empty()).collect(),
+            goal: if has_costs && !setup.is_listing { Goal::Optimum(None) } else { Goal::All },
             meanings: builder.meanings,
             lists: builder.lists,
             answers: 0,
+            needed_by: None,
             restarts: 0,
             until_restart: 100,
+            setup,
+            helpers,
+            held: 0,
+            core: Vec::new(),
+            is_refuted: false,
+            known: None,
+            pending: None,
+            late: Vec::new(),
+            settled: None,
+            tag,
         }
+    }
+
+    /// Notes what holds at the root, if that is so in all answers.
+    fn note_settled(&mut self) {
+        if !self.setup.is_settling || !self.setup.clauses.is_empty() || self.setup.bound.is_some() {
+            return;
+        }
+        let solver = &self.solver;
+        let of = |it: usize| if solver.value(2 * it) != Value::Open && solver.level_of(2 * it) == 0 { Some(solver.value(2 * it) == Value::True) } else { None };
+        self.settled = Some((0..self.atoms).map(of).collect());
+    }
+
+    /// Looks for all answers that cost no more than this.
+    fn go_on(&mut self, costs: &[i64], mode: Mode, project: Option<Vec<usize>>) {
+        self.setup.assumptions.retain(|it| *it != self.tag);
+        self.solver.add_anywhere(&[negate(self.tag)], true);
+        self.tag = 2 * self.solver.add_var();
+        self.setup.assumptions.insert(0, self.tag);
+        self.costs.given = self.tag;
+        self.costs.limit(costs, false);
+        self.goal = Goal::Optima;
+        self.setup.mode = mode;
+        self.setup.project = project;
+        self.held = 0;
+        self.checked = 0;
+        self.core.clear();
+        self.is_refuted = false;
+        self.known = None;
     }
 
     /// Another way has found an answer that costs this.
@@ -600,7 +967,10 @@ impl<'a> Way<'a> {
 
     /// Propagates until nothing follows, from clauses, loops or costs.
     fn settle(&mut self) -> Option<usize> {
-        loop {
+        if self.pending.is_some() {
+            return self.pending.take();
+        }
+        'again: loop {
             if let Some(it) = self.solver.propagate() {
                 return Some(it);
             }
@@ -610,6 +980,10 @@ impl<'a> Way<'a> {
             let cut = self.solver.take_cut();
             if cut != NONE {
                 self.checked = 0;
+                self.held = 0;
+            }
+            for it in self.helpers.iter_mut() {
+                it.went_back(&mut self.solver, cut);
             }
             self.loops.went_back(cut);
             self.costs.went_back(cut);
@@ -636,19 +1010,145 @@ impl<'a> Way<'a> {
             if self.solver.trail.len() > length {
                 continue;
             }
-            let (clause, group) = self.loops.find(&self.solver)?;
-            if let Some(it) = self.solver.learn_here(clause, Why::Loop(group)) {
-                return Some(it);
+            if let Some((clause, group)) = self.loops.find(&self.solver) {
+                if let Some(it) = self.solver.learn_here(clause, Why::Loop(group)) {
+                    return Some(it);
+                }
+                continue;
+            }
+            for it in self.helpers.iter_mut() {
+                let found = it.propagate(&mut self.solver);
+                if found.is_some() {
+                    return found;
+                }
+                if self.solver.trail.len() > length || self.solver.is_closed {
+                    continue 'again;
+                }
+            }
+            return None;
+        }
+    }
+
+    /// Asks the helpers whether this is an answer. It gives `None` if so, and otherwise a clause that is false, if any.
+    fn check(&mut self) -> Option<Option<usize>> {
+        let length = self.solver.trail.len();
+        for it in self.helpers.iter_mut() {
+            if !it.helper.checks().at_total {
+                continue;
+            }
+            let found = it.check(&mut self.solver);
+            if found.is_some() || self.solver.is_closed || self.solver.trail.len() > length || !self.solver.is_total() {
+                return Some(found);
             }
         }
+        None
+    }
+
+    fn finish(&mut self) {
+        self.solver.undo(0);
+        let cut = self.solver.take_cut();
+        if cut != NONE {
+            self.loops.went_back(cut);
+            self.costs.went_back(cut);
+            self.tallies.went_back(cut);
+            self.sums.went_back(cut);
+            self.checked = 0;
+            self.held = 0;
+            for it in self.helpers.iter_mut() {
+                it.went_back(&mut self.solver, cut);
+            }
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.helpers.iter().any(|it| it.helper.failure()) || self.setup.stop.as_ref().is_some_and(|it| it.load(Ordering::Relaxed))
+    }
+
+    /// Assumes the next of the setup's literals. If that is false, then this says which of them are to blame. It gives
+    /// `false` if all are true.
+    fn hold(&mut self) -> bool {
+        while self.held < self.setup.assumptions.len() {
+            let lit = self.setup.assumptions[self.held];
+            match self.solver.value(lit) {
+                Value::True => self.held += 1,
+                Value::Open => {
+                    self.solver.assume(lit);
+                    return true;
+                }
+                Value::False => {
+                    let (clause, _) = self.solver.core(lit, &self.costs, &self.sums);
+                    self.core = clause.iter().map(|it| negate(*it)).collect();
+                    self.core.sort();
+                    self.core.dedup();
+                    self.core.retain(|it| *it != self.tag);
+                    self.is_refuted = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn decide(&mut self) -> bool {
+        let hints = &self.setup.hints;
+        let mut wanted = None;
+        if !hints.is_empty() {
+            wanted = helpers::choose(hints, &self.solver);
+        }
+        if wanted.is_none() {
+            while let Some(lit) = self.solver.pick() {
+                if !hints.is_empty() && helpers::is_last(hints, &self.solver, lit / 2) {
+                    self.late.push(lit / 2);
+                    continue;
+                }
+                wanted = Some(match helpers::sign(hints, &self.solver, lit / 2) {
+                    Some(it) => 2 * (lit / 2) + !it as usize,
+                    None => lit,
+                });
+                break;
+            }
+            for var in std::mem::take(&mut self.late) {
+                if wanted.is_none() {
+                    wanted = Some(match helpers::sign(hints, &self.solver, var) {
+                        Some(it) => 2 * var + !it as usize,
+                        None => 2 * var + !self.solver.liked(var) as usize,
+                    });
+                }
+                self.solver.put_back(var);
+            }
+        }
+        let usual = match wanted {
+            Some(it) => it,
+            None => return false,
+        };
+        let mut lit = usual;
+        for it in self.helpers.iter_mut() {
+            if it.helper.decides() {
+                lit = it.decide(&mut self.solver, usual);
+                if lit != usual {
+                    break;
+                }
+            }
+        }
+        if self.solver.value(lit) != Value::Open {
+            lit = usual;
+        }
+        if lit != usual {
+            self.solver.put_back(usual / 2);
+        }
+        self.solver.decide(lit);
+        true
     }
 
     /// The next answer, or `None` once there are no more.
     fn next(&mut self) -> Event {
         let end = self.solver.work + TURN;
         loop {
-            if self.solver.is_closed {
+            if self.solver.is_closed || self.is_refuted {
                 return Event::Done;
+            }
+            if self.is_stopped() {
+                return Event::Stopped;
             }
             if let Some(conflict) = self.settle() {
                 self.solver.resolve(conflict, &self.costs, &self.sums);
@@ -669,11 +1169,40 @@ impl<'a> Way<'a> {
                 self.grow(&[]);
                 continue;
             }
+            if self.held < self.setup.assumptions.len() && self.hold() {
+                continue;
+            }
             if self.is_rising && self.assume() {
                 continue;
             }
-            if self.solver.decide() {
+            if self.is_looking {
+                match self.look_inside() {
+                    Found::Nothing => {}
+                    Found::Stopped => return Event::Stopped,
+                    Found::Lost(lost) => {
+                        self.learn_lost(&lost);
+                        continue;
+                    }
+                }
+            }
+            if self.decide() {
                 continue;
+            }
+            if let Some(found) = self.check() {
+                self.pending = found;
+                continue;
+            }
+            if self.is_stopped() {
+                return Event::Stopped;
+            }
+
+            match self.look_inside() {
+                Found::Nothing => {}
+                Found::Stopped => return Event::Stopped,
+                Found::Lost(lost) => {
+                    self.learn_lost(&lost);
+                    continue;
+                }
             }
 
             let mut model = Vec::new();
@@ -681,7 +1210,8 @@ impl<'a> Way<'a> {
                 model.push(self.solver.value(2 * atom) == Value::True);
             }
             self.fill(&mut model);
-            let costs = self.costs.of(&model);
+            let solver = &self.solver;
+            let costs = self.costs.of(&|it| if it < model.len() { model[it] } else { solver.value(2 * it) == Value::True });
             if self.costs.is_too_much(&costs) {
                 // Some group has more true literals than its outputs can tell.
                 self.solver.undo(0);
@@ -695,19 +1225,21 @@ impl<'a> Way<'a> {
                 match smaller::find(self.rules, self.eithers, &model) {
                     Ok(it) => steps = it,
                     Err(inside) => {
-                        let (clause, group) = self.unfounded(&model, &inside);
-                        if let Some(conflict) = self.solver.learn_here(clause, Why::Loop(group)) {
-                            self.solver.resolve(conflict, &self.costs, &self.sums);
-                        }
-                        self.until_restart = self.until_restart.saturating_sub(1);
+                        let lost: Vec<usize> = (0..self.atoms).filter(|it| model[*it] && !inside[*it]).collect();
+                        self.learn_lost(&lost);
                         continue;
                     }
                 }
             }
+            if self.answers == 0 && self.best.is_none() {
+                self.note_settled();
+            }
             if let Goal::Optimum(best) = &mut self.goal {
-                *best = Some(self.named.iter().copied().filter(|it| model[*it]).collect());
+                *best = Some((0..self.atoms).filter(|it| self.names.is_named[*it] && model[*it]).collect());
                 self.costs.limit(&costs, true);
                 self.best = Some(costs.clone());
+            } else if self.setup.mode != Mode::Answers || self.setup.project.is_some() {
+                self.advance(&model);
             } else {
                 self.exclude(&model);
             }
@@ -716,45 +1248,69 @@ impl<'a> Way<'a> {
                 self.solver.undo(0);
             }
             let order = if self.eithers.is_empty() { self.justify(&model) } else { Vec::new() };
-            return Event::Answer(Answer { model, order, steps, costs });
+            return Event::Answer(Answer { model, order, steps, costs, known: self.known.clone() });
         }
     }
 
-    /// A clause which says that some atoms that a smaller closed set lacks need support from outside, and these atoms. All its
-    /// literals are false.
-    fn unfounded(&self, model: &[bool], inside: &[bool]) -> (Vec<Lit>, Vec<usize>) {
-        let pos_of = |i: usize| match self.rules.get(i) {
-            Some(it) => &it.pos,
-            None => &self.eithers[i - self.rules.len()].pos,
-        };
-        // Whether the rule's body holds, and this head's condition if it has one.
-        let holds = |it: &Support| {
-            let (pos, neg) = match self.rules.get(it.rule) {
-                Some(it) => (&it.pos, &it.neg),
-                None => (&self.eithers[it.rule - self.rules.len()].pos, &self.eithers[it.rule - self.rules.len()].neg),
+    /// Atoms that lack support, in loops with several heads of a disjunction.
+    fn look_inside(&mut self) -> Found {
+        if self.in_inner.is_empty() {
+            return Found::Nothing;
+        }
+        let (rules, eithers, parts) = (self.rules, self.eithers, self.names.parts);
+        let mut inner = self.inner.take().unwrap_or_else(|| {
+            let given = inner::Given {
+                rules_of: &self.rules_of,
+                loop_of: &self.loop_of,
+                heads: &|i| (&eithers[i].heads[..], &parts[i].atoms[..]),
+                either: &|i| i.checked_sub(rules.len()),
+                pos: &|i| pos_of(rules, eithers, i),
             };
-            smaller::holds(pos, neg, model) && model[it.whole]
+            Inner::new(&self.in_inner, &given, &self.solver)
+        });
+        let found = inner.find(&self.solver, &|| self.is_stopped());
+        self.inner = Some(inner);
+        self.is_looking = matches!(found, Found::Lost(_));
+        found
+    }
+
+    /// Learns that some of these atoms, of which none is false, need support from elsewhere.
+    fn learn_lost(&mut self, lost: &[usize]) {
+        let (clause, group) = self.lost_clause(lost);
+        if let Some(conflict) = self.solver.learn_here(clause, Why::Loop(group)) {
+            self.solver.resolve(conflict, &self.costs, &self.sums);
+        }
+        self.until_restart = self.until_restart.saturating_sub(1);
+    }
+
+    /// The clause which says that one of the atoms is false or has support, with the atoms.
+    fn lost_clause(&mut self, lost: &[usize]) -> (Vec<Lit>, Vec<usize>) {
+        const NOWHERE: u32 = u32::MAX;
+        let mut marks = std::mem::take(&mut self.marks);
+        marks.resize(self.atoms, NOWHERE);
+        for (i, it) in lost.iter().enumerate() {
+            marks[*it] = i as u32;
+        }
+        let is_true = |lit: Lit| self.solver.value(lit) == Value::True;
+        let holds = |it: &Support| self.solver.value(it.body) != Value::False;
+        let marked = |it: &Support, marks: &[u32]| -> Vec<usize> {
+            let all = pos_of(self.rules, self.eithers, it.rule).iter().map(|it| marks[*it]);
+            all.filter(|it| *it != NOWHERE).map(|it| it as usize).collect()
         };
-        let mut edges: Vec<Vec<usize>> = vec![Vec::new(); model.len()];
-        let is_lost = |atom: usize| model[atom] && !inside[atom];
-        for atom in (0..model.len()).filter(|it| is_lost(*it)) {
-            for it in self.rules_of[atom].iter() {
-                if holds(it) {
-                    edges[atom].extend(pos_of(it.rule).iter().copied().filter(|it| is_lost(*it)));
-                }
-            }
+        let mut edges: Vec<Vec<usize>> = Vec::new();
+        for atom in lost.iter() {
+            let all = self.rules_of[*atom].iter().filter(|it| holds(it));
+            edges.push(all.flat_map(|it| marked(it, &marks)).collect());
         }
         // The first component needs nothing of the others. All else that is lost may only follow from it.
-        let mut group = components::find(&edges).into_iter().find(|it| is_lost(it[0])).unwrap_or_default();
+        let mut group: Vec<usize> = components::find(&edges).into_iter().next().unwrap_or_default().into_iter().map(|it| lost[it]).collect();
         group.sort();
-        let mut is_marked = vec![false; model.len()];
-        for atom in group.iter() {
-            is_marked[*atom] = true;
-        }
+        lost.iter().for_each(|it| marks[*it] = NOWHERE);
+        group.iter().for_each(|it| marks[*it] = 0);
         let mut clause = Vec::new();
         for atom in group.iter() {
             for it in self.rules_of[*atom].iter() {
-                if pos_of(it.rule).iter().any(|it| is_marked[*it]) {
+                if !marked(it, &marks).is_empty() {
                     continue;
                 }
                 if !holds(it) {
@@ -762,13 +1318,16 @@ impl<'a> Way<'a> {
                 } else if it.rule >= self.rules.len() {
                     let i = it.rule - self.rules.len();
                     let heads = self.eithers[i].heads.iter().zip(self.names.parts[i].atoms.iter());
-                    clause.extend(heads.into_iter().find(|it| model[*it.0] && !is_marked[*it.1]).map(|it| 2 * *it.0 + 1));
+                    clause.extend(heads.into_iter().find(|it| is_true(2 * *it.0) && marks[*it.1] == NOWHERE).map(|it| 2 * *it.0 + 1));
                 }
             }
         }
+        group.iter().for_each(|it| marks[*it] = NOWHERE);
+        self.marks = marks;
         clause.sort();
         clause.dedup();
-        clause.insert(0, 2 * group[0] + 1);
+        let first = group.iter().find(|it| is_true(2 * **it)).unwrap_or(&group[0]);
+        clause.insert(0, 2 * *first + 1);
         (clause, group)
     }
 
@@ -787,9 +1346,13 @@ impl<'a> Way<'a> {
             }
             totals.push(all);
         }
-        for (atom, it) in self.names.hidden.iter().enumerate() {
+        for (atom, it) in self.names.hidden.iter() {
+            // What depends on itself has rules in the search, and these may be true with less, until that is found out.
             if let Hidden::Sum(sum, count, least) = it {
-                model[atom] = totals[*sum][*count] >= *least;
+                if self.names.recursive[sum] {
+                    continue;
+                }
+                model[atom] = totals[sum][count] >= least;
             }
         }
     }
@@ -977,7 +1540,7 @@ impl<'a> Way<'a> {
         let clause: Vec<Lit> = self.solver.decisions().iter().map(|it| negate(*it)).collect();
         let mut id = NONE;
         if self.solver.log.is_some() {
-            let answer: Vec<Lit> = self.named.iter().map(|it| if model[*it] { 2 * *it + 1 } else { 2 * *it }).collect();
+            let answer: Vec<Lit> = (0..self.atoms).filter(|it| self.names.is_named[*it]).map(|it| if model[it] { 2 * it + 1 } else { 2 * it }).collect();
             id = self.solver.note_answer(&answer, self.answers, &clause, &self.costs, &self.sums);
         }
         self.answers += 1;
@@ -992,29 +1555,62 @@ impl<'a> Way<'a> {
         }
     }
 
-    fn justify(&self, model: &[bool]) -> Vec<usize> {
+    /// Asks for an answer that tells more about the atoms that matter.
+    fn advance(&mut self, model: &[bool]) {
+        let atoms = self.setup.project.clone().unwrap_or_default();
+        let mode = self.setup.mode;
+        let known: Vec<bool> = match (&self.known, mode) {
+            (Some(all), Mode::Brave) => all.iter().zip(atoms.iter()).map(|(it, atom)| *it || model[*atom]).collect(),
+            (Some(all), Mode::Cautious) => all.iter().zip(atoms.iter()).map(|(it, atom)| *it && model[*atom]).collect(),
+            _ => atoms.iter().map(|it| model[*it]).collect(),
+        };
+        let mut clause: Vec<Lit> = Vec::new();
+        for (atom, it) in atoms.iter().zip(known.iter()) {
+            match mode {
+                Mode::Answers => clause.push(2 * *atom + *it as usize),
+                Mode::Brave if !*it => clause.push(2 * *atom),
+                Mode::Cautious if *it => clause.push(2 * *atom + 1),
+                _ => {}
+            }
+        }
+        if mode != Mode::Answers {
+            self.known = Some(known);
+        }
+        self.answers += 1;
+        if self.tag != NONE {
+            clause.push(negate(self.tag));
+        }
+        if clause.is_empty() {
+            self.solver.is_closed = true;
+            return;
+        }
+        self.pending = self.solver.add_anywhere(&clause, true);
+    }
+
+    fn justify(&mut self, model: &[bool]) -> Vec<usize> {
+        let rules = self.rules;
+        let users = self.needed_by.get_or_insert_with(|| {
+            Lists::from(model.len(), |add| {
+                for (i, rule) in rules.iter().enumerate() {
+                    rule.pos.iter().for_each(|it| add(*it, i));
+                }
+            })
+        });
         let mut order = Vec::new();
         let mut is_derived = vec![false; model.len()];
-        let mut missing = vec![0; self.rules.len()];
-        let mut users: Vec<Vec<usize>> = vec![Vec::new(); model.len()];
+        let mut missing: Vec<u32> = Vec::with_capacity(rules.len());
         let mut ready = Vec::new();
-        for i in 0..self.rules.len() {
-            let rule = &self.rules[i];
-            if rule.pos.iter().any(|it| !model[*it]) || rule.neg.iter().any(|it| model[*it]) {
-                missing[i] = NONE;
-                continue;
-            }
-            missing[i] = rule.pos.len();
-            for it in rule.pos.iter() {
-                users[*it].push(i);
-            }
-            if rule.pos.is_empty() {
+        for (i, rule) in rules.iter().enumerate() {
+            // One that never gets ready has one more.
+            let is_out = rule.neg.iter().any(|it| model[*it]);
+            missing.push((rule.pos.len() + is_out as usize) as u32);
+            if rule.pos.is_empty() && !is_out {
                 ready.push(i);
             }
         }
         while let Some(i) = ready.pop() {
             let one: Vec<usize>;
-            let heads: &[usize] = match &self.rules[i].head {
+            let heads: &[usize] = match &rules[i].head {
                 Head::Constraint => &[],
                 Head::Atom(atom) => {
                     one = vec![*atom];
@@ -1029,10 +1625,11 @@ impl<'a> Way<'a> {
                 }
                 is_derived[atom] = true;
                 is_needed = true;
-                for user in users[atom].iter() {
-                    missing[*user] -= 1;
-                    if missing[*user] == 0 {
-                        ready.push(*user);
+                for user in users.of(atom).iter() {
+                    let user = *user as usize;
+                    missing[user] -= 1;
+                    if missing[user] == 0 {
+                        ready.push(user);
                     }
                 }
             }

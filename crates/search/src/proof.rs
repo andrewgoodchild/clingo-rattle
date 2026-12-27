@@ -97,10 +97,46 @@ pub struct Parts {
     pub some: Option<usize>,
 }
 
+/// What the atoms without a name stand for.
+pub struct Kinds {
+    /// For each atom its place in `all`, or 0.
+    places: Vec<u32>,
+    all: Vec<(usize, Hidden)>,
+}
+
+impl Kinds {
+    pub fn new(kinds: impl Iterator<Item = Hidden>) -> Kinds {
+        let (mut places, mut all) = (Vec::new(), vec![(0, Hidden::No)]);
+        for (atom, kind) in kinds.enumerate() {
+            places.push(if kind == Hidden::No { 0 } else { all.len() as u32 });
+            if kind != Hidden::No {
+                all.push((atom, kind));
+            }
+        }
+        Kinds { places, all }
+    }
+
+    /// How many atoms there are.
+    pub fn len(&self) -> usize {
+        self.places.len()
+    }
+
+    pub fn of(&self, atom: usize) -> Hidden {
+        self.all[self.places[atom] as usize].1
+    }
+
+    /// The atoms that are about sums.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, Hidden)> {
+        self.all[1..].iter().copied()
+    }
+}
+
 /// The names of all that a proof is about.
 pub struct Names<'a> {
+    /// These may be left out if no proof is wanted.
     pub atoms: &'a [String],
-    pub hidden: &'a [Hidden],
+    pub is_named: &'a [bool],
+    pub hidden: &'a Kinds,
     pub sums: &'a [String],
     /// Whether the program's text has `a : c` for it where it says that the sum is at least 0.
     pub wishes: &'a [bool],
@@ -112,8 +148,8 @@ pub struct Names<'a> {
     pub parts: &'a [Parts],
     /// How many of the last rules only say what the atoms stand for that disjunctions have for a head with a condition.
     pub extra: usize,
-    /// The weight and the priority of an atom that stands for a cost.
-    pub costs: &'a [Option<(i64, i64)>],
+    /// The atoms that stand for costs, in order, each with its weight and its priority.
+    pub costs: &'a [(usize, i64, i64)],
 }
 
 pub struct Step {
@@ -305,8 +341,8 @@ impl Log {
 
         let mut table = String::new();
         for atom in atoms.all.iter() {
-            match names.hidden[*atom] {
-                Hidden::No if names.costs[*atom].is_some() => table.push_str(&format!(":~.{}\n", names.atoms[*atom])),
+            match names.hidden.of(*atom) {
+                Hidden::No if names.costs.binary_search_by_key(atom, |it| it.0).is_ok() => table.push_str(&format!(":~.{}\n", names.atoms[*atom])),
                 Hidden::No => table.push_str(&format!("{}.\n", names.atoms[*atom])),
                 Hidden::Item(sum, at) => table.push_str(&format!("#item {} {at}\n", sums.of(sum))),
                 Hidden::Sum(sum, count, least) => table.push_str(&format!("#sum {} {count} {least}\n", sums.of(sum))),
