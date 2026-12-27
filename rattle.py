@@ -81,6 +81,8 @@ def logic_words():
     import prove_macos
 
     libraries = prove_macos.collect_logic_libraries()
+    if not (OUT / "logic").exists():
+        sys.exit("run `./rattle.py setup` first")
     hashes = OUT / "logic.hashes"
     text = "".join(generate_sources.hash_library(name, folder) for name, folder in libraries)
     if not hashes.exists() or hashes.read_text() != text:
