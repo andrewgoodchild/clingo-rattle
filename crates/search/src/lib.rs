@@ -7,7 +7,8 @@
 //!
 //! There are two ways to the least cost, which take turns, so that a problem takes at most about twice as long as with the
 //! better one. They share only the best answer. One looks for ever cheaper answers. The other assumes that nothing that
-//! costs more is true, and raises what an answer costs at least each time that this fails.
+//! costs more is true, and raises what an answer costs at least each time that this fails. It gets less time if it has far
+//! to go.
 
 mod cards;
 mod costs;
@@ -50,6 +51,11 @@ const SHRINKING: usize = 1000;
 /// How many clauses one way to the least cost looks at before it is the other's turn. Each has half as much again the next
 /// time.
 const TURN: usize = if team::IS_HASTY { 4 } else { 500_000 };
+
+/// A least cost is far from the best answer if it would take more turns like the last one than this, or more groups.
+const FAR: i64 = 20;
+/// How many times as much work the other way does then.
+const SHARE: usize = 4;
 
 /// The strongly connected components of a graph, where each node has a list of others.
 pub fn components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
@@ -152,6 +158,10 @@ pub struct Search<'a> {
     spent: Effort,
     /// There is only one way.
     is_single: bool,
+    /// The least cost that was known when the way that raises it had its last turn, and whether that is far from the best
+    /// answer.
+    rose: Vec<i64>,
+    is_far: bool,
     threads: usize,
     /// Where threads come from, if there is to be more than one.
     crew: Option<Arc<dyn Crew>>,
@@ -228,10 +238,13 @@ struct Way<'a> {
     until_restart: usize,
     /// How long its next turn is.
     turn: usize,
-    /// How many conflicts there are before the first restart.
+    /// How many conflicts there are before the first restart, and whether each next one takes half as many again. Otherwise
+    /// they go by Luby's sequence.
     pace: usize,
+    is_slowing: bool,
     /// What says that another thread has ended the round.
     halt: Option<Arc<AtomicBool>>,
+    seat: Option<team::Seat>,
     /// So many of the first variables mean the same in each way.
     shared: usize,
     setup: Setup,
@@ -611,6 +624,15 @@ fn pos_of<'a>(rules: &'a [Rule], eithers: &'a [Either], i: usize) -> &'a [usize]
     }
 }
 
+/// How many conflicts there are before this restart, if each takes half as many again as the one before.
+fn slow(pace: usize, restart: usize) -> usize {
+    let mut out = pace;
+    for _ in 0..restart.min(50) {
+        out += out / 2;
+    }
+    out
+}
+
 /// The restarts' lengths: 1, 1, 2, 1, 1, 2, 4, ..
 fn luby(mut i: usize) -> usize {
     loop {
@@ -644,6 +666,8 @@ impl<'a> Search<'a> {
             is_proving,
             is_single,
             is_stopped: false,
+            rose: Vec::new(),
+            is_far: false,
             threads,
             crew,
             is_team: false,
@@ -756,11 +780,32 @@ impl<'a> Search<'a> {
                 }
                 self.ways.push(other);
             }
-            self.now = 1 - self.now;
+            self.note_rise();
+            // One that has far to go gets a part of the time only.
+            let stays = self.now == 1 && self.is_far && self.ways[1].solver.work < SHARE * self.ways[0].solver.work;
+            if !stays {
+                self.now = 1 - self.now;
+            }
             if self.may_team() && self.ways.iter().map(|it| it.solver.work).sum::<usize>() > team::ALONE {
                 self.start_team();
             }
         }
+    }
+
+    /// Finds out whether the way that raises the least cost is still far from the best answer, once its turn is over.
+    fn note_rise(&mut self) {
+        let Some(best) = self.ways.get(1).and_then(|it| it.best.as_ref()) else { return };
+        if self.now != 0 || !self.ways[0].is_rising {
+            return;
+        }
+        let costs = &self.ways[0].counters.costs;
+        let now = costs.least();
+        let level = (0..now.len()).find(|it| now[*it] != best[*it]).unwrap_or(0);
+        if let (Some(before), Some(step)) = (self.rose.get(level), costs.last_step()) {
+            let gap = best[level] - now[level];
+            self.is_far = gap > FAR * (now[level] - before).max(step);
+        }
+        self.rose = now.to_vec();
     }
 
     /// Tells the other ways what this answer costs.
@@ -1050,6 +1095,7 @@ impl<'a> Way<'a> {
             at += 1;
         }
         let has_costs = !weights.is_empty();
+        builder.solver.goes_by_use = !has_costs;
         let mut costs = Costs::new(weights);
         if let Some(it) = &setup.bound {
             costs.limit(&it[..it.len().min(costs.priorities.len())], false);
@@ -1098,7 +1144,9 @@ impl<'a> Way<'a> {
             until_restart: 100,
             turn: if has_costs { TURN } else { team::ALONE },
             pace: 100,
+            is_slowing: !has_costs,
             halt: None,
+            seat: None,
             shared,
             setup,
             helpers,
@@ -1364,10 +1412,13 @@ impl<'a> Way<'a> {
                 }
                 return Event::Pause;
             }
-            if self.until_restart == 0 {
-                self.restarts += 1;
-                self.until_restart = self.pace * luby(self.restarts);
+            if self.until_restart == 0 || self.is_slowing && self.solver.is_full() {
+                if self.until_restart == 0 {
+                    self.restarts += 1;
+                    self.until_restart = if self.is_slowing { slow(self.pace, self.restarts) } else { self.pace * luby(self.restarts) };
+                }
                 self.solver.undo(0);
+                self.trade();
                 self.solver.forget();
                 self.grow(&[]);
                 continue;

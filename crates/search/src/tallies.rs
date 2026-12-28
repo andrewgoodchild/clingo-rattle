@@ -10,8 +10,8 @@ struct Group {
     inputs: Vec<Lit>,
     /// Variables. The first says that at least one input is true.
     outputs: Vec<usize>,
-    /// How many inputs are known to be true.
-    count: usize,
+    /// The inputs that are known to be true, in the order of the trail.
+    trues: Vec<Lit>,
     /// The most that were true at once so far.
     most: usize,
 }
@@ -54,7 +54,7 @@ impl Tallies {
         self.groups.push(Group {
             inputs: inputs.to_vec(),
             outputs: Vec::new(),
-            count: 0,
+            trues: Vec::new(),
             most: 0,
         });
         // What is true by now has to be counted for this group too.
@@ -91,7 +91,7 @@ impl Tallies {
             if place < length {
                 return;
             }
-            self.groups[group].count -= 1;
+            self.groups[group].trues.pop();
             self.counted.pop();
         }
     }
@@ -103,7 +103,7 @@ impl Tallies {
         }
         // These come while only level 0 is open, so what is true by then stays so.
         while let Some(group) = self.fresh.pop() {
-            for reached in 1..=self.groups[group].count {
+            for reached in 1..=self.groups[group].trues.len() {
                 if let Some(it) = self.reach(group, reached, solver) {
                     return Some(it);
                 }
@@ -117,13 +117,13 @@ impl Tallies {
                 for i in 0..self.users[lit].len() {
                     let group = self.users[lit][i];
                     let it = &mut self.groups[group];
-                    it.count += 1;
-                    it.most = it.most.max(it.count);
+                    it.trues.push(lit);
+                    it.most = it.most.max(it.trues.len());
                     self.counted.push((self.seen - 1, group));
                 }
                 for i in 0..self.users[lit].len() {
                     let group = self.users[lit][i];
-                    if let Some(it) = self.reach(group, self.groups[group].count, solver) {
+                    if let Some(it) = self.reach(group, self.groups[group].trues.len(), solver) {
                         return Some(it);
                     }
                     self.close(group, solver);
@@ -131,7 +131,7 @@ impl Tallies {
             }
             if lit % 2 == 1 && lit / 2 < self.owners.len() {
                 let (group, before) = self.owners[lit / 2];
-                if group != NONE && self.groups[group].count == before {
+                if group != NONE && self.groups[group].trues.len() == before {
                     self.close(group, solver);
                 }
             }
@@ -158,7 +158,7 @@ impl Tallies {
     /// If no more inputs may be true, then the others are false.
     fn close(&self, group: usize, solver: &mut Solver) {
         let it = &self.groups[group];
-        match it.outputs.get(it.count) {
+        match it.outputs.get(it.trues.len()) {
             Some(var) if solver.value(2 * *var) == Value::False => {}
             _ => return,
         }
@@ -170,13 +170,18 @@ impl Tallies {
         }
     }
 
+    /// How much there is to look at for `explain`.
+    pub fn size(&self, group: usize) -> usize {
+        self.groups[group].outputs.len()
+    }
+
     /// Why this literal was set, once the trail was as long as this: a clause in which only this one isn't false.
     pub fn explain(&self, group: usize, lit: Lit, solver: &Solver, length: usize) -> Vec<Lit> {
         let it = &self.groups[group];
         let is_known = |it: Lit, value: Value| solver.value(it) == value && solver.place(it) < length;
         let mut clause = vec![lit];
         let own = self.owners.get(lit / 2).copied().unwrap_or((NONE, 0));
-        let mut left = if own.0 == group && lit % 2 == 0 {
+        let left = if own.0 == group && lit % 2 == 0 {
             own.1 + 1
         } else {
             // The first output that is false says how many may be true.
@@ -184,14 +189,12 @@ impl Tallies {
             clause.push(2 * it.outputs[first]);
             first
         };
-        for &lit in it.inputs.iter() {
-            if left == 0 {
-                break;
-            }
-            if is_known(lit, Value::True) {
-                clause.push(negate(lit));
-                left -= 1;
-            }
+        // Those that were true first came before this. While all are counted anew, some may be missing from the list.
+        let is_listed = left == 0 || it.trues.get(left - 1).is_some_and(|it| is_known(*it, Value::True));
+        if is_listed {
+            clause.extend(it.trues[..left].iter().map(|it| negate(*it)));
+        } else {
+            clause.extend(it.inputs.iter().filter(|it| is_known(**it, Value::True)).take(left).map(|it| negate(*it)));
         }
         clause
     }

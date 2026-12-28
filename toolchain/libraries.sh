@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds a second compiler, in ./libraries, which is the usual one with libraries.patch. It optimizes libraries too, where
-# the usual one leaves `-O3` out, and makes faster code. On a Mac, its programs also free the stacks of threads that have
+# the usual one leaves `-O3` out, makes faster code, and does the last steps on several cores. On a Mac, its programs also free the stacks of threads that have
 # ended. `rattle.py build` and `rattle.py capi` use it if it is there. Proofs are always checked with the usual one. Run
 # bootstrap.sh first.
 set -euo pipefail

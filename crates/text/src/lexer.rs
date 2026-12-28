@@ -54,6 +54,11 @@ pub fn number(bytes: &[u8], at: &mut usize, line: usize) -> Result<i64, String> 
     }
     let mut value: i64 = 0;
     let start = *at;
+    if radix == 10 && bytes[start] == b'0' {
+        // As in clingo, `01` is two numbers.
+        *at += 1;
+        return Ok(0);
+    }
     while *at < bytes.len() {
         let digit = match (bytes[*at] as char).to_digit(radix) {
             Some(it) => it as i64,
@@ -118,6 +123,9 @@ fn script(bytes: &[u8], at: &mut usize, line: &mut usize) -> Result<Token, Strin
         *at += 1;
     }
     let language = text_of(&bytes[start..*at]);
+    if !language.trim_start_matches(['_', '\'']).starts_with(|it: char| it.is_ascii_lowercase()) {
+        return fail("`#script` needs a language in parentheses");
+    }
     skip(at);
     if *at >= bytes.len() || bytes[*at] != b')' {
         return fail("`#script` needs a language in parentheses");
@@ -138,6 +146,33 @@ fn script(bytes: &[u8], at: &mut usize, line: &mut usize) -> Result<Token, Strin
     Ok(Token::Script(language, code))
 }
 
+/// Skips the `%* .. *%` that starts here, with others inside of it. It returns whether that has an end.
+pub fn comment(bytes: &[u8], at: &mut usize, line: &mut usize) -> bool {
+    let mut depth = 0;
+    while *at < bytes.len() {
+        let rest = &bytes[*at..];
+        if rest.starts_with(b"%*") {
+            depth += 1;
+            *at += 2;
+        } else if rest.starts_with(b"*%") {
+            depth -= 1;
+            *at += 2;
+            if depth == 0 {
+                return true;
+            }
+        } else if rest[0] == b'%' {
+            // The rest of this line doesn't end it.
+            *at += rest.iter().position(|it| *it == b'\n').unwrap_or(rest.len());
+        } else {
+            if rest[0] == b'\n' {
+                *line += 1;
+            }
+            *at += 1;
+        }
+    }
+    false
+}
+
 /// The tokens of the text.
 pub fn tokens(source: &str) -> Result<Vec<Placed>, String> {
     let bytes = source.as_bytes();
@@ -151,19 +186,11 @@ pub fn tokens(source: &str) -> Result<Vec<Placed>, String> {
         } else if b.is_ascii_whitespace() {
             at += 1;
         } else if bytes[at..].starts_with(b"%*") {
-            at += 2;
-            while !bytes[at..].starts_with(b"*%") {
-                if at >= bytes.len() {
-                    out.push(Placed { token: Token::Bad("<EOF>".to_string()), line, at, end: at + 1 });
-                    out.push(Placed { token: Token::End, line, at, end: at + 1 });
-                    return Ok(out);
-                }
-                if bytes[at] == b'\n' {
-                    line += 1;
-                }
-                at += 1;
+            if !comment(bytes, &mut at, &mut line) {
+                out.push(Placed { token: Token::Bad("<EOF>".to_string()), line, at, end: at + 1 });
+                out.push(Placed { token: Token::End, line, at, end: at + 1 });
+                return Ok(out);
             }
-            at += 2;
         } else if b == b'%' || bytes[at..].starts_with(b"#!") {
             while at < bytes.len() && bytes[at] != b'\n' {
                 at += 1;
@@ -219,6 +246,11 @@ fn token(bytes: &[u8], at: &mut usize, line: &mut usize) -> Result<Token, String
         let mut first = start;
         while first < *at && matches!(bytes[first], b'_' | b'\'') {
             first += 1;
+        }
+        if first == *at || !bytes[first].is_ascii_alphabetic() {
+            // As in clingo, `_1` is `_` and a number.
+            *at = start + 1;
+            return Ok(if b == b'_' { Token::Var("_".to_string()) } else { Token::Bad("'".to_string()) });
         }
         let word = text_of(&bytes[start..*at]);
         let is_name = first < *at && bytes[first].is_ascii_lowercase();

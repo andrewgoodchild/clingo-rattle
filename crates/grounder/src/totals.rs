@@ -178,8 +178,10 @@ impl Grounder {
                 };
                 let weight = match total.fold {
                     Fold::Count => 1,
-                    // Without a first term, it is ignored.
-                    Fold::Min | Fold::Max if tuple.is_empty() => continue,
+                    Fold::Min | Fold::Max | Fold::Sum | Fold::SumPlus if tuple.is_empty() => {
+                        self.values.note(crate::values::UNDEFINED, format!("{}: info: empty tuple ignored\n", member.place.text()));
+                        continue;
+                    }
                     Fold::Min | Fold::Max => 1,
                     _ => match tuple.first().and_then(|it| self.values.number(*it)) {
                         Some(it) if it > 0 || it < 0 && total.fold == Fold::Sum => it,

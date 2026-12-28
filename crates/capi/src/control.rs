@@ -93,10 +93,12 @@ impl Logger {
 
     /// Tells of an error in a program, and gives what the interface says then.
     pub fn error(&mut self, text: &str, summary: &str) -> Fail {
+        let mut is_over = false;
         for it in text.trim_end().split("\n\n") {
+            is_over = self.limit == 0;
             self.say(1, &format!("{it}\n"));
         }
-        Fail { code: RUNTIME, text: summary.to_string() }
+        Fail { code: RUNTIME, text: if is_over { "too many messages." } else { summary }.to_string() }
     }
 }
 

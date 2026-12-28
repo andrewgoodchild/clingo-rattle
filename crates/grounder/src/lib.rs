@@ -13,7 +13,7 @@ pub mod values;
 mod write;
 
 pub use compile::Topic;
-use compile::{Compiled, Compiler, Cond, Constants, Expr, Pattern, Preds, Target};
+use compile::{Compiled, Compiler, Cond, Constants, Expr, Pattern, Preds, Target, Total};
 use rules::Fate;
 pub use rules::{Line, Rules, Top};
 pub use write::after_colon;
@@ -25,7 +25,7 @@ use stable::{Choice, Head, Rule};
 use std::cell::RefCell;
 use tables::components;
 use std::collections::{HashMap, HashSet};
-use text::{Block, COST, Program, Term};
+use text::{Block, COST, Fold, Program, Rel, Term};
 pub use theories::{GroundElement, GroundTheoryAtom, Theory, TheoryValue};
 pub use totals::Hidden;
 use totals::{Asked, Extreme, Mode, Phase, Seen, Sum, Wish, extend, next_total};
@@ -294,6 +294,15 @@ impl Grounder {
         Some((pos, neg))
     }
 
+    /// Whether the rule is written even if it never applies, since it is for a cost. As in clingo, the program has costs then.
+    fn is_kept_cost(&self, rule: &Compiled) -> bool {
+        // Of the numbers that are tried for a variable, only the possible ones count.
+        let is_trial = |it: &Total| {
+            !it.is_negated && matches!(it.fold, Fold::Sum | Fold::Count | Fold::SumPlus) && it.guards.iter().any(|(rel, it)| *rel == Rel::Eq && matches!(it, Expr::Var(_)))
+        };
+        matches!(&rule.target, Target::Atom(it) if self.is_cost[it.pred]) && !rule.totals.iter().any(is_trial)
+    }
+
     fn write(&mut self, rule: &Compiled, plans: &[Plan], total_plans: &[Vec<Plan>], modes: &[Mode], binding: &[u32], seen: &mut Seen) -> Result<(), String> {
         let is_trying = self.is_trying;
         let mut body = match self.body(&rule.body, binding) {
@@ -315,7 +324,7 @@ impl Grounder {
                 it.dedup();
             }
             // `X = #sum{..}` may try a number between two totals.
-            if body.0.iter().any(|it| body.1.contains(it)) {
+            if body.0.iter().any(|it| body.1.contains(it)) && !self.is_kept_cost(rule) {
                 return Ok(());
             }
         }

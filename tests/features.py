@@ -166,6 +166,36 @@ PROGRAMS = [
     "#sum{1:a}!=b+1. c.",
     "{a(X):X=1..2} != X+1 :- X=(a;3).",
     "{a} != f(q+1).",
+    # Costs that never apply.
+    "i(0,7). {in(0)}. :~ #max{X,K : in(K), i(K,X)} = 1. [1@2]",
+    "{a}. :~ #min{1:a} = 5. [1@2]",
+    "{a;b}. :~ #sum{2:a;2,1:b} = 3. [1@2]",
+    "{a;b}. :~ X = #sum{1,1:a;3,2:b}. [X@X]",
+    # Heads with aggregates that have no guard, whose weights may not be numbers.
+    "#min{:b}.",
+    "#sum{:b}.",
+    "#sum{x:b}.",
+    "#sum{x:b;1:c;:d}.",
+    "#sum+{-1:b:c;1:d:c}. {c}.",
+    "#sum+{-1,X:a(X):b(X)}. b(1..2).",
+    "#sum+{X:b(X)} :- a(X). a(-1). a(2). a(x).",
+    "#sum{x:b;x:c} >= 0.",
+    "a :- #sum{1:b;:c} > 0. {b;c}.",
+    # Comments inside of others.
+    "a. %* k %* l *% m *% b.",
+    "a. %* k % *%\n *% b.",
+    "&a{x : y; :!= z}. #theory t{x{!=:1,unary;:!=:2,unary};&a/0:x,head}. y.",
+    "b((,)). c(X) :- b(X).",
+    "#const x == 3. a(x).",
+    "a :- b(_2). b(1).",
+    ". . . . . . . . . . . . . . . . . . . . . . . . . .",
+    "a. #show a : .",
+    "a. #theory _{ }.",
+    "a. #theory A{ }.",
+    "a. #theory t{ X { - : 1, unary } }.",
+    "a. #theory t{ x { - : 1, unary }; &a/0 : _, any }.",
+    "a. #external b : .",
+    "#theory t{ x { - : 1, unary }; &sum/0 : x, any }. &sum{ _2x }.",
 ]
 
 

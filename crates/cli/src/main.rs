@@ -8,10 +8,18 @@ use engine::printer::{Format, Printer};
 use engine::{Control, Crew, Job, Outcome, Request, Solving};
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const FAILED: i32 = 65;
+
+/// How many more messages about the program are printed, as in clingo.
+static LEFT: AtomicUsize = AtomicUsize::new(20);
+
+/// Whether another message may be printed, which it then counts as.
+fn may_tell() -> bool {
+    LEFT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |it| it.checked_sub(1)).is_ok()
+}
 
 /// Output that is written once there is enough of it.
 struct Out {
@@ -72,7 +80,7 @@ struct App {
 /// Prints what the user should know about the program.
 fn warn(control: &mut Control, is_quiet: bool) {
     for (_, text) in control.notes() {
-        if !is_quiet {
+        if !is_quiet && may_tell() {
             eprintln!("{text}");
         }
     }
@@ -242,7 +250,15 @@ fn run() -> Result<i32, String> {
 
 /// What is wrong with the program, and then what that means.
 fn told(error: &str, summary: &str) -> String {
-    format!("{}{SUMMARY}{summary}", error.trim_end())
+    let (mut out, mut is_over) = (Vec::new(), false);
+    for it in error.trim_end().split("\n\n") {
+        is_over = !may_tell();
+        if !is_over {
+            out.push(it);
+        }
+    }
+    let summary = if is_over { "too many messages." } else { summary };
+    format!("{}{SUMMARY}{summary}", out.join("\n\n"))
 }
 
 fn unread(error: String) -> String {

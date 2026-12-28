@@ -1374,24 +1374,61 @@
  
  /// A symbolic item in the linked Mach-O image.
  #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-@@ -109,6 +110,8 @@
+@@ -109,10 +110,43 @@
      after_label: usize,
      // Frame addresses materialized by the emitter may be used indirectly.
      escaped: Vec<u64>,
 +    /// Loads and stores of the frame that take several words, by their first word and the one after them, with the depth.
 +    far: Vec<(usize, usize, u64)>,
      variable_sp: bool,
++    /// What `finish` still has to do.
++    rest: Rest,
  }
  
-@@ -124,6 +127,7 @@
++/// The last passes over a function's code need nothing else, so they can run beside those of other functions.
++#[derive(Drop)]
++pub enum Rest {
++    Nothing,
++    /// To simplify the code.
++    Code,
++    /// To find registers for the locals too, which are used from this word on. They are at these depths, with these sizes.
++    Locals(usize, Vec<(u64, u64)>),
++}
++
+ impl CodeBuf {
++    pub fn leave(&mut self, rest: Rest) {
++        self.rest = rest;
++    }
++
++    /// Runs the passes that were left for later.
++    #[partial]
++    pub fn finish(&mut self) {
++        match std::mem::replace(&mut self.rest, Rest::Nothing) {
++            Rest::Nothing => return,
++            Rest::Code => {}
++            Rest::Locals(entry, ranges) => {
++                if self.can_cut() { self.settle(entry, &ranges); } else { self.promote(entry, &ranges); }
++            }
++        }
++        self.simplify_copies();
++        self.tidy();
++        self.resolve_labels();
++    }
++
+     pub fn new() -> Self {
+         CodeBuf {
+             words: Vec::new(),
+@@ -124,7 +158,9 @@
              frame: 0,
              after_label: 0,
              escaped: Vec::new(),
 +            far: Vec::new(),
              variable_sp: false,
++            rest: Rest::Nothing,
          }
      }
-@@ -428,6 +432,19 @@
+ 
+@@ -428,6 +464,19 @@
          true
      }
  
@@ -1411,7 +1448,7 @@
      /// Load `w` bytes from `[base + off]` into `rt` (uses X15 as scratch for large/unaligned offsets).
      pub fn load_at(&mut self, w: Width, rt: u32, base: u32, off: i64) {
          if let Some(offset) = self.stack_offset(w, base, off) {
-@@ -450,8 +467,7 @@
+@@ -450,8 +499,7 @@
              self.add_const(X15, base, off as u64);
              self.emit(ldr_uoff(w, rt, X15, 0));
          } else {
@@ -1421,7 +1458,7 @@
          }
      }
  
-@@ -471,8 +487,7 @@
+@@ -471,8 +519,7 @@
              self.add_const(X15, base, off as u64);
              self.emit(str_uoff(w, rt, X15, 0));
          } else {
@@ -1460,26 +1497,166 @@
  pub enum CallKind {
 --- a/rattle/compiler/backend/arm64/src/emit.rt
 +++ b/rattle/compiler/backend/arm64/src/emit.rt
-@@ -3031,6 +3031,7 @@
+@@ -2882,6 +2882,7 @@
+ /// Compile one monomorphized MIR `Function` at `callee`'s arguments into an ARM64 `CodeBuf`, or the
+ /// body of one of its openings.
+ #[partial]
++/// The code still needs `finish`.
+ pub fn compile_function(
+     types: &mut Types<'_>,
+     func: &Function<'_>,
+@@ -3030,8 +3031,7 @@
+     ctx.b.relocatable = relocatable;
      if is_opened {
          ctx.emit_opened(&body, cursor, return_depth, levels, frame_total)?;
-         ctx.b.simplify_copies();
-+        ctx.b.tidy();
-         ctx.b.resolve_labels();
+-        ctx.b.simplify_copies();
+-        ctx.b.resolve_labels();
++        ctx.b.leave(Rest::Code);
          return Ok(ctx.b);
      }
-@@ -3105,9 +3106,10 @@
+ 
+@@ -3103,11 +3103,11 @@
+ 
+     ctx.emit_body(&func.body, cursor)?;
      // An opening's body has its own code, which finds the locals in this frame.
-     if ctx.next_opening == 0 {
-         let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
+-    if ctx.next_opening == 0 {
+-        let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
 -        ctx.b.promote(entry, &ranges);
-+        if ctx.b.can_cut() { ctx.b.settle(entry, &ranges); } else { ctx.b.promote(entry, &ranges); }
-     }
-     ctx.b.simplify_copies();
-+    ctx.b.tidy();
-     ctx.b.resolve_labels();
+-    }
+-    ctx.b.simplify_copies();
+-    ctx.b.resolve_labels();
++    let rest = if ctx.next_opening == 0 {
++        Rest::Locals(entry, ctx.homes.iter().map(|h| (h.depth, h.size)).collect())
++    } else {
++        Rest::Code
++    };
++    ctx.b.leave(rest);
      Ok(ctx.b)
  }
+--- a/rattle/compiler/backend/arm64/src/incremental.rt
++++ b/rattle/compiler/backend/arm64/src/incremental.rt
+@@ -1710,7 +1710,7 @@
+                         };
+                         let func = entry.pf.get();
+                         let mut tmp = Interner::new();
+-                        let buf = emit::compile_function(
++                        let mut buf = emit::compile_function(
+                             &mut types,
+                             &func,
+                             &callee,
+@@ -1721,6 +1721,7 @@
+                             short_branches,
+                             false,
+                         )?;
++                        buf.finish();
+                         let code = translate_code_buf(
+                             &buf,
+                             &tmp,
+--- a/rattle/compiler/backend/arm64/src/lib.rt
++++ b/rattle/compiler/backend/arm64/src/lib.rt
+@@ -87,6 +87,8 @@
+ use limits::CompilationConfig;
+ use mir::{Constant, Declaration, Generics, PackedDeclaration, PackedFunction, Static};
+ use std::collections::{HashMap, HashSet};
++use std::sync::Mutex;
++use std::thread;
+ 
+ pub(crate) fn align_up(v: u64, align: u64) -> u64 {
+     let a = align.max(1);
+@@ -264,6 +266,7 @@
+         None,
+         limits,
+         true,
++        1,
+     )
+ }
+ 
+@@ -294,6 +297,7 @@
+         None,
+         limits,
+         true,
++        1,
+     )
+ }
+ 
+@@ -323,6 +327,7 @@
+         None,
+         limits,
+         true,
++        1,
+     )
+ }
+ 
+@@ -340,6 +345,7 @@
+     dynamic_linker: Option<&str>,
+     soname: Option<&str>,
+     limits: CompilationConfig,
++    threads: usize,
+ ) -> Result<Vec<u8>, String> {
+     emit_program(
+         os,
+@@ -354,6 +360,7 @@
+         soname,
+         limits,
+         true,
++        threads,
+     )
+ }
+ 
+@@ -383,6 +390,28 @@
+     }
+ }
+ 
++/// Runs the last passes over all code, on so many threads. They look at one function at a time, so the result is the same.
++#[partial]
++fn finish_all(items: &mut Vec<(ItemKey, CodeBuf)>, threads: usize) {
++    let mut left: Vec<(usize, &mut CodeBuf)> = items.iter_mut().map(|it| (it.1.words.len(), &mut it.1)).collect();
++    // The longest are taken first.
++    left.sort_by_key(|it| it.0);
++    let left = Mutex::new(left);
++    let work = || loop {
++        let next = left.lock().pop();
++        match next {
++            Some((_, buf)) => buf.finish(),
++            None => break,
++        }
++    };
++    thread::scope(|scope| {
++        for _ in 1..threads.min(64) {
++            scope.spawn(&work);
++        }
++        work();
++    });
++}
++
+ /// Leads each dispatch to the witnesses that were found since the last time. Says whether there were
+ /// any, in which case the code for them comes next.
+ #[partial]
+@@ -457,6 +486,7 @@
+     soname: Option<&str>,
+     limits: CompilationConfig,
+     short_branches: bool,
++    threads: usize,
+ ) -> Result<Vec<u8>, String> {
+     let is_linux = matches!(os, Arm64Os::Linux);
+     let armv80_atomics = matches!(cpu, Arm64Cpu::Armv80A);
+@@ -1152,6 +1182,8 @@
+         }
+     }
+ 
++    finish_all(&mut code_items, threads);
++
+     for (key, targets) in &dispatches {
+         let buf = dispatch::emit_dispatch(targets.as_slice(), short_branches, relocatable);
+         code_items.push((*key, buf));
+@@ -1243,6 +1275,7 @@
+             soname,
+             limits,
+             false,
++            threads,
+         );
+     }
+ 
 --- a/rattle/compiler/backend/arm64/src/runtime.rt
 +++ b/rattle/compiler/backend/arm64/src/runtime.rt
 @@ -313,6 +313,11 @@
@@ -1505,3 +1682,21 @@
              if arguments.refuses_fallback {
                  return Err(String::from(
                      "error: `-O3 --no-fallback` is not yet supported with `--crate-type cdylib|staticlib`",
+@@ -175,6 +175,7 @@
+         arguments.dynamic_linker,
+         effective_soname(arguments),
+         program.limits,
++        pool.threads(),
+     )
+ }
+ 
+--- a/rattle/compiler/cli/src/steps.rt
++++ b/rattle/compiler/cli/src/steps.rt
+@@ -231,6 +231,7 @@
+         arguments.dynamic_linker,
+         effective_soname(arguments),
+         limits,
++        1,
+     )?;
+     let outcome = if matches!(arguments.crate_type, CrateType::Staticlib) {
+         disk::write(arguments.output, &image)

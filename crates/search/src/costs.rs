@@ -95,6 +95,16 @@ impl Costs {
         out
     }
 
+    /// What each priority comes to at least, as far as that is known.
+    pub fn least(&self) -> &[i64] {
+        &self.base
+    }
+
+    /// By how much the last group raised that.
+    pub fn last_step(&self) -> Option<i64> {
+        self.splits.last().map(|it| it.weight)
+    }
+
     fn level(&self, priority: i64) -> usize {
         self.priorities.iter().position(|it| *it == priority).unwrap_or(0)
     }
@@ -283,6 +293,11 @@ impl Costs {
             }
         }
         self.is_strict
+    }
+
+    /// How much there is to look at for `explain`.
+    pub fn size(&self) -> usize {
+        self.counted.len()
     }
 
     /// Why this literal was set, once the trail was as long as this: a clause in which only this one isn't false.

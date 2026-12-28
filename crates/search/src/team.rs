@@ -2,10 +2,11 @@
 //!
 //! The search starts with one thread, since most problems are easy. If it takes longer, then the others go on from the
 //! same point, each in a way of its own. They work in rounds. A round ends once one of them has found something, or has
-//! done enough. Then each gets to know what the best answer costs, and the short clauses that the others have learned.
+//! done enough. Then each gets to know what the best answer costs. Whenever one restarts, it passes on the short clauses
+//! that it has learned since, and takes in those of the others.
 
-use crate::{Answer, Effort, Event, Search, Way};
-use std::sync::Arc;
+use crate::{Answer, Effort, Event, Lit, Search, Way};
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A part of the work that a thread does.
@@ -32,11 +33,33 @@ const LONGEST: usize = 60_000_000;
 /// How many conflicts there are before the first restart, for one thread after the other.
 const PACE: [usize; 4] = [100, 50, 200, 400];
 
+/// Whether the thread with this number restarts ever later. It keeps the clauses that are often of use then. That is better
+/// for most hard problems without costs, and worse for most with costs, so one thread after the other does the other thing.
+pub fn is_slowing(number: usize, has_costs: bool) -> bool {
+    (number % 2 == 1) == has_costs
+}
+
 /// How the thread with this number searches, in words.
 pub fn manner(number: usize) -> String {
     let signs = if crate::solver::is_flipped(number) { ", the other sign first" } else { "" };
     let keep = crate::heap::KEEP[number % crate::heap::KEEP.len()];
-    format!("restarts by Luby's sequence times {}, activity kept {keep}{signs}", PACE[number % PACE.len()])
+    let (slowing, luby) = ("ever later", "by Luby's sequence");
+    let (plain, costs) = if is_slowing(number, false) { (slowing, luby) } else { (luby, slowing) };
+    format!("restarts {plain}, or {costs} if answers have costs, first after {}, activity kept {keep}{signs}", PACE[number % PACE.len()])
+}
+
+/// What a thread has passed on in this round.
+type News = Mutex<Vec<Arc<Vec<Lit>>>>;
+
+/// A way's place among the others.
+#[derive(Clone)]
+pub struct Seat {
+    all: Arc<Vec<News>>,
+    own: usize,
+    /// How much it has read of what each of the others has passed on.
+    read: Vec<usize>,
+    /// Whether what it learns holds for the others too.
+    may_give: bool,
 }
 
 /// What a round has come to.
@@ -64,10 +87,13 @@ impl<'a> Search<'a> {
             way.restarts = 0;
             self.ways.push(way);
         }
-        for way in self.ways.iter_mut() {
+        let count = self.ways.len();
+        let all: Arc<Vec<News>> = Arc::new((0..count).map(|_| Mutex::new(Vec::new())).collect());
+        for (own, way) in self.ways.iter_mut().enumerate() {
             way.finish();
             way.solver.share();
             way.halt = Some(halt.clone());
+            way.seat = Some(Seat { all: all.clone(), own, read: vec![0; count], may_give: true });
         }
         self.round = ROUND;
         self.is_team = true;
@@ -139,6 +165,7 @@ impl<'a> Search<'a> {
         self.now = 0;
         self.is_team = false;
         self.ways[0].halt = None;
+        self.ways[0].seat = None;
         self.ways[0].turn = ALONE;
     }
 
@@ -148,28 +175,66 @@ impl<'a> Search<'a> {
         // what holds without the costs.
         let is_tagged = |it: &Way| it.tag != crate::NONE;
         let has_tag = self.ways.iter().any(is_tagged);
-        let mut news = Vec::new();
         for way in self.ways.iter_mut() {
             way.finish();
             if let Some(clause) = way.pending.take() {
                 way.solver.remind(clause);
             }
-            let vars = way.shared;
-            let own = way.solver.give_out(vars);
-            news.push(if has_tag && !is_tagged(way) { Vec::new() } else { own });
-        }
-        for (i, way) in self.ways.iter_mut().enumerate() {
-            for (_, all) in news.iter().enumerate().filter(|it| it.0 != i) {
-                all.iter().for_each(|it| way.solver.take_in(it));
+            let may_give = !has_tag || is_tagged(way);
+            if let Some(seat) = &mut way.seat {
+                seat.may_give = may_give;
             }
+            way.give();
+        }
+        for way in self.ways.iter_mut() {
+            way.take();
+            if let Some(seat) = &mut way.seat {
+                seat.read.fill(0);
+            }
+        }
+        if let Some(seat) = &self.ways[0].seat {
+            seat.all.iter().for_each(|it| it.lock().unwrap().clear());
         }
     }
 }
 
 impl<'a> Way<'a> {
     fn vary(&mut self, number: usize) {
+        // It is a copy of the first thread's way, or of one with the same aim.
+        self.is_slowing = is_slowing(number, !self.is_slowing);
+        self.solver.goes_by_use = self.is_slowing;
         self.solver.vary(number);
         self.pace = PACE[number % PACE.len()];
+    }
+
+    /// Passes on what it has learned since the last time. Only level 0 may be open, here and in `take`.
+    fn give(&mut self) {
+        let Some(seat) = &self.seat else { return };
+        let news = self.solver.give_out(self.shared);
+        if seat.may_give && !news.is_empty() {
+            seat.all[seat.own].lock().unwrap().extend(news.into_iter().map(Arc::new));
+        }
+    }
+
+    /// Learns what the others have passed on.
+    fn take(&mut self) {
+        let Some(seat) = &mut self.seat else { return };
+        for (i, it) in seat.all.iter().enumerate().filter(|it| it.0 != seat.own) {
+            let news: Vec<Arc<Vec<Lit>>> = {
+                let all = it.lock().unwrap();
+                all[seat.read[i]..].to_vec()
+            };
+            seat.read[i] += news.len();
+            news.iter().for_each(|it| self.solver.take_in(it));
+        }
+    }
+
+    pub(crate) fn trade(&mut self) {
+        if self.seat.is_some() {
+            self.finish();
+            self.give();
+            self.take();
+        }
     }
 
     fn take_turn(&mut self) -> Event {

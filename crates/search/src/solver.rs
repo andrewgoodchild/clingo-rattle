@@ -23,8 +23,13 @@ const SUMS: usize = 1 << 62;
 const TALLIES: usize = 3 << 60;
 const CARDS: usize = 1 << 61;
 
-/// How many numbers come before a clause's literals.
+/// How many numbers come before a clause's literals: how many there are, its rank with how often it was of use lately, and
+/// its number in the proof. Without a proof, the last is where the search for a literal to watch goes on.
 const HEAD: usize = 3;
+/// So many bits of the second number are for the rank.
+const RANK_BITS: u32 = 8;
+const MOST_RANK: u32 = (1 << RANK_BITS) - 1;
+const MOST_USES: u32 = 1 << 20;
 const NO_ID: u32 = u32::MAX;
 /// The rank of a clause that is never forgotten. For others it is how many levels it spans, at least 1.
 const KEPT: u32 = 0;
@@ -97,29 +102,50 @@ fn settled(watches: &[Watch], values: &[u8], mut from: usize) -> usize {
 
 /// Finds another literal to watch in place of this one, which is false. It gives the first literal, which is watched too, in
 /// the upper half, and the new one in the lower half: this one again if there is none, or the first one if that is true.
+/// `clause` is all of it with its head. If `is_noted`, that says where the last search ended, and this one starts there,
+/// since what comes before was false then and often still is.
 #[inline(never)]
-fn rewatch(lits: &mut [u32], values: &[u8], lit: u32) -> u64 {
-    let mut first = read(lits, 0);
+fn rewatch(clause: &mut [u32], values: &[u8], lit: u32, is_noted: bool) -> u64 {
+    let mut first = read(clause, HEAD);
     if first == lit {
-        first = read(lits, 1);
-        put(lits, 0, first);
-        put(lits, 1, lit);
+        first = read(clause, HEAD + 1);
+        put(clause, HEAD, first);
+        put(clause, HEAD + 1, lit);
     }
     let both = (first as u64) << 32;
     if read(values, first as usize) == TRUE {
         return both | first as u64;
     }
-    let mut k = 2;
-    while let Some(it) = lits.get(k) {
-        let now = *it;
-        if read(values, now as usize) != FALSE {
-            put(lits, 1, now);
-            put(lits, k, lit);
-            return both | now as u64;
+    let start = if is_noted { read(clause, 2) as usize } else { HEAD + 2 };
+    let mut k = start;
+    let mut found = NONE;
+    while let Some(it) = clause.get(k) {
+        if read(values, *it as usize) != FALSE {
+            found = k;
+            break;
         }
         k = next(k);
     }
-    both | lit as u64
+    if found == NONE {
+        k = HEAD + 2;
+        while k < start {
+            if read(values, read(clause, k) as usize) != FALSE {
+                found = k;
+                break;
+            }
+            k = next(k);
+        }
+        if found == NONE {
+            return both | lit as u64;
+        }
+    }
+    let now = read(clause, found);
+    put(clause, HEAD + 1, now);
+    put(clause, found, lit);
+    if is_noted {
+        put(clause, 2, found as u32);
+    }
+    both | now as u64
 }
 
 #[derive(Clone)]
@@ -186,6 +212,9 @@ pub struct Solver {
     /// they know.
     is_sharing: bool,
     outbox: Vec<Vec<Lit>>,
+    /// Whether clauses are kept if they are often of use, and not if they span few levels. Then the search for a literal to
+    /// watch goes on where the last one ended too. Both help most without costs, and with costs neither does.
+    pub goes_by_use: bool,
     given: usize,
 }
 
@@ -236,6 +265,7 @@ impl Solver {
             choices: 0,
             is_sharing: false,
             outbox: Vec::new(),
+            goes_by_use: false,
             given: 0,
         }
     }
@@ -510,7 +540,11 @@ impl Solver {
         let clause = self.clauses.len();
         self.clauses.push(lits.len() as u32);
         self.clauses.push(rank);
-        self.clauses.push(if id == NONE { NO_ID } else { id as u32 });
+        self.clauses.push(match id {
+            _ if self.log.is_none() => HEAD as u32 + 2,
+            NONE => NO_ID,
+            _ => id as u32,
+        });
         self.clauses.extend(lits.iter().map(|it| *it as u32));
         clause
     }
@@ -539,12 +573,14 @@ impl Solver {
         if reason >= CARDS && reason != NONE {
             let lit = if read(&self.values, 2 * var) == TRUE { 2 * var } else { 2 * var + 1 };
             self.reason[var] = if reason == COSTS {
+                self.work += counters.costs.size();
                 let lits = counters.costs.explain(lit, small(&self.place, var));
                 self.store_passing(&lits)
             } else if reason >= SUMS {
                 let lits = counters.sums.explain(reason - SUMS, lit, self, small(&self.place, var));
                 self.store_sum(&lits)
             } else if reason >= TALLIES {
+                self.work += counters.tallies.size(reason - TALLIES);
                 let lits = counters.tallies.explain(reason - TALLIES, lit, self, small(&self.place, var));
                 self.store_tally(&lits)
             } else {
@@ -789,7 +825,7 @@ impl Solver {
     }
 
     fn attach(&mut self, lits: &[Lit], rank: u32, id: usize) -> usize {
-        let clause = self.store(lits, rank, id);
+        let clause = self.store(lits, rank.min(MOST_RANK), id);
         self.watch(clause);
         if rank != KEPT {
             self.learned += 1;
@@ -818,10 +854,11 @@ impl Solver {
         out.max(1)
     }
 
-    /// Ranks a clause anew that was of use, if it is one that may be forgotten.
+    /// Ranks a clause anew that was of use, if it is one that may be forgotten, and counts that.
     fn rerank(&mut self, clause: usize) {
-        let rank = read(&self.clauses, clause + 1);
-        if rank > 2 && rank < PASSING_SUM {
+        let both = read(&self.clauses, clause + 1);
+        let (rank, uses) = (both & MOST_RANK, both >> RANK_BITS);
+        if rank > 2 && both < PASSING_SUM {
             self.stamp += 1;
             let (mut now, assumed, stamp) = (0, self.assumed, self.stamp);
             for lit in self.clauses[clause + HEAD..clause + HEAD + self.size(clause)].iter() {
@@ -831,7 +868,7 @@ impl Solver {
                     now += 1;
                 }
             }
-            put(&mut self.clauses, clause + 1, rank.min(now).max(1));
+            put(&mut self.clauses, clause + 1, rank.min(now).max(1) | (uses + 1).min(MOST_USES) << RANK_BITS);
         }
     }
 
@@ -865,6 +902,7 @@ impl Solver {
         self.work += watches.len() + 1;
         let (mut from, mut gap) = (0, 0);
         let mut conflict = NONE;
+        let is_noted = self.goes_by_use && self.log.is_none();
         loop {
             from = if gap == 0 { settled(&watches, &self.values, from) } else { pass(&mut watches, &self.values, from, gap) };
             if from >= watches.len() {
@@ -874,10 +912,9 @@ impl Solver {
             let clause = (watch.clause >> 1) as usize;
             let mut first = watch.other;
             if watch.clause & 1 == 0 {
-                let start = clause.wrapping_add(HEAD);
-                let end = start.wrapping_add(read(&self.clauses, clause) as usize);
-                let Some(lits) = self.clauses.get_mut(start..end) else { break };
-                let found = rewatch(lits, &self.values, lit as u32);
+                let end = clause.wrapping_add(HEAD).wrapping_add(read(&self.clauses, clause) as usize);
+                let Some(all) = self.clauses.get_mut(clause..end) else { break };
+                let found = rewatch(all, &self.values, lit as u32, is_noted);
                 first = (found >> 32) as u32;
                 let now = found as u32;
                 if now != lit as u32 {
@@ -1162,6 +1199,11 @@ impl Solver {
         None
     }
 
+    /// Whether it is time to forget something.
+    pub fn is_full(&self) -> bool {
+        self.conflicts >= self.until
+    }
+
     /// Forgets half of what was learned, every so many conflicts. Only level 0 may be open.
     pub fn forget(&mut self) {
         if self.is_due {
@@ -1171,21 +1213,23 @@ impl Solver {
                 return;
             }
         }
-        let is_full = self.conflicts >= self.until;
+        let is_full = self.is_full();
         if !is_full && self.wasted < 1_000_000 + self.clauses.len() / 2 {
             return;
         }
-        let mut found: Vec<(u32, usize)> = Vec::new();
+        let mut found: Vec<((u32, u32), usize)> = Vec::new();
         let mut at = 0;
         while at < self.clauses.len() {
-            let rank = self.clauses[at + 1];
-            if is_full && rank > 2 && rank < PASSING_SUM {
-                found.push((rank, at));
+            let both = self.clauses[at + 1];
+            let (rank, uses) = (both & MOST_RANK, both >> RANK_BITS);
+            if is_full && rank > 2 && both < PASSING_SUM {
+                found.push(((if self.goes_by_use { uses } else { 0 }, MOST_RANK - rank), at));
+                self.clauses[at + 1] = rank | (uses / 2) << RANK_BITS;
             }
             at += HEAD + self.size(at);
         }
-        // The widest go first, and the oldest among those.
-        found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        // Those of little use or the widest go first, and the oldest among them.
+        found.sort();
         for (_, clause) in found[..found.len() / 2].iter() {
             self.clauses[clause + 1] = PASSING;
         }

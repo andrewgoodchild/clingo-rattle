@@ -98,13 +98,17 @@ def compare(seed, args):
         "rustc": ["rustc", "-O", "-Coverflow-checks=off", "-o", folder / "rustc", main],
     }
     said = []
-    for name, words in builds.items():
+    # `rustc` is first, since a program that takes long with it says nothing about ours.
+    for name, words in reversed(builds.items()):
         built = subprocess.run(words, capture_output=True, text=True)
         if built.returncode != 0:
             return f"{name} can't build {main}: {built.stderr[-600:]}"
         try:
-            ran = subprocess.run([folder / name], capture_output=True, text=True, timeout=20)
+            ran = subprocess.run([folder / name], capture_output=True, text=True, timeout=5 if name == "rustc" else 30)
         except subprocess.TimeoutExpired:
+            if name == "rustc":
+                shutil.rmtree(folder)
+                return None
             return f"{main} takes too long with {name}"
         said.append((ran.returncode, ran.stdout))
     if said[0] != said[1]:

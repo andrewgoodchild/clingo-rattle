@@ -3,8 +3,10 @@
 pub mod lexer;
 mod parser;
 mod show;
+mod states;
 mod theory;
 mod unnamed;
+mod wording;
 
 pub use parser::{Reader, parse, parse_part, parse_placed, parse_term, place_of};
 use std::sync::Arc;
@@ -24,7 +26,7 @@ pub struct Span {
 #[derive(Clone, Debug, Default)]
 pub struct Inside {
     pub text: String,
-    /// Its variables, with where each one is first. A `_` isn't here.
+    /// Its variables, with where each one is first. Each `_` is one too, such as `_1`.
     pub variables: Vec<(String, Place)>,
     /// Where the weight of a cost is.
     pub weight: Option<Place>,
@@ -62,7 +64,13 @@ impl Place {
         let mut out = format!("{}: error: unsafe variables in:\n  {}\n", self.text(), inside.map_or("a rule", |it| it.text.as_str()));
         for name in names.iter() {
             let place = inside.and_then(|it| it.variables.iter().find(|it| it.0 == *name)).map_or(self, |it| &it.1);
-            out.push_str(&format!("{}: note: '{name}' is unsafe\n", place.text()));
+            // Clingo has names of its own for each `_` of a rule.
+            let unnamed = inside.map(|it| it.variables.iter().map(|it| &it.0).filter(|it| it.starts_with('_') && it[1..].parse::<usize>().is_ok()));
+            let shown = match unnamed.and_then(|mut all| all.position(|it| it == name)) {
+                Some(it) => format!("#Anon{it}"),
+                None => name.clone(),
+            };
+            out.push_str(&format!("{}: note: '{shown}' is unsafe\n", place.text()));
         }
         out
     }
