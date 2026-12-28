@@ -245,26 +245,26 @@ Seconds of CPU time and memory at the peak, the best of three runs on a busy com
 
 | Problem | This | clingo 5.8 |
 |---|---|---|
-| Hamiltonian cycle, 300 nodes and 900 edges | 0.01 s, 10 MB | 0.01 s, 12 MB |
+| Hamiltonian cycle, 300 nodes and 900 edges | 0.01 s, 9 MB | 0.01 s, 12 MB |
 | Towers of Hanoi, 5 disks in 31 steps | 0.04 s, 9 MB | 0.04 s, 11 MB |
-| 3 colours for 500 nodes and 1,100 edges | 0.04 s, 10 MB | 0.01 s, 12 MB |
-| 60 queens | 0.02 s, 23 MB | 0.03 s, 15 MB |
-| Cover of 100 nodes and 250 edges | 0.01 s, 8 MB | over 10 s, 24 MB |
-| Knapsack with 26 items | 0.23 s, 25 MB | 0.13 s, 11 MB |
-| 9 pigeons in 8 holes | 0.32 s, 9 MB | 0.12 s, 10 MB |
-| 10 pigeons in 9 holes | 1.02 s, 11 MB | 0.61 s, 12 MB |
-| All 14,200 ways to place 12 queens | 1.48 s, 11 MB | 1.47 s, 17 MB |
-| All 262,144 ways to choose from 18 atoms | 0.49 s, 6 MB | 0.04 s, 8 MB |
-| Reachability among 400 nodes, only grounding | 0.40 s, 44 MB | 0.47 s, 30 MB |
-| 400,000 pairs, only grounding | 0.32 s, 49 MB | 0.36 s, 63 MB |
+| 3 colours for 500 nodes and 1,100 edges | 0.03 s, 10 MB | 0.02 s, 12 MB |
+| 60 queens | 0.02 s, 22 MB | 0.04 s, 15 MB |
+| Cover of 100 nodes and 250 edges | 0.01 s, 7 MB | over 40 s, 31 MB |
+| Knapsack with 26 items | 0.19 s, 23 MB | 0.14 s, 11 MB |
+| 9 pigeons in 8 holes | 0.29 s, 9 MB | 0.13 s, 10 MB |
+| 10 pigeons in 9 holes | 0.95 s, 10 MB | 0.63 s, 12 MB |
+| All 14,200 ways to place 12 queens | 1.17 s, 11 MB | 1.43 s, 17 MB |
+| All 262,144 ways to choose from 18 atoms | 0.18 s, 6 MB | 0.04 s, 8 MB |
+| Reachability among 400 nodes, only grounding | 0.33 s, 44 MB | 0.50 s, 30 MB |
+| 400,000 pairs, only grounding | 0.33 s, 49 MB | 0.39 s, 63 MB |
 
-So most hard searches take about one and a half to three times as long as clingo's. This solver uses two ways to the least cost, in turns. That is why the cover is so much faster here, and one reason why the knapsack is slower: one of the ways needs thousands of extra variables there. If that way is still far from the best answer, then it gets a fifth of the time. Preprocessing isn't the reason: without `--eq` and `--sat-prepro`, clingo is as fast on the knapsack, the pigeons and the queens. Much of the rest is the compiler: with `rustc`, the same source takes 18% less time on the hard ones of these problems together.
+So the hard searches that clingo is faster at take it about half to three quarters of the time. This solver uses two ways to the least cost, in turns. That is why the cover is so much faster here, and one reason why the knapsack is slower: one of the ways needs thousands of extra variables there. If that way is still far from the best answer, then it gets a fifth of the time. Preprocessing isn't the reason: without `--eq` and `--sat-prepro`, clingo is as fast on the knapsack, the pigeons and the queens. Much of the rest is the compiler: with `rustc`, the same source takes 18% less time on the hard ones of these problems together.
 
 Clingo's default isn't its best for each problem. On random problems with three literals in each constraint, which have no answer, this solver takes about half as long as clingo's default, and two to three times as long as clingo with `--configuration=frumpy`. Like that one, it restarts ever later if answers have no costs, and keeps the clauses that are often of use.
 
 With `-t 4`, two of these random problems take 1.0 and 0.9 seconds by the clock instead of 2.0 and 1.5. 10 pigeons in 9 holes take no less time than with one thread. Clingo gains more: 0.5 and 0.4 seconds instead of 4.0 and 3.6, and 0.3 instead of 0.6 for the pigeons.
 
-Listing a great many answers takes about as long as in clingo: 7.4 seconds instead of 7.9 for 426,880 answers of about 110 atoms. If they are only counted, with `-q`, it takes twice as long, 3.2 seconds instead of 1.6. The memory hardly grows with their number, unless `--proof` is given.
+Listing a great many answers takes about as long as in clingo: 7.4 seconds instead of 7.9 for 426,880 answers of about 110 atoms. If they are only counted, with `-q`, clingo is faster: 1.6 seconds instead of 3.2 for these, and more than that for the small ones in the table. The memory hardly grows with their number, unless `--proof` is given.
 
 Nothing larger, such as the problems of the ASP competitions, was tried.
 

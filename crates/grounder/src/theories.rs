@@ -3,7 +3,7 @@
 use crate::compile::{Cond, Expr, TheoryExpr};
 use crate::join::{Join, Plan};
 use crate::values::{Value, Values};
-use crate::{Atom, Grounder, Hidden, THEORY};
+use crate::{Atom, Grounder, THEORY};
 use std::collections::{HashMap, HashSet};
 use stable::{Head, Rule};
 use text::{Operator, TermDef, TheoryTerm};

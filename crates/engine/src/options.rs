@@ -369,7 +369,7 @@ impl Options {
     /// have to be right.
     fn tester(&mut self, text: &str) -> Result<(), String> {
         let args: Vec<String> = text.split_whitespace().map(|it| it.to_string()).collect();
-        let mut inner = Options::of("tester");
+        let inner = Options::of("tester");
         for it in inner.parse(&args, &[])? {
             let (long, value) = (it.long, it.value.unwrap_or_default());
             match it.place {

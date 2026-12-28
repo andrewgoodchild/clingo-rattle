@@ -8,7 +8,7 @@ use crate::compile::{Expr, Part};
 use crate::join::{Join, Plan, eval};
 use crate::totals::{Body, Item, Mode};
 use crate::values::Value;
-use crate::{Compiled, Grounder};
+use crate::Grounder;
 use stable::{Choice, Head, Rule};
 use text::Fold;
 
@@ -91,7 +91,6 @@ impl Grounder {
     /// Writes a choice with bounds, for one binding of its body's variables.
     pub fn write_bounded(
         &mut self,
-        rule: &Compiled,
         (lower, parts, upper): (&Option<Expr>, &[Part], &Option<Expr>),
         plans: &[Plan],
         binding: &[u32],
