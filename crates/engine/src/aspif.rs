@@ -31,6 +31,9 @@ pub enum Statement {
     TheoryAtom(u32, u32, Vec<u32>, Option<(u32, u32)>),
 }
 
+/// About how many statements `each_batch` gives at a time.
+const BATCH: usize = 4096;
+
 /// How much was turned into statements so far.
 #[derive(Default, Clone)]
 pub struct Cursor {
@@ -83,8 +86,17 @@ fn number(atom: usize) -> u32 {
 impl Control {
     /// All that came since the cursor was here last.
     pub fn statements(&mut self, cursor: &mut Cursor) -> Vec<Statement> {
+        let mut all = Vec::new();
+        self.each_batch(cursor, &mut |_, batch| all.append(batch));
+        all
+    }
+
+    /// The same, but it gives a part of them at a time to `take`, since all at once would take much memory.
+    pub fn each_batch(&mut self, cursor: &mut Cursor, take: &mut dyn FnMut(&Control, &mut Vec<Statement>)) {
         let mut out = Vec::new();
         let mut bounds = Vec::new();
+        // The number that the next atom without a name gets.
+        let mut next = self.grounder.atom_count();
         // How many of the new rules each cost has.
         let mut paid: HashMap<usize, usize> = HashMap::new();
         for rule in self.grounder.rules().from(cursor.rules) {
@@ -115,22 +127,27 @@ impl Control {
                 }
                 Top::Among(atoms, lower, upper) => {
                     if lower > 0 || upper < atoms.len() {
-                        bounds.push((out.len(), atoms.to_vec(), lower, upper));
+                        // As clingo has it: the body has an atom, and so has the condition that the number of atoms is right.
+                        let whole = next;
+                        next += 1 + (lower > 0) as usize + 2 * (upper < atoms.len()) as usize;
+                        bounds.push((whole, std::mem::replace(&mut body, vec![number(whole) as i32]), atoms.to_vec(), lower, upper));
                     }
                     (true, atoms.iter().map(|it| number(*it as usize)).collect())
                 }
             };
             out.push(Statement::Rule { is_choice, heads, body });
+            if out.len() >= BATCH {
+                take(self, &mut out);
+                out.clear();
+            }
         }
         let last = self.grounder.rules().len();
         let rule = |head: u32, body: Vec<i32>| Statement::Rule { is_choice: false, heads: if head == 0 { Vec::new() } else { vec![head] }, body };
-        for (place, atoms, lower, upper) in bounds {
-            // As clingo has it: the body has an atom, and so has the condition that the number of atoms is right.
-            let whole = number(self.grounder.add_nameless());
-            if let Statement::Rule { body, .. } = &mut out[place] {
-                let body = std::mem::replace(body, vec![whole as i32]);
-                out.push(rule(whole, body));
-            }
+        for (whole, body, atoms, lower, upper) in bounds {
+            let atom = self.grounder.add_nameless();
+            assert!(atom == whole, "an atom has another number than its rule");
+            let whole = number(whole);
+            out.push(rule(whole, body));
             let all: Vec<(i32, i32)> = atoms.iter().map(|it| (number(*it as usize) as i32, 1)).collect();
             let mut needs = Vec::new();
             for (bound, sign, is_wanted) in [(lower, 1, lower > 0), (upper.saturating_add(1), -1, upper < atoms.len())] {
@@ -148,6 +165,10 @@ impl Control {
                 atom as i32
             };
             out.push(rule(0, vec![whole as i32, -is_right]));
+            if out.len() >= BATCH {
+                take(self, &mut out);
+                out.clear();
+            }
         }
         cursor.rules = last;
         for it in self.grounder.disjunctions()[cursor.eithers..].iter() {
@@ -189,6 +210,10 @@ impl Control {
                     out.push(Statement::OutputAtom(value, if self.grounder.is_fact(atom) { 0 } else { number(atom) }));
                     cursor.shown[atom] = true;
                 }
+            }
+            if out.len() >= BATCH {
+                take(self, &mut out);
+                out.clear();
             }
         }
         for atom in again {
@@ -287,7 +312,7 @@ impl Control {
         }
         cursor.signatures = signatures.len();
         self.theory_statements(cursor, &mut out);
-        out
+        take(self, &mut out);
     }
 
     fn theory_statements(&mut self, cursor: &mut Cursor, out: &mut Vec<Statement>) {
@@ -351,6 +376,24 @@ impl Control {
 
     /// One step in the intermediate format.
     pub fn aspif(&self, all: &[Statement]) -> String {
+        let mut out = self.aspif_lines(all);
+        out.push_str("0\n");
+        out
+    }
+
+    /// The whole program in the intermediate format, a part at a time.
+    pub fn write_aspif(&mut self, mut write: impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
+        let mut done = write("asp 1 0 0\n");
+        self.each_batch(&mut Cursor::default(), &mut |control, batch| {
+            if done.is_ok() {
+                done = write(&control.aspif_lines(batch));
+            }
+        });
+        done?;
+        write("0\n")
+    }
+
+    fn aspif_lines(&self, all: &[Statement]) -> String {
         fn list<T: std::fmt::Display>(all: &[T], out: &mut String) {
             let _ = write!(out, " {}", all.len());
             all.iter().for_each(|it| {
@@ -436,7 +479,6 @@ impl Control {
             }
             out.push('\n');
         }
-        out.push_str("0\n");
         out
     }
 

@@ -201,8 +201,11 @@ fn run() -> Result<i32, String> {
         let base = [("base".to_string(), Vec::new())];
         control.ground(&base).map_err(ungrounded)?;
         warn(&mut control, options.is_quiet_about_warnings);
-        out.push(&match options.output {
-            Output::Text => control.text(),
+        let text = match options.output {
+            Output::Text => {
+                control.write_text(|text| out.push(text))?;
+                String::new()
+            }
             Output::Reify => {
                 let all = control.statements(&mut Cursor::default());
                 control.reified(&all, &mut Reifier::new(options.has_steps, options.has_components))
@@ -212,10 +215,11 @@ fn run() -> Result<i32, String> {
                 control.smodels(&all)?
             }
             _ => {
-                let all = control.statements(&mut Cursor::default());
-                format!("asp 1 0 0\n{}", control.aspif(&all))
+                control.write_aspif(|text| out.push(text))?;
+                String::new()
             }
-        })?;
+        };
+        out.push(&text)?;
         out.flush()?;
         return Ok(0);
     }

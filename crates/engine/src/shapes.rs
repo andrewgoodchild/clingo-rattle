@@ -219,8 +219,10 @@ fn restarts(parts: &[&str]) -> Option<usize> {
         at += 1;
     }
     let is_plain = |at: usize| parts[at].eq_ignore_ascii_case("d");
-    if average(at)? == false {
-        return None;
+    match average(at) {
+        None => return Some(at),
+        Some(false) => return None,
+        Some(true) => {}
     }
     let has_keep = !is_plain(at);
     at += 1;

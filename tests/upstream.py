@@ -67,7 +67,9 @@ def build(args):
         app, tests, module = [it.result() for it in app], [it.result() for it in tests], module.result()
     link = [f"-L{LIB}", "-lclingo", f"-Wl,-rpath,{LIB}"]
     framework = Path(sysconfig.get_config_var("PYTHONFRAMEWORKPREFIX") or "") / (sysconfig.get_config_var("LDLIBRARY") or "")
-    subprocess.run(["clang++", *app, *lua, *link, framework, "-o", OUT / "clingo"], check=True)
+    subprocess.run(["clang++", *app, *lua, *link, framework, "-o", OUT / "clingo.new"], check=True)
+    # Other tests may be running the one that is there.
+    (OUT / "clingo.new").replace(OUT / "clingo")
     subprocess.run(["clang++", *tests, *link, "-o", OUT / "tests"], check=True)
     folder = OUT / "py" / "clingo"
     shutil.copytree(source / "libpyclingo" / "clingo", folder, dirs_exist_ok=True)

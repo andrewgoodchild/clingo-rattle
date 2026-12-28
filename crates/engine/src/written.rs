@@ -17,9 +17,27 @@ fn name_of(it: Modifier) -> &'static str {
 
 impl Control {
     pub fn text(&self) -> String {
-        let ground = self.grounder.ground(&self.program);
-        let opposites = ground.opposites();
-        let mut out = ground.text();
+        let mut all = String::new();
+        let _ = self.write_text(|it| {
+            all.push_str(it);
+            Ok(())
+        });
+        all
+    }
+
+    /// The same, a part at a time.
+    pub fn write_text(&self, mut give: impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
+        let ground = self.grounder.ground_without_rules(&self.program);
+        let opposites = ground.opposites_in(self.grounder.rules());
+        let mut out = String::new();
+        for rule in self.grounder.rules().iter() {
+            ground.write_one(&rule.rule(), &opposites, &mut out);
+            if out.len() > 1 << 16 {
+                give(&out)?;
+                out.clear();
+            }
+        }
+        ground.write_disjunctions(&opposites, &mut out);
         // Writes one that only counts if all of these are true.
         let mut write = |line: String, pos: &[usize], neg: &[usize], end: &str| {
             let Some(body) = ground.body(pos, neg, &opposites) else { return };
@@ -83,6 +101,6 @@ impl Control {
                 write(format!("#show {name}/{arity}"), &[], &[], "");
             }
         }
-        out
+        give(&out)
     }
 }

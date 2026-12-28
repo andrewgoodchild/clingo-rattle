@@ -32,6 +32,9 @@ const KEPT: u32 = 0;
 const FOREIGN: u32 = 3;
 /// Learned clauses are shared if they have at most this rank, and no more literals than that.
 const SHARED_RANK: u32 = 6;
+
+/// How many conflicts there are before it forgets for the first time.
+const GAP: usize = 2000;
 const SHARED_SIZE: usize = 100;
 /// The ranks of clauses that are only reasons, and that aren't watched. The first is of `Costs`, the others
 /// of `Tallies` and `Sums`.
@@ -156,6 +159,9 @@ pub struct Solver {
     /// How many conflicts there are before it forgets again, and how many come between.
     until: usize,
     gap: usize,
+    /// How often it has forgotten since the gap was as short as at first, and after how many times that is so again.
+    times: usize,
+    cycle: usize,
     /// How much it has done so far: the clauses that it looked at while propagating.
     pub work: usize,
     /// The clauses contradict each other.
@@ -213,8 +219,10 @@ impl Solver {
             heap: Heap::new(),
             is_fixed: Vec::new(),
             learned: 0,
-            until: 2000,
-            gap: 2000,
+            until: GAP,
+            gap: GAP,
+            times: 0,
+            cycle: 20,
             work: 0,
             is_closed: false,
             log: None,
@@ -1183,6 +1191,12 @@ impl Solver {
         }
         if is_full {
             self.gap += 100;
+            self.times += 1;
+            if self.times == self.cycle {
+                self.gap = GAP;
+                self.times = 0;
+                self.cycle += self.cycle / 2;
+            }
             self.until = self.conflicts + self.gap;
         }
 

@@ -5,7 +5,7 @@ use crate::fast::{next, read, set_small, small};
 const ABSENT: usize = u32::MAX as usize;
 
 /// How much of the variables' activity stays after a conflict, for one thread after the other.
-pub const KEEP: [f64; 5] = [0.92, 0.95, 0.9, 0.97, 0.85];
+pub const KEEP: [f64; 5] = [0.95, 0.92, 0.9, 0.97, 0.85];
 
 #[derive(Clone)]
 pub struct Heap {
@@ -24,7 +24,7 @@ impl Heap {
             place: Vec::new(),
             activity: Vec::new(),
             step: 1.0,
-            keep: 0.92,
+            keep: KEEP[0],
         }
     }
 

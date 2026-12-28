@@ -124,7 +124,7 @@ There are two searches for the best answer, which take turns and share the best 
 
 ## Speed and earlier work
 
-For 10 pigeons in 9 holes, the search takes about 7 seconds, the proof is 25 MB, and checking it takes 0.7. A list of 8,192 answers takes 0.1.
+For 10 pigeons in 9 holes, the search with proof takes about 5 seconds, the proof is 25 MB, and checking it takes 0.7. A list of 8,192 answers takes 0.1.
 
 For problems with costs, these are seconds of CPU time. Clingo has two strategies, `bb` and `usc`, and `bb` is its default:
 
@@ -244,20 +244,20 @@ Seconds of CPU time and memory at the peak, the best of three runs on a busy com
 | Problem | This | clingo 5.8 |
 |---|---|---|
 | Hamiltonian cycle, 300 nodes and 900 edges | 0.02 s, 10 MB | 0.01 s, 12 MB |
-| Towers of Hanoi, 5 disks in 31 steps | 0.06 s, 10 MB | 0.04 s, 11 MB |
-| 3 colours for 500 nodes and 1,100 edges | 0.03 s, 11 MB | 0.01 s, 12 MB |
-| 60 queens | 0.03 s, 24 MB | 0.03 s, 15 MB |
-| Cover of 100 nodes and 250 edges | 0.01 s, 9 MB | over 10 s, 24 MB |
-| Knapsack with 26 items | 1.22 s, 68 MB | 0.13 s, 11 MB |
-| 9 pigeons in 8 holes | 0.75 s, 11 MB | 0.13 s, 10 MB |
-| 10 pigeons in 9 holes | 5.87 s, 23 MB | 0.62 s, 12 MB |
-| All 14,200 ways to place 12 queens | 3.67 s, 22 MB | 1.41 s, 17 MB |
-| Reachability among 400 nodes, only grounding | 0.52 s, 160 MB | 0.48 s, 30 MB |
-| 400,000 pairs, only grounding | 0.41 s, 139 MB | 0.36 s, 63 MB |
+| Towers of Hanoi, 5 disks in 31 steps | 0.07 s, 9 MB | 0.05 s, 11 MB |
+| 3 colours for 500 nodes and 1,100 edges | 0.03 s, 10 MB | 0.02 s, 12 MB |
+| 60 queens | 0.04 s, 23 MB | 0.05 s, 15 MB |
+| Cover of 100 nodes and 250 edges | 0.01 s, 8 MB | over 10 s, 24 MB |
+| Knapsack with 26 items | 0.99 s, 67 MB | 0.16 s, 11 MB |
+| 9 pigeons in 8 holes | 0.33 s, 9 MB | 0.15 s, 10 MB |
+| 10 pigeons in 9 holes | 2.05 s, 15 MB | 0.79 s, 12 MB |
+| All 14,200 ways to place 12 queens | 3.26 s, 19 MB | 1.91 s, 17 MB |
+| Reachability among 400 nodes, only grounding | 0.50 s, 44 MB | 0.60 s, 28 MB |
+| 400,000 pairs, only grounding | 0.39 s, 49 MB | 0.44 s, 63 MB |
 
-So groundings take two to five times the memory, and hard searches 3 to 10 times as long. Part of that is the compiler: the same source takes about half the time with `rustc`. The cover is faster here because this solver always uses both ways to the least cost, and clingo only one unless it is told otherwise.
+So most hard searches take about two to three times as long as clingo's, and the knapsack six times. The knapsack is slow because this solver always uses both ways to the least cost, in turns, and one of them needs thousands of extra variables there. The same habit is why the cover is so much faster here. Preprocessing isn't the reason: without `--eq` and `--sat-prepro`, clingo is as fast on the knapsack, the pigeons and the queens. Much of the rest is the compiler: with `rustc`, the same source still took about 25 to 40% less time on four problems.
 
-With `-t 4`, 10 pigeons in 9 holes take 2.8 seconds instead of 5.9 by the clock, and 0.3 instead of 0.6 in clingo.
+With `-t 4`, 10 pigeons in 9 holes take 2.2 seconds instead of 2.4 by the clock, and 0.4 instead of 0.9 in clingo. So threads gain little here on problems of this size.
 
 Nothing larger, such as the problems of the ASP competitions, was tried.
 
@@ -279,7 +279,7 @@ toolchain/libraries.sh       # makes a second compiler for the next two steps, i
 ./rattle.py verdict          # links these proofs for tests/verified, and runs it
 ```
 
-[`libraries.patch`](toolchain/libraries.patch) changes two things in Rattle's compiler. It optimizes libraries, which the usual one doesn't yet. And on a Mac, programs free the stack of each thread that has ended; without that, a search with `-t 4` that has many short rounds once grew to 1.9 GB, and takes 7 MB now. Both the command and the library are built that way if the second compiler is there. No proof depends on it.
+[`libraries.patch`](toolchain/libraries.patch) changes three things in Rattle's compiler. It optimizes libraries, which the usual one doesn't yet. It makes better code for Apple silicon: variables stay in registers where the usual one keeps them in memory, and what a failed check needs is out of the way. That makes the solver about 30% faster, and compiling it takes about half as long again. And on a Mac, programs free the stack of each thread that has ended; without that, a search with `-t 4` that has many short rounds once grew to 1.9 GB, and takes 7 MB now. Both the command and the library are built that way if the second compiler is there. No proof depends on it.
 
 The Lean checker needs [elan](https://github.com/leanprover/elan), which fetches the right version of Lean: `cd lean && lake build`.
 
@@ -313,6 +313,8 @@ These also compare with clingo's command, on random input:
 - `tests/formats.py`: DIMACS, OPB and `smodels`.
 - `tests/terms.py`: what `#show` shows, in answers, consequences and projection. It reads `--text` and `aspif` back, with both solvers.
 - `tests/options.py`: which values each option takes, what is said about wrong ones, and how a search ends.
+
+`tests/codegen.py` checks the patched compiler, by comparing what random programs print with the same programs from `rustc`. A mistake there could make any program wrong, and no proof covers it.
 
 `tests/speed.py CLINGO` gives [the table above](#speed-and-memory-next-to-clingo).
 

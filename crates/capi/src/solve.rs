@@ -110,6 +110,8 @@ pub struct Handle {
     monitor: *mut c_void,
     /// The thread has a model to show, or is done.
     is_ready: bool,
+    /// Whether the caller has waited for what is ready. Before that, it can't know of a model, so `resume` doesn't drop it.
+    is_seen: bool,
     /// The thread may go on.
     may_go: bool,
     has_thread: bool,
@@ -311,6 +313,7 @@ impl Handle {
             while !self.is_ready {
                 glue_wait(self.monitor, -1.0);
             }
+            self.is_seen = true;
             glue_unlock(self.monitor);
         }
     }
@@ -322,9 +325,10 @@ impl Handle {
         }
         unsafe {
             glue_lock(self.monitor);
-            if self.is_ready && !self.is_over {
+            if self.is_ready && self.is_seen && !self.is_over {
                 self.pass();
                 self.is_ready = false;
+                self.is_seen = false;
                 self.may_go = true;
                 glue_signal(self.monitor);
             }
@@ -349,6 +353,7 @@ impl Handle {
                 while !self.is_ready {
                     glue_wait(self.monitor, -1.0);
                 }
+                self.is_seen = true;
                 let is_over = self.is_over;
                 glue_unlock(self.monitor);
                 if is_over {
@@ -489,6 +494,7 @@ impl Ctl {
             first: 0.0,
             monitor: std::ptr::null_mut(),
             is_ready: false,
+            is_seen: false,
             may_go: false,
             has_thread: false,
         }));
@@ -576,6 +582,8 @@ pub unsafe extern "C" fn clingo_solve_handle_wait(it: *mut Handle, timeout: f64,
             glue_wait(it.monitor, rest);
         }
         *out = it.is_ready;
+        // As in clingo, just asking with a timeout of 0 isn't waiting.
+        it.is_seen |= it.is_ready && timeout != 0.0;
         glue_unlock(it.monitor);
     }
 }

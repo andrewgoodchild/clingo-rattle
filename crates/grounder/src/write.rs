@@ -1,8 +1,9 @@
 //! Writes a ground program as text that clingo and `groundcheck` read.
 
 use crate::totals::Body;
+use crate::rules::{Rules, Top};
 use crate::{Ground, Hidden};
-use stable::Head;
+use stable::{Head, Rule};
 
 /// `:c`, with a space before the sign of `-c`, since `:-` is something else.
 pub fn after_colon(condition: &str) -> String {
@@ -50,7 +51,19 @@ impl Ground {
                 }
             }
         }
+        opposite
+    }
 
+    /// The same, if the rules are still where they were grounded.
+    pub fn opposites_in(&self, rules: &Rules) -> Vec<Option<Vec<usize>>> {
+        let mut opposite: Vec<Option<Vec<usize>>> = vec![None; self.names.len()];
+        for rule in rules.iter() {
+            if let Top::Atom(atom) = rule.head {
+                if self.names[atom].is_empty() {
+                    opposite[atom] = Some(rule.neg.iter().map(|it| *it as usize).collect());
+                }
+            }
+        }
         opposite
     }
 
@@ -60,41 +73,52 @@ impl Ground {
         let mut out = String::new();
         // The last rules only say what a head with a condition stands for.
         for rule in self.rules[..self.rules.len() - self.extra].iter() {
-            // It says what a head with a condition stands for.
-            if rule.pos.iter().any(|it| self.names[*it].is_empty() && self.aggregate(*it).is_none()) {
-                continue;
-            }
-            let mut line = String::new();
-            // The weight, priority and tuple of a weak constraint come last.
-            let mut cost = "";
-            match &rule.head {
-                Head::Constraint => {}
-                Head::Atom(atom) => {
-                    if self.names[*atom].is_empty() {
-                        continue;
-                    }
-                    if self.costs[*atom].is_some() {
-                        cost = &self.names[*atom];
-                    } else {
-                        line.push_str(&self.names[*atom]);
-                    }
-                }
-                Head::Among(choice) => {
-                    if choice.lower > 0 {
-                        line.push_str(&format!("{} ", choice.lower));
-                    }
-                    let all: Vec<String> = choice.atoms.iter().map(|it| self.names[*it].clone()).collect();
-                    line.push('{');
-                    joined(&all, ";", &mut line);
-                    line.push('}');
-                    if choice.upper != usize::MAX {
-                        line.push_str(&format!(" {}", choice.upper));
-                    }
-                }
-            }
-            self.write_rule(line, cost, &rule.pos, &rule.neg, &opposite, &mut out);
+            self.write_one(rule, &opposite, &mut out);
         }
-        for it in self.disjunctions.iter(){
+        self.write_disjunctions(&opposite, &mut out);
+        out
+    }
+
+    /// Adds one of the rules.
+    pub fn write_one(&self, rule: &Rule, opposite: &[Option<Vec<usize>>], out: &mut String) {
+        // It says what a head with a condition stands for.
+        if rule.pos.iter().any(|it| self.names[*it].is_empty() && self.aggregate(*it).is_none()) {
+            return;
+        }
+        let mut line = String::new();
+        // The weight, priority and tuple of a weak constraint come last.
+        let mut cost = "";
+        match &rule.head {
+            Head::Constraint => {}
+            Head::Atom(atom) => {
+                if self.names[*atom].is_empty() {
+                    return;
+                }
+                if self.costs[*atom].is_some() {
+                    cost = &self.names[*atom];
+                } else {
+                    line.push_str(&self.names[*atom]);
+                }
+            }
+            Head::Among(choice) => {
+                if choice.lower > 0 {
+                    line.push_str(&format!("{} ", choice.lower));
+                }
+                let all: Vec<String> = choice.atoms.iter().map(|it| self.names[*it].clone()).collect();
+                line.push('{');
+                joined(&all, ";", &mut line);
+                line.push('}');
+                if choice.upper != usize::MAX {
+                    line.push_str(&format!(" {}", choice.upper));
+                }
+            }
+        }
+        self.write_rule(line, cost, &rule.pos, &rule.neg, opposite, out);
+    }
+
+    /// Adds the rules with several heads.
+    pub fn write_disjunctions(&self, opposite: &[Option<Vec<usize>>], out: &mut String) {
+        for it in self.disjunctions.iter() {
             let given = it.shown.as_ref().unwrap_or(&it.heads);
             if given.is_empty() {
                 continue;
@@ -110,9 +134,8 @@ impl Ground {
             }
             let mut line = String::new();
             joined(&heads, ";", &mut line);
-            self.write_rule(line, "", &it.pos, &it.neg, &opposite, &mut out);
+            self.write_rule(line, "", &it.pos, &it.neg, opposite, out);
         }
-        out
     }
 
     /// A body, or `None` if it is never true. `opposite` is for atoms that stand for `not` of another.

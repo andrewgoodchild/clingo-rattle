@@ -376,7 +376,10 @@ fn start(f: [u64; 8], args: &[String], data: u64) -> i32 {
         app.complain(&text);
         code = 65;
     } else if options.output == Output::Text {
-        write(&ctl.engine.text());
+        let _ = ctl.engine.write_text(|it| {
+            write(it);
+            Ok(())
+        });
     }
     let has_stats = ctl.engine.config.stats() > 0;
     unsafe { drop(Box::from_raw(it)) };

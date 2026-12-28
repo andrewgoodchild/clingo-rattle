@@ -1552,16 +1552,21 @@ impl Grounder {
 
     /// All that was grounded so far.
     pub fn ground(&self, program: &Program) -> Ground {
+        let mut out = self.ground_without_rules(program);
+        out.rules = self.rules.iter().map(|it| it.rule()).collect();
+        let mut more = whole_rules(&self.eithers, self.atoms.len());
+        out.extra = more.len();
+        out.rules.append(&mut more);
+        out
+    }
+
+    /// The same without the rules with one head or none, which take the most memory.
+    pub fn ground_without_rules(&self, program: &Program) -> Ground {
         let atoms = &self.atoms;
-        let mut rules: Vec<Rule> = self.rules.iter().map(|it| it.rule()).collect();
         let mut eithers = Vec::new();
         for it in self.eithers.iter() {
             eithers.push(Either { heads: it.whole.clone(), pos: it.pos.clone(), neg: it.neg.clone() });
         }
-        let mut more = whole_rules(&self.eithers, atoms.len());
-        let extra = more.len();
-        rules.append(&mut more);
-
         let (mut names, mut shown, mut costs) = (Vec::new(), Vec::new(), Vec::new());
         for id in 0..atoms.len() {
             let text = self.name_of(id);
@@ -1573,10 +1578,10 @@ impl Grounder {
         }
         let (sums, wishes) = self.texts(&names);
         Ground {
-            rules,
+            rules: Vec::new(),
             eithers,
             disjunctions: self.eithers.clone(),
-            extra,
+            extra: 0,
             hidden: (0..atoms.len()).map(|it| self.kind_of(it)).collect(),
             sums,
             wishes,

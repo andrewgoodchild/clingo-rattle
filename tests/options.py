@@ -24,6 +24,8 @@ user show project opt enum optN ignore choice card weight scc integ dynamic bb u
 min exp inv bin sign model atom body hybrid berkmin Vsids vmtf domain unit none set multiset asp pos neg rnd level init factor hcc disj propagate
 first least varScores signs lemmaScores lemmas recursive binary less glucose pseudo decisionSeq allUIP common shared distinct repeat disable basic
 sort ipSort ipHeap activity lbd mixed iter=3 occ:2 size=5 time=x compete split learnt problem 1e2 007 +3 4294967295 4294967296""".split()
+# These need several parts at once, which chance rarely finds.
+WORDS += ["d,20,0.8", "D,5,1,3", "d,5,1,3,e", "d,5,1,3,l,r", "d,5,1,3,e,b,es", "x,100,1.5", "+,100,20", "l,100,3"]
 
 # Runs in a process of its own, once with each module. It prints which of these values may be set.
 SETTER = """
