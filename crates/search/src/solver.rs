@@ -72,7 +72,7 @@ struct Watch {
     other: u32,
 }
 
-// The compiler keeps only a few variables in registers, so the inner loops are functions of their own.
+// The inner loops are functions of their own, which have enough registers for all of their variables.
 
 /// Goes past the clauses that hold because of the literal that is noted with them, and moves each this far to the front.
 /// It gives the place of the first other one.

@@ -366,7 +366,12 @@ impl Printer {
         self.row() + &self.comment("Solving...")
     }
 
-    /// `atoms` has all that is shown of the model.
+    /// Whether any model will be written, and not just how many there are.
+    pub fn has_models(&self) -> bool {
+        self.models != Amount::None
+    }
+
+    /// `atoms` has all that is shown of the model, unless models aren't written.
     pub fn model(&mut self, model: &Model, atoms: &[String]) -> String {
         self.model_count += 1;
         self.models_here += 1;

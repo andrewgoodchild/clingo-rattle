@@ -18,6 +18,7 @@ mod inner;
 pub mod helpers;
 mod lemmas;
 mod loops;
+mod order;
 mod proof;
 mod smaller;
 mod solver;
@@ -33,6 +34,7 @@ use helpers::{Acyclic, Helped};
 use inner::{Found, Inner};
 use loops::Loops;
 use minimal::{Either, Step};
+use order::Deriver;
 use proof::{Goal, Log, Meaning, Why};
 pub use proof::{Hidden, Kinds, Names, Parts};
 pub use team::{Crew, Job, manner};
@@ -266,8 +268,8 @@ struct Way<'a> {
     /// With helpers of others, or if someone wants to know what was learned, the first assumption, which says that an answer has to be new and cheaper than the best one.
     /// What is learned from that tells so, and once it is dropped, the search can go on with the same solver.
     tag: Lit,
-    /// For each atom, the rules whose bodies need it, once an answer was found.
-    needed_by: Option<Lists>,
+    /// Once an answer was found.
+    deriver: Option<Deriver>,
 }
 
 /// A rule that an atom is a head of.
@@ -1149,7 +1151,7 @@ impl<'a> Way<'a> {
             excluded: Vec::new(),
             moves: 0,
             was_forced: false,
-            needed_by: None,
+            deriver: None,
             restarts: 0,
             until_restart: 100,
             turn: if has_costs { TURN } else { team::ALONE },
@@ -1526,7 +1528,12 @@ impl<'a> Way<'a> {
                 // The new bound is only looked at there.
                 self.solver.undo(0);
             }
-            let order = if self.eithers.is_empty() { self.justify(&model) } else { Vec::new() };
+            let order = if self.eithers.is_empty() {
+                let (rules, atoms) = (self.rules, model.len());
+                self.deriver.get_or_insert_with(|| Deriver::new(rules, atoms)).order(&model)
+            } else {
+                Vec::new()
+            };
             return Event::Answer(Answer { model, order, steps, costs, known: self.known.clone() });
         }
     }
@@ -1881,58 +1888,5 @@ impl<'a> Way<'a> {
             return;
         }
         self.solver.add_later(&clause);
-    }
-
-    fn justify(&mut self, model: &[bool]) -> Vec<usize> {
-        let rules = self.rules;
-        let users = self.needed_by.get_or_insert_with(|| {
-            Lists::from(model.len(), |add| {
-                for (i, rule) in rules.iter().enumerate() {
-                    rule.pos.iter().for_each(|it| add(*it, i));
-                }
-            })
-        });
-        let mut order = Vec::new();
-        let mut is_derived = vec![false; model.len()];
-        let mut missing: Vec<u32> = Vec::with_capacity(rules.len());
-        let mut ready = Vec::new();
-        for (i, rule) in rules.iter().enumerate() {
-            // One that never gets ready has one more.
-            let is_out = rule.neg.iter().any(|it| model[*it]);
-            missing.push((rule.pos.len() + is_out as usize) as u32);
-            if rule.pos.is_empty() && !is_out {
-                ready.push(i);
-            }
-        }
-        while let Some(i) = ready.pop() {
-            let one: Vec<usize>;
-            let heads: &[usize] = match &rules[i].head {
-                Head::Constraint => &[],
-                Head::Atom(atom) => {
-                    one = vec![*atom];
-                    &one
-                }
-                Head::Among(choice) => &choice.atoms,
-            };
-            let mut is_needed = false;
-            for &atom in heads.iter() {
-                if !model[atom] || is_derived[atom] {
-                    continue;
-                }
-                is_derived[atom] = true;
-                is_needed = true;
-                for user in users.of(atom).iter() {
-                    let user = *user as usize;
-                    missing[user] -= 1;
-                    if missing[user] == 0 {
-                        ready.push(user);
-                    }
-                }
-            }
-            if is_needed {
-                order.push(i);
-            }
-        }
-        order
     }
 }
