@@ -35,8 +35,15 @@ pub struct Ctl {
     pub engine: Control,
     /// One of `Busy`. It is atomic since calls from inside read it, of which the compiler doesn't know.
     busy: AtomicU8,
-    /// What to change once the search is over.
+    /// What to change once the control is free.
     later: Vec<Box<dyn FnOnce(&mut Ctl)>>,
+    /// While grounding, how many external atoms there were before that, and whether answers had costs. What a function of
+    /// the user's says of others doesn't count, since the statements that they come from are only looked at later.
+    before: Option<(usize, bool)>,
+    /// A propagator has changed the program while the search was about to start.
+    pub is_outdated: bool,
+    /// Observers that were added while others were told of something, or while grounding.
+    fresh: Vec<Sink>,
     /// A search's thread and its caller may both ask for symbols. Whoever has this may also add to the engine's values.
     pub names: Arc<Mutex<Names>>,
     pub log: Logger,
@@ -46,6 +53,8 @@ pub struct Ctl {
     has_begun: bool,
     in_step: bool,
     is_step_over: bool,
+    /// A search is over that couldn't settle anything since external atoms are open.
+    pub is_unsettled: bool,
     pub stats: Tree,
     pub stop: Arc<AtomicBool>,
     pub handle: *mut Handle,
@@ -236,6 +245,9 @@ impl Ctl {
             engine: Control::new(),
             busy: AtomicU8::new(Busy::No as u8),
             later: Vec::new(),
+            before: None,
+            is_outdated: false,
+            fresh: Vec::new(),
             names: Arc::new(Mutex::new(Names::default())),
             log,
             propagators: Vec::new(),
@@ -244,6 +256,7 @@ impl Ctl {
             has_begun: false,
             in_step: false,
             is_step_over: false,
+            is_unsettled: false,
             stats: Tree::new(),
             stop: Arc::new(AtomicBool::new(false)),
             handle: std::ptr::null_mut(),
@@ -284,6 +297,9 @@ impl Ctl {
         let old = self.busy.swap(what as u8, Ordering::SeqCst);
         let out = act(self);
         self.busy.store(old, Ordering::SeqCst);
+        if old == Busy::No as u8 && what != Busy::Starting {
+            self.catch_up();
+        }
         out
     }
 
@@ -291,7 +307,7 @@ impl Ctl {
         self.busy.load(Ordering::SeqCst) != Busy::No as u8
     }
 
-    /// Refuses changes that a function of the user's asks for while the control is in the middle of something.
+    /// Refuses what can't be done for a function of the user's while the control is in the middle of something.
     pub fn check_free(&self) -> Done {
         match self.busy.load(Ordering::SeqCst) {
             it if it == Busy::Grounding as u8 => wrong("the control must not be changed while it is grounding"),
@@ -303,21 +319,38 @@ impl Ctl {
 
     pub fn check_idle(&self) -> Done {
         self.check_free()?;
-        if self.is_solving() { wrong("program updates are not supported while solving") } else { Ok(()) }
+        if self.is_solving() { wrong("Program updates not supported!") } else { Ok(()) }
     }
 
-    /// Changes something that only the next search looks at.
-    fn change(&mut self, act: impl FnOnce(&mut Ctl) + 'static) -> Done {
-        self.check_free()?;
-        if self.is_solving() {
-            self.later.push(Box::new(act));
-        } else {
-            act(self);
+    /// Changes something as soon as the control is free. A search that goes on doesn't know of it, but one that is about to
+    /// start does, unless this is only `for_next`.
+    fn change(&mut self, for_next: bool, act: impl FnOnce(&mut Ctl) + 'static) {
+        if !self.is_busy() && !self.is_solving() {
+            return act(self);
         }
+        self.is_outdated |= !for_next && self.is(Busy::Starting);
+        self.later.push(Box::new(act));
+    }
+
+    fn is(&self, what: Busy) -> bool {
+        self.busy.load(Ordering::SeqCst) == what as u8
+    }
+
+    /// Changes an external atom. A search that goes on may rest on its value.
+    fn change_external(&mut self, atom: Option<usize>, act: impl FnOnce(&mut Ctl) + 'static) -> Done {
+        if !self.is_busy() {
+            self.check_idle()?;
+        }
+        if let (Some(before), Some(at)) = (self.before, atom.and_then(|it| self.engine.grounder.external_place(it))) {
+            if at >= before.0 {
+                return Ok(());
+            }
+        }
+        self.change(false, act);
         Ok(())
     }
 
-    /// The search is over.
+    /// Changes what had to wait.
     pub fn catch_up(&mut self) {
         for it in std::mem::take(&mut self.later) {
             it(self);
@@ -332,6 +365,13 @@ impl Ctl {
         let is_first = !self.has_begun;
         (self.has_begun, self.in_step) = (true, true);
         self.during(Busy::Telling, |it| it.begin_all(is_first))
+    }
+
+    /// Observers that were added meanwhile are told of the rest.
+    fn take_fresh(&mut self) -> bool {
+        let is_any = !self.fresh.is_empty();
+        self.sinks.append(&mut self.fresh);
+        is_any
     }
 
     fn begin_all(&mut self, is_first: bool) -> Done {
@@ -352,6 +392,7 @@ impl Ctl {
 
     /// Gives observers all that is new.
     pub fn publish(&mut self) -> Done {
+        self.take_fresh();
         if self.sinks.is_empty() {
             return Ok(());
         }
@@ -368,7 +409,14 @@ impl Ctl {
         }
         self.during(Busy::Telling, |it| {
             let names = it.names.clone();
-            it.sinks.iter_mut().try_for_each(|sink| sink.send(all, &it.engine, &names))
+            let mut told = 0;
+            loop {
+                it.sinks[told..].iter_mut().try_for_each(|sink| sink.send(all, &it.engine, &names))?;
+                told = it.sinks.len();
+                if !it.take_fresh() {
+                    return Ok(());
+                }
+            }
         })
     }
 
@@ -393,7 +441,18 @@ impl Ctl {
 
     /// While a search goes on, this only keeps the text for later grounding, as in clingo.
     pub fn add(&mut self, name: &str, parameters: &[String], source: &str) -> Done {
-        if engine::is_aspif_header(source) { self.check_idle()? } else { self.check_free()? }
+        if engine::is_aspif_header(source) {
+            self.check_idle()?;
+        } else if self.is(Busy::Grounding) || self.is(Busy::Telling) {
+            engine::check(source).map_err(|it| self.log.error(&it, "parsing failed"))?;
+            let (name, parameters, source) = (name.to_string(), parameters.to_vec(), source.to_string());
+            self.change(true, move |it| {
+                if let Err(error) = it.add(&name, &parameters, &source) {
+                    it.log.say(1, &error.text);
+                }
+            });
+            return Ok(());
+        }
         match self.engine.add(name, parameters, source) {
             Ok(()) => self.after_reading(),
             Err(it) => Err(self.log.error(&it, "parsing failed")),
@@ -445,7 +504,11 @@ impl Ctl {
     pub fn ground(&mut self, parts: &[(String, Vec<Symbol>)], f: u64, data: u64) -> Done {
         self.check_idle()?;
         self.catch_up();
-        self.during(Busy::Grounding, |it| it.ground_parts(parts, f, data))
+        self.during(Busy::Grounding, |it| {
+            let out = it.ground_parts(parts, f, data);
+            it.before = None;
+            out
+        })
     }
 
     fn ground_parts(&mut self, parts: &[(String, Vec<Symbol>)], f: u64, data: u64) -> Done {
@@ -460,7 +523,12 @@ impl Ctl {
         }
         self.next_step();
         self.begin()?;
+        if self.sinks.is_empty() {
+            // One that is added meanwhile is told of all that comes now.
+            self.engine.skip(&mut self.cursor);
+        }
         self.grounded += 1;
+        self.before = Some((self.engine.grounder.externals.len(), !self.engine.grounder.costs().is_empty()));
         let began = glue_time();
         let mut given = Vec::new();
         for (name, params) in parts.iter() {
@@ -520,6 +588,10 @@ impl Ctl {
 
     /// Drops atoms that can't be true any more, and makes facts of those that always are.
     fn cleanup(&mut self) {
+        if std::mem::replace(&mut self.is_unsettled, false) {
+            // (an error comes again when the next search starts)
+            self.fixed = self.engine.settled().unwrap_or_default();
+        }
         for (atom, value) in std::mem::take(&mut self.fixed).into_iter().enumerate() {
             if let Some(it) = value {
                 self.engine.grounder.fix(atom, it);
@@ -640,47 +712,44 @@ unsafe fn external(it: *mut Ctl, literal: i32) -> Option<usize> {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn clingo_control_assign_external(it: *mut Ctl, literal: i32, value: i32) -> bool {
-    unsafe {
-        if let Err(it) = ctl(it).check_idle() {
-            return done(Err(it));
-        }
-        let known = external(it, literal).filter(|atom| ctl(it).engine.grounder.is_known(*atom));
+    let known = unsafe { external(it, literal).filter(|atom| ctl(it).engine.grounder.is_known(*atom)) };
+    let value = match (value, literal > 0) {
+        (0, _) => External::Free,
+        (1, true) | (2, false) => External::True,
+        _ => External::False,
+    };
+    done(unsafe { ctl(it) }.change_external(known, move |it| {
         if let Some(atom) = known {
-            let value = match (value, literal > 0) {
-                (0, _) => External::Free,
-                (1, true) | (2, false) => External::True,
-                _ => External::False,
-            };
-            ctl(it).engine.grounder.assign(atom, value);
+            it.engine.grounder.assign(atom, value);
         } else if literal != 0 {
             // Nothing else has this atom, so this makes it an external one.
-            if let Ok(atom) = ctl(it).atom(literal.unsigned_abs()) {
-                let value = if value == 0 { External::Free } else if (value == 1) == (literal > 0) { External::True } else { External::False };
-                ctl(it).engine.grounder.declare(atom, value);
+            if let Ok(atom) = it.atom(literal.unsigned_abs()) {
+                it.engine.grounder.declare(atom, value);
             }
         }
-    }
-    true
+    }))
 }
 
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn clingo_control_release_external(it: *mut Ctl, literal: i32) -> bool {
-    unsafe {
-        if let Err(it) = ctl(it).check_idle() {
-            return done(Err(it));
+    let atom = unsafe { external(it, literal) };
+    done(unsafe { ctl(it) }.change_external(atom, move |it| {
+        if let Some(atom) = atom {
+            it.engine.grounder.assign(atom, External::Released);
         }
-        if let Some(atom) = external(it, literal) {
-            ctl(it).engine.grounder.assign(atom, External::Released);
-        }
-    }
-    true
+    }))
 }
 
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn clingo_control_remove_minimize(it: *mut Ctl) -> bool {
-    done(unsafe { ctl(it) }.change(|it| it.engine.remove_minimize()))
+    let it = unsafe { ctl(it) };
+    // Costs that are only grounded after this call stay.
+    if it.before.map_or_else(|| !it.engine.grounder.costs().is_empty(), |before| before.1) {
+        it.change(false, |it| it.engine.remove_minimize());
+    }
+    true
 }
 
 #[unsafe(no_mangle)]
@@ -690,13 +759,14 @@ pub unsafe extern "C" fn clingo_control_update_project(it: *mut Ctl, atoms: *con
     if atoms.contains(&0) {
         return done(wrong("invalid atom"));
     }
-    done(unsafe { ctl(it) }.change(move |it| {
+    unsafe { ctl(it) }.change(false, move |it| {
         let all: Vec<usize> = atoms.iter().filter_map(|atom| it.atom(*atom).ok()).collect();
         if !append {
             it.engine.clear_projection();
         }
         it.engine.add_projection(&all);
-    }))
+    });
+    true
 }
 
 #[unsafe(no_mangle)]
@@ -704,7 +774,8 @@ pub unsafe extern "C" fn clingo_control_update_project(it: *mut Ctl, atoms: *con
 pub unsafe extern "C" fn clingo_control_register_propagator(it: *mut Ctl, given: *const [u64; 5], data: u64, _sequential: bool) -> bool {
     unsafe {
         let given = *given;
-        done(ctl(it).change(move |it| it.propagators.push(Rc::new(Propagator { f: given, data }))))
+        ctl(it).change(true, move |it| it.propagators.push(Rc::new(Propagator { f: given, data })));
+        true
     }
 }
 
@@ -804,10 +875,17 @@ pub unsafe extern "C" fn clingo_control_theory_atoms(it: *const Ctl, out: *mut *
 pub unsafe extern "C" fn clingo_control_register_observer(it: *mut Ctl, given: *const [u64; 19], replace: bool, data: u64) -> bool {
     unsafe {
         let given = *given;
-        done(ctl(it).change(move |it| {
+        let it = ctl(it);
+        if it.is(Busy::Grounding) || it.is(Busy::Telling) {
+            it.is_replaced |= replace;
+            it.fresh.push(Sink::Observer(given, data));
+            return true;
+        }
+        it.change(true, move |it| {
             it.is_replaced |= replace;
             it.add_sink(Sink::Observer(given, data));
-        }))
+        });
+        true
     }
 }
 

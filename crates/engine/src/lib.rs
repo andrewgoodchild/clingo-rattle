@@ -63,6 +63,8 @@ pub struct Control {
     always: Option<usize>,
     /// Whether to prepare for a proof.
     pub is_proving: bool,
+    /// Whether external atoms are prepared as if each could have either value.
+    is_open: bool,
     /// What the options say about lemmas.
     pub asked: Asked,
     progress: lemmas::Progress,
@@ -433,6 +435,7 @@ impl Control {
             element_lits: HashMap::new(),
             always: None,
             is_proving: false,
+            is_open: false,
             asked: Asked::default(),
             progress: Default::default(),
             reader: Default::default(),
@@ -624,6 +627,18 @@ impl Control {
     }
 
     /// Puts all that was grounded so far into the form that the search takes.
+    /// What holds in every answer, whatever values external atoms get, as far as that shows without a search.
+    pub fn settled(&mut self) -> Result<Vec<Option<bool>>, String> {
+        self.is_open = true;
+        let prepared = self.prepare();
+        self.is_open = false;
+        let prepared = prepared?;
+        let names = prepared.names();
+        let mut solving = Solving::new(&prepared, &names, &self.config, Request { is_settling: true, ..Request::default() })?;
+        solving.search.simplify();
+        Ok(solving.search.settled().cloned().unwrap_or_default())
+    }
+
     pub fn prepare(&mut self) -> Result<Prepared, String> {
         // No atom has this number, so it is made one that is true once the number of atoms is known.
         const ALWAYS: Lit = usize::MAX - 1;
@@ -673,6 +688,7 @@ impl Control {
                 continue;
             }
             let head = match value {
+                External::True | External::False if self.is_open => free(*atom),
                 External::True => Head::Atom(*atom),
                 External::Free => free(*atom),
                 External::False | External::Released => continue,
@@ -814,6 +830,11 @@ impl Control {
         }
         out
     }
+}
+
+/// Whether this text can be read.
+pub fn check(source: &str) -> Result<(), String> {
+    text::parse(source, &mut text::Program { file: "<block>".to_string(), ..Default::default() })
 }
 
 /// Whether `source` starts with an ASPIF header (`asp <digits> ...`) rather than an ASP predicate named `asp`.

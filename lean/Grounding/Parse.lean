@@ -38,12 +38,19 @@ def string (text : List Char) : List Char → Except String (List Char × List C
   | c :: cs => string (c :: text) cs
   | [] => .error "this string has no end"
 
-/-- What comes after a comment, and how many lines that has. -/
-def comment (lines : Nat) : List Char → Option (Nat × List Char)
-  | '*' :: '%' :: cs => some (lines, cs)
-  | '\n' :: cs => comment (lines + 1) cs
-  | _ :: cs => comment lines cs
+/-- What comes after a comment, and the line that this is on. There are comments of `depth` more around it, and
+`isLine` tells whether a `%` in it hides the rest of its line. -/
+def comment (line depth : Nat) (isLine : Bool) : List Char → Option (Nat × List Char)
   | [] => none
+  | '\n' :: cs => comment (line + 1) depth false cs
+  | '*' :: '%' :: cs =>
+    if isLine then comment line depth true cs
+    else match depth with
+      | 0 => some (line, cs)
+      | depth + 1 => comment line depth false cs
+  | '%' :: '*' :: cs => comment line (if isLine then depth else depth + 1) isLine cs
+  | '%' :: cs => comment line depth true cs
+  | _ :: cs => comment line depth isLine cs
 
 def mark : List Char → Option (Mark × List Char)
   | '<' :: '=' :: '>' :: cs => some (.iff, cs)
@@ -121,7 +128,7 @@ def lex : Nat → Nat → List (Token × Nat) → List Char → Except String (L
     if c = '\n' then lex n (line + 1) out cs
     else if c.isWhitespace then lex n line out cs
     else if c = '%' then match cs with
-      | '*' :: cs => match comment line cs with
+      | '*' :: cs => match comment line 0 false cs with
         | some (line, cs) => lex n line out cs
         | none => error "this comment has no end"
       | cs => lex n line out (cs.dropWhile (· ≠ '\n'))

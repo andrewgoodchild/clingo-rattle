@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const ASYNC: u32 = 1;
 const YIELD: u32 = 2;
@@ -84,7 +84,8 @@ impl Drop for Run {
 pub struct Handle {
     ctl: *mut Ctl,
     mode: u32,
-    notify: u64,
+    /// What to tell of models and of the end, or 0.
+    notify: AtomicU64,
     data: u64,
     run: Run,
     /// The model that is there now.
@@ -145,11 +146,12 @@ impl Handle {
 
     /// Tells the user of something. It gives whether to go on.
     fn tell(&self, kind: u64, event: u64) -> Done<bool> {
-        if self.notify == 0 {
+        let notify = self.notify.load(Ordering::Acquire);
+        if notify == 0 {
             return Ok(true);
         }
         let mut goes_on = true;
-        match call(self.notify, &[kind, event, self.data, &mut goes_on as *mut bool as u64]) {
+        match call(notify, &[kind, event, self.data, &mut goes_on as *mut bool as u64]) {
             Ok(()) => Ok(goes_on),
             Err(_) => Err(taken()),
         }
@@ -273,7 +275,7 @@ impl Handle {
         self.is_over.store(true, Ordering::Release);
         let ctl = self.ctl();
         // Only those who are told of statistics can add to them.
-        if self.notify != 0 {
+        if self.notify.load(Ordering::Acquire) != 0 {
             let mut users = ctl.stats.users();
             let event = [&mut users[0] as *mut _ as u64, &mut users[1] as *mut _ as u64];
             let mut bits = self.bits;
@@ -462,6 +464,14 @@ impl Ctl {
     }
 
     fn solve(&mut self, mode: u32, assumptions: &[i32], notify: u64, data: u64) -> Done<*mut Handle> {
+        if self.is_solving() {
+            // As in clingo, a search that its caller holds goes on, but tells no one any more. Clingo's Python module counts
+            // on that: it has dropped what the first call would tell by the time that it makes this one.
+            let handle = unsafe { &*self.handle };
+            if handle.mode != 0 {
+                handle.notify.store(0, Ordering::Release);
+            }
+        }
         self.check_idle()?;
         self.catch_up();
         let it = self.during(Busy::Starting, |it| it.start(mode, assumptions, notify, data))?;
@@ -503,6 +513,24 @@ impl Ctl {
         }
         self.engine.take_lemmas()?;
         let prepared = self.prepare()?;
+        self.is_outdated = false;
+        let first = self.search(mode, prepared, request, notify, data)?;
+        if !std::mem::replace(&mut self.is_outdated, false) {
+            return Ok(first);
+        }
+        // A propagator has changed the program, so its search starts anew. What changes then is for the next one.
+        unsafe { drop(Box::from_raw(first)) };
+        self.catch_up();
+        let mut request = Request::default();
+        for it in assumptions.iter() {
+            request.assumptions.push(self.lit(*it)?);
+        }
+        self.calls -= 1;
+        let prepared = self.engine.prepare()?;
+        self.search(mode, prepared, request, notify, data)
+    }
+
+    fn search(&mut self, mode: u32, prepared: Prepared, mut request: Request, notify: u64, data: u64) -> Done<*mut Handle> {
         request.lemmas = self.engine.lemma_writer(&prepared.shown)?;
         let failure = Rc::new(RefCell::new(None));
         let place: *mut Ctl = self;
@@ -525,6 +553,7 @@ impl Ctl {
         self.is_conflicting = false;
         let (began, cpu) = (glue_time(), glue_cpu_time());
         let run = Run::new(prepared, &self.engine, request);
+        self.is_unsettled = self.engine.assumed.is_empty() && self.engine.grounder.has_open_externals();
         self.engine.assumed.clear();
         let failed = failure.borrow_mut().take();
         if let Some(it) = failed {
@@ -538,7 +567,7 @@ impl Ctl {
         let it = Box::into_raw(Box::new(Handle {
             ctl: self,
             mode,
-            notify,
+            notify: AtomicU64::new(notify),
             data,
             run,
             model: None,

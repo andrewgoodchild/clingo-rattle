@@ -1382,6 +1382,11 @@ impl Grounder {
         self.atoms[id].is_fact
     }
 
+    /// Where an atom is among the external ones.
+    pub fn external_place(&self, id: usize) -> Option<usize> {
+        self.external_at.get(&id).copied()
+    }
+
     /// Whether it is external and no rule defines it.
     pub fn is_external(&self, id: usize) -> bool {
         self.external_at.get(&id).is_some_and(|it| self.externals[*it].1 != External::Released) && !self.is_defined(id)

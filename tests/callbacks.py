@@ -148,14 +148,24 @@ class Externals(unittest.TestCase):
 class Inside(unittest.TestCase):
     """Functions that are called while the control is in the middle of something, and that call it back.
 
-    Clingo itself crashes for some of these. Here a change is refused, or waits for the end of the search."""
+    Clingo itself crashes for some of these, and never ends for others, so this isn't for it. Here a change is refused, or
+    waits until the control is free."""
 
     CHANGES = {
         "ground": lambda control: control.ground([("more", [])]),
         "solve": lambda control: control.solve(),
+        "backend": lambda control: control.backend().__enter__(),
+    }
+    EXTERNALS = {
         "assign": lambda control: control.assign_external(clingo.Function("e"), True),
         "release": lambda control: control.release_external(clingo.Function("e")),
-        "backend": lambda control: control.backend().__enter__(),
+    }
+    # These wait until the control is free.
+    LATER = {
+        "add": lambda control: control.add("later", [], "z."),
+        "minimize": lambda control: control.remove_minimize(),
+        "observer": lambda control: control.register_observer(clingo.Observer()),
+        "propagator": lambda control: control.register_propagator(object()),
     }
     LOOKS = {
         "atoms": lambda control: [str(it.symbol) for it in control.symbolic_atoms],
@@ -220,11 +230,58 @@ class Inside(unittest.TestCase):
         for place in self.PLACES:
             for name, act in self.CHANGES.items():
                 with self.subTest(place=place, act=name):
-                    self.assertIn("the control must not be changed" if place in self.PLACES[:4] else "not supported while solving", self.run_from(place, act))
+                    self.assertIn("the control must not be changed" if place in self.PLACES[:4] else "Program updates not supported", self.run_from(place, act))
+
+    def test_externals(self):
+        for place in self.PLACES:
+            for name, act in self.EXTERNALS.items():
+                with self.subTest(place=place, act=name):
+                    self.assertEqual("done" if place in self.PLACES[:4] else "Program updates not supported!", self.run_from(place, act))
+
+    def test_init(self):
+        """What a propagator changes when a search starts holds for that search."""
+        for name, expected in (("assign", ["e w"]), ("none", [""])):
+            control = clingo.Control(["0"])
+
+            class Propagator:
+                def init(self, init):
+                    if name == "assign":
+                        control.assign_external(clingo.Function("e"), True)
+
+            control.register_propagator(Propagator())
+            control.add("base", [], "#external e. w :- e.")
+            control.ground([("base", [])])
+            for _ in range(2):
+                found = []
+                control.solve(on_model=lambda it: found.append(str(it)))
+                self.assertEqual(found, expected)
+
+    def test_nested(self):
+        """A search that its caller holds goes on after another was refused, but tells no one any more."""
+        for mode in ({"yield_": True}, {"async_": True}):
+            control = clingo.Control(["0"])
+            control.add("base", [], "{a(1..3)}.")
+            control.ground([("base", [])])
+            with control.solve(on_model=lambda _: None, **mode) as handle:
+                with self.assertRaisesRegex(RuntimeError, "Program updates not supported"):
+                    control.solve()
+                self.assertTrue(handle.get().satisfiable)
+            self.assertTrue(control.solve().exhausted)
+
+    def test_settled(self):
+        """What is false for good is dropped, even if other external atoms are open."""
+        control = clingo.Control(["0"])
+        control.add("base", [], "#external s. #external e.")
+        control.add("step", [], "#external f : s.")
+        control.ground([("base", [])])
+        control.release_external(clingo.Function("s"))
+        control.solve()
+        control.ground([("step", [])])
+        self.assertIsNone(control.symbolic_atoms[clingo.Function("f")])
 
     def test_looks(self):
         for place in self.PLACES:
-            for name, act in self.LOOKS.items():
+            for name, act in {**self.LOOKS, **self.LATER}.items():
                 with self.subTest(place=place, act=name):
                     self.assertEqual(self.run_from(place, act), "done")
 
