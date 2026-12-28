@@ -3,7 +3,7 @@
 use crate::fast::{put, read, set_small, small};
 use crate::proof::Why;
 use super::{
-    CARDS, FALSE, FOREIGN, FOREIGN_BUDGET, GAP, HEAD, KEPT, Lit, MOST_RANK, MOST_USES, NONE, NO_ID, OPEN, PASSING, PASSING_SUM, PASSING_TALLY, RANK_BITS,
+    CARDS, FALSE, FOREIGN, FOREIGN_BUDGET, HEAD, KEPT, Lit, MOST_RANK, MOST_USES, NONE, NO_ID, OPEN, PASSING, PASSING_SUM, PASSING_TALLY, RANK_BITS,
     Solver, TRUE, Value, Watch, negate,
 };
 
@@ -347,10 +347,10 @@ impl Solver {
         }
         if is_full {
             // What goes by use finds the good ones among fewer.
-            self.gap += if self.goes_by_use { 30 } else { 100 };
+            self.gap += if self.goes_by_use { 30 } else { 50 };
             self.times += 1;
             if self.times == self.cycle {
-                self.gap = GAP;
+                self.gap = self.first_gap;
                 self.times = 0;
                 self.cycle += self.cycle / 2;
             }

@@ -56,8 +56,9 @@ const TURN: usize = if team::IS_HASTY { 4 } else { 500_000 };
 
 /// A least cost is far from the best answer if it would take more turns like the last one than this, or more groups.
 const FAR: i64 = 20;
-/// How many times as much work the other way does then.
+/// How many times as much work the other way may do then. This doubles each time that it is still far, up to the second.
 const SHARE: usize = 4;
+const MOST_SHARE: usize = 64;
 
 /// The strongly connected components of a graph, where each node has a list of others.
 pub fn components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
@@ -164,6 +165,8 @@ pub struct Search<'a> {
     /// answer.
     rose: Vec<i64>,
     is_far: bool,
+    /// How many times as much work the other way may do then.
+    share: usize,
     threads: usize,
     /// Where threads come from, if there is to be more than one.
     crew: Option<Arc<dyn Crew>>,
@@ -221,6 +224,7 @@ impl<'a> Search<'a> {
             is_stopped: false,
             rose: Vec::new(),
             is_far: false,
+            share: SHARE,
             threads,
             crew,
             is_team: false,
@@ -335,7 +339,7 @@ impl<'a> Search<'a> {
             }
             self.note_rise();
             // One that has far to go gets a part of the time only.
-            let stays = self.now == 1 && self.is_far && self.ways[1].solver.work < SHARE * self.ways[0].solver.work;
+            let stays = self.now == 1 && self.is_far && self.ways[1].solver.work < self.share * self.ways[0].solver.work;
             if !stays {
                 self.now = 1 - self.now;
             }
@@ -357,6 +361,7 @@ impl<'a> Search<'a> {
         if let (Some(before), Some(step)) = (self.rose.get(level), costs.last_step()) {
             let gap = best[level] - now[level];
             self.is_far = gap > FAR * (now[level] - before).max(step);
+            self.share = if self.is_far { (2 * self.share).min(MOST_SHARE) } else { SHARE };
         }
         self.rose = now.to_vec();
     }

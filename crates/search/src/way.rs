@@ -294,7 +294,7 @@ impl<'a> Way<'a> {
             at += 1;
         }
         let has_costs = !weights.is_empty();
-        builder.solver.goes_by_use = !has_costs;
+        builder.solver.suit(has_costs);
         let mut costs = Costs::new(weights);
         if let Some(it) = &setup.bound {
             costs.limit(&it[..it.len().min(costs.priorities.len())], false);

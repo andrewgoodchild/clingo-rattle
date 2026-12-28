@@ -271,7 +271,9 @@ impl Costs {
         if let Some(at) = self.excess(&self.low, bound) {
             // What was counted just now has yet to be looked at, if any of it stays.
             self.is_changed = true;
-            return Some(self.blame(&self.low, at, NONE, solver.trail.len()));
+            let mut clause = Vec::new();
+            self.blame(&self.low, at, NONE, solver.trail.len(), &mut clause);
+            return Some(clause);
         }
         for level in 0..self.low.len() {
             // From this amount on it is too much.
@@ -309,8 +311,9 @@ impl Costs {
         self.counted.len()
     }
 
-    /// Why this literal was set, once the trail was as long as this: a clause in which only this one isn't false.
-    pub fn explain(&self, lit: Lit, length: usize) -> Vec<Lit> {
+    /// Why this literal was set, once the trail was as long as this: a clause in which only this one isn't false. It goes to
+    /// the end of `clause`.
+    pub fn explain(&self, lit: Lit, length: usize, clause: &mut Vec<Lit>) {
         let mut low = self.base.clone();
         for (place, it) in self.counted.iter() {
             if *place >= length {
@@ -327,13 +330,12 @@ impl Costs {
             Some(bound) => self.excess(&low, bound).unwrap_or(low.len()),
             None => low.len(),
         };
-        self.blame(&low, at, lit, length)
+        self.blame(&low, at, lit, length, clause);
     }
 
     /// Denies enough of the literals that were counted while the trail was no longer than this. `more` comes first unless
     /// it is `NONE`.
-    fn blame(&self, low: &[i64], at: usize, more: Lit, length: usize) -> Vec<Lit> {
-        let mut clause = Vec::with_capacity(self.counted.len() + 2);
+    fn blame(&self, low: &[i64], at: usize, more: Lit, length: usize, clause: &mut Vec<Lit>) {
         if more != NONE {
             clause.push(more);
         }
@@ -359,6 +361,5 @@ impl Costs {
                 clause.push(negate(*lit));
             }
         }
-        clause
     }
 }

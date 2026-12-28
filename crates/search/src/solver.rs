@@ -9,7 +9,7 @@ use crate::costs::Costs;
 use crate::fast::{next, of, put, read, set_small, small};
 use crate::heap::Heap;
 use crate::proof::Log;
-use crate::sums::Sums;
+use crate::sums::{Sums, Then};
 use crate::tallies::Tallies;
 
 /// Twice a variable, plus one if it is negated.
@@ -40,8 +40,10 @@ const FOREIGN: u32 = 3;
 /// Learned clauses are shared if they have at most this rank, and no more literals than that.
 const SHARED_RANK: u32 = 6;
 
-/// How many conflicts there are before it forgets for the first time.
+/// How many conflicts there are before it forgets for the first time, and how many if answers have costs. Then most of what
+/// it learns is soon of no use, and looking at it takes longer than all else.
 const GAP: usize = 2000;
+const GAP_WITH_COSTS: usize = 500;
 const SHARED_SIZE: usize = 100;
 /// Maximum foreign clauses imported per solver before the next forget.
 const FOREIGN_BUDGET: usize = 2048;
@@ -155,9 +157,9 @@ fn rewatch(clause: &mut [u32], values: &[u8], lit: u32, is_noted: bool) -> u64 {
 #[derive(Clone)]
 pub struct Solver {
     clauses: Vec<u32>,
-    /// How many numbers in `clauses` are of no more use.
     /// How often the clauses have changed their places.
     pub moves: usize,
+    /// How many numbers in `clauses` are of no more use.
     wasted: usize,
     /// For each literal, the clauses to look at when it becomes false.
     watches: Vec<Vec<Watch>>,
@@ -169,13 +171,14 @@ pub struct Solver {
     seen: Vec<bool>,
     /// While a clause is made shorter, the variables that can't be left out.
     is_needed: Vec<bool>,
-    /// These are only kept so that their memory is used again: for `resolve`, and for `is_implied`.
+    /// These are only kept so that their memory is used again: for `resolve`, for `is_implied`, and for `reason`.
     found: Vec<Lit>,
     /// How many levels the last clause in `found` depended on.
     rank: usize,
     marked: Vec<usize>,
     used: Vec<usize>,
     path: Vec<(usize, usize, usize)>,
+    why: Vec<Lit>,
     pub trail: Vec<Lit>,
     /// Where each variable is in the trail.
     place: Vec<u32>,
@@ -187,9 +190,10 @@ pub struct Solver {
     heap: Heap,
     /// The variables that are never decided, since others fix them.
     is_fixed: Vec<bool>,
-    /// How many conflicts there are before it forgets again, and how many come between.
+    /// How many conflicts there are before it forgets again, how many come between, and how many did at first.
     until: usize,
     gap: usize,
+    first_gap: usize,
     /// How often it has forgotten since the gap was as short as at first, and after how many times that is so again.
     times: usize,
     cycle: usize,
@@ -249,6 +253,7 @@ impl Solver {
             marked: Vec::new(),
             used: Vec::new(),
             path: Vec::new(),
+            why: Vec::new(),
             trail: Vec::new(),
             place: Vec::new(),
             starts: Vec::new(),
@@ -258,6 +263,7 @@ impl Solver {
             is_fixed: Vec::new(),
             until: GAP,
             gap: GAP,
+            first_gap: GAP,
             times: 0,
             cycle: 20,
             work: 0,
@@ -401,6 +407,13 @@ impl Solver {
         self.choices = 0;
     }
 
+    /// Suits what it keeps to whether answers have costs.
+    pub fn suit(&mut self, has_costs: bool) {
+        self.goes_by_use = !has_costs;
+        self.first_gap = if has_costs { GAP_WITH_COSTS } else { GAP };
+        (self.until, self.gap) = (self.first_gap, self.first_gap);
+    }
+
     /// Makes this solver go about it in a way of its own.
     pub fn vary(&mut self, number: usize) {
         self.heap.vary(number);
@@ -455,7 +468,8 @@ impl Solver {
     /// Sets a literal because of what the answer would cost otherwise.
     pub fn set_for_costs(&mut self, lit: Lit, costs: &Costs) {
         if self.is_at_root() {
-            let lits = costs.explain(lit, self.trail.len());
+            let mut lits = Vec::new();
+            costs.explain(lit, self.trail.len(), &mut lits);
             let clause = self.store_passing(&lits);
             self.set(lit, clause);
         } else {
@@ -464,9 +478,10 @@ impl Solver {
     }
 
     /// Sets a literal because of what a sum would come to otherwise.
-    pub fn set_for_sum(&mut self, lit: Lit, sum: usize, sums: &Sums) {
+    pub fn set_for_sum(&mut self, lit: Lit, sum: usize, sums: &Sums, then: Then) {
         if self.is_at_root() {
-            let lits = sums.explain(sum, lit, self, self.trail.len());
+            let mut lits = Vec::new();
+            sums.explain(sum, lit, self, then, &mut lits);
             let clause = self.store_sum(&lits);
             self.set(lit, clause);
         } else {

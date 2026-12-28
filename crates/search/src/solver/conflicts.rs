@@ -13,12 +13,14 @@ impl Solver {
         let reason = read(&self.reason, var);
         if reason >= CARDS && reason != NONE {
             let lit = if read(&self.values, 2 * var) == TRUE { 2 * var } else { 2 * var + 1 };
-            self.reason[var] = if reason == COSTS {
+            let mut lits = std::mem::take(&mut self.why);
+            lits.clear();
+            let clause = if reason == COSTS {
                 self.work += counters.costs.size();
-                let lits = counters.costs.explain(lit, small(&self.place, var));
+                counters.costs.explain(lit, small(&self.place, var), &mut lits);
                 self.store_passing(&lits)
             } else if reason >= SUMS {
-                let lits = counters.sums.explain(reason - SUMS, lit, self, small(&self.place, var));
+                counters.sums.explain(reason - SUMS, lit, self, counters.sums.then(var), &mut lits);
                 self.store_sum(&lits)
             } else if reason >= TALLIES {
                 self.work += counters.tallies.size(reason - TALLIES);
@@ -28,6 +30,8 @@ impl Solver {
                 let lits = counters.cards.explain(reason - CARDS, lit, self, small(&self.place, var));
                 self.store_passing(&lits)
             };
+            self.why = lits;
+            self.reason[var] = clause;
         }
         read(&self.reason, var)
     }
@@ -215,8 +219,8 @@ impl Solver {
             self.rerank(clause);
             let size = self.size(clause);
             self.work += size;
-            for k in 0..size {
-                let lit = self.lit(clause, k);
+            for lit in self.clauses[clause + HEAD..clause + HEAD + size].iter() {
+                let lit = *lit as usize;
                 let var = lit / 2;
                 // (a true literal here is the one that this clause implied)
                 if read(&self.values, lit) == TRUE || read(&self.seen, var) || small(&self.level, var) == 0 {
