@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds and proves this project with the compiler that toolchain/bootstrap.sh makes.
+"""Builds and proves this project with our fork of Rattle, which is beside it in ../rattle (or where RATTLE_FORK says).
 
     ./rattle.py build           compile build/clingo; no theorem covers this step
     ./rattle.py capi            compile build/lib/libclingo.dylib, which has clingo's C interface
@@ -7,9 +7,10 @@
     ./rattle.py trial [NAME]    check the proofs of our crates, or of one, or of functions; lists open goals
     ./rattle.py prove [NAME]    check them from an empty cache, and write build/proofs/NAME.theorem
     ./rattle.py library [NAME]  prove that the library's crates, or only this one, keep their contracts
+    ./rattle.py test [SUITE]    run the suites in tests/, or only this one, all at once
     ./rattle.py verdict         link all these theorems for tests/verified, compile it and run it
 
-It passes the steps what Bazel's rules in toolchain/rattle/rattle/bazel would.
+It passes the steps what Bazel's rules in the fork's rattle/bazel would.
 """
 
 import argparse
@@ -23,7 +24,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-TOOLCHAIN = HERE / "toolchain" / "rattle"
+TOOLCHAIN = Path(os.environ.get("RATTLE_FORK", HERE.parent / "rattle")).resolve()
+if not (TOOLCHAIN / "rattle" / "library").exists():
+    sys.exit(f"{TOOLCHAIN} isn't there; toolchain/bootstrap.sh makes it")
 RATTLE = Path(os.environ.get("RATTLE", TOOLCHAIN / "build" / "rattle")).resolve()
 LIBRARY = TOOLCHAIN / "rattle" / "library"
 OUT = HERE / "build" / "proofs"
@@ -79,7 +82,7 @@ def build(args):
     options = [] if args.quick else ["-O3"]
     if args.hasty:
         options += ["--feature", "search/hasty"]
-    run([own_compiler(), "build", "--unproved", "--target", "arm64-macos", "--crate-name", "cli", "--output", output,
+    run([RATTLE, "build", "--unproved", "--target", "arm64-macos", "--crate-name", "cli", "--output", output,
          "--threads", args.jobs, "--library-crates", ",".join(names), *options, *crates])
 
 
@@ -160,15 +163,6 @@ def write_roots(folder):
         file.write_text(text)
 
 
-def own_compiler():
-    """The compiler that toolchain/libraries.sh makes, if it is there. The script says what the usual one lacks."""
-    patched = HERE / "toolchain" / "libraries" / "build" / "stage5" / "rattle"
-    if "RATTLE" in os.environ or patched.exists():
-        return RATTLE if "RATTLE" in os.environ else patched
-    print("The library won't be optimized, and threads will leave memory behind. Run toolchain/libraries.sh once to change that.", flush=True)
-    return RATTLE
-
-
 def capi(args):
     folder = HERE / "crates" / "capi"
     write_roots(folder / "src")
@@ -186,7 +180,7 @@ def capi(args):
     below = [name for name in OURS if name != "cli"]
     crates.append(",".join([f"capi={folder}/src/lib.rs", "core", "os", "std", "system", *below]))
     options = [] if args.quick else ["-O3"]
-    run([own_compiler(), "build", "--unproved", "--target", "arm64-macos", "--crate-type", "cdylib", "--crate-name", "capi",
+    run([RATTLE, "build", "--unproved", "--target", "arm64-macos", "--crate-type", "cdylib", "--crate-name", "capi",
          "--output", inner, "--threads", args.jobs, "--image", glue, "--library-crates", ",".join(names), *options, *crates])
     stub = folder / "c" / "stub.c"
     if not stub.exists():
@@ -405,9 +399,14 @@ def verdict(args):
     sys.exit(status)
 
 
+def test(args):
+    """tests/all.py has more options."""
+    sys.exit(subprocess.run([sys.executable, HERE / "tests" / "all.py", *([args.name] if args.name else [])]).returncode)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("step", choices=["build", "capi", "setup", "trial", "prove", "library", "verdict"])
+    parser.add_argument("step", choices=["build", "capi", "setup", "trial", "prove", "library", "verdict", "test"])
     parser.add_argument("name", nargs="?")
     parser.add_argument("-j", "--jobs", type=int, default=6)
     parser.add_argument("--quick", action="store_true", help="build without -O3")
@@ -415,7 +414,7 @@ def main():
     args = parser.parse_args()
     if not RATTLE.exists():
         sys.exit(f"{RATTLE} is missing, so run toolchain/bootstrap.sh first")
-    {"build": build, "capi": capi, "setup": setup, "trial": prove, "prove": prove, "library": library, "verdict": verdict}[args.step](args)
+    {"build": build, "capi": capi, "setup": setup, "trial": prove, "prove": prove, "library": library, "verdict": verdict, "test": test}[args.step](args)
 
 
 if __name__ == "__main__":

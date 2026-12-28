@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Checks the code that the patched Rattle compiler makes, with random programs.
+"""Checks the code that our fork of the Rattle compiler makes, with random programs.
 
     tests/codegen.py [COMPILER] [--random N] [--seed S] [--jobs N]
 
-COMPILER is the one of toolchain/libraries.sh if it isn't given. Its patch has a part that gives registers to variables and
+COMPILER is the one of our fork of Rattle if it isn't given. The fork has a part that gives registers to variables and
 shortens the code, and a mistake there could make any program wrong. Each program here is valid Rust too, so what it prints
 has to be the same as with `rustc`, which has to be installed. Programs that differ are kept in build/codegen.
 """
 import argparse
+import os
 import random
 import shutil
 import subprocess
@@ -17,7 +18,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
-LIBRARY = HERE / "toolchain" / "libraries" / "rattle" / "library"
+FORK = Path(os.environ.get("RATTLE_FORK", HERE.parent / "rattle")).resolve()
+LIBRARY = FORK / "rattle" / "library"
 CRATES = {"core": "", "os": ",core", "global": ",core", "access": ",core,os", "alloc": ",core,global",
           "heap": ",core,os,access,alloc", "std": ",core,os,access,heap,global,alloc"}
 T = ['u8', 'u16', 'u32', 'u64', 'i8', 'i16', 'i32', 'i64', 'usize', 'u128', 'i128']
@@ -41,6 +43,7 @@ class Gen:
         if k < .62: return f'({a()} {r.choice("&|^")} {a()})'
         if k < .68:
             w = 64 if t == 'usize' else int(t[1:]); return f'({a()} {r.choice(["<<", ">>"])} ({g.expr(env, "u32", d - 1)} % {w}u32))'
+        if k < .705: return f'({a()} {r.choice("/%")} {2 ** r.randrange(6)}{t})' if t[0] == 'u' else f'{a()}.wrapping_mul({2 ** r.randrange(6)}{t})'
         if k < .73: return f'({a()} {r.choice("/%")} ({g.var(env, t)} & 63{t} | 1{t}))' if t[0] == 'u' else f'{a()}.wrapping_neg()'
         if k < .84: s = r.choice(T); return f'(({g.expr(env, s, d - 1)}) as {t})'
         if k < .92: return f'(if {g.cond(env, d - 1)} {{ {a()} }} else {{ {a()} }})'
@@ -59,13 +62,30 @@ class Gen:
             if k < .3 or not muts:
                 g.n += 1; t = r.choice(T); out.append(f'let mut x{g.n}: {t} = {g.expr(env, t, 2)};'); env[f'x{g.n}'] = (t, True)
             elif k < .62: n = r.choice(muts); out.append(f'{n} = {g.expr(env, env[n][0], 3)};')
-            elif k < .72: out.append(f'v[({g.expr(env, "usize", 1)} % 8usize)] = {g.expr(env, "u64", 2)};')
-            elif k < .84 and depth: out.append(f'if {g.cond(env, 1)} {{ {g.block(env, depth - 1, 3, loops)} }} else {{ {g.block(env, depth - 1, 2, loops)} }}')
+            elif k < .69: out.append(g.pair(env))
+            elif k < .76: out.append(f'v[({g.expr(env, "usize", 1)} % 8usize)] = {g.expr(env, "u64", 2)};')
+            elif k < .86 and depth: out.append(f'if {g.cond(env, 1)} {{ {g.block(env, depth - 1, 3, loops)} }} else {{ {g.block(env, depth - 1, 2, loops)} }}')
             elif depth and loops < 2:
                 g.n += 1; i = f'i{g.n}'; e = dict(env); e[i] = ('usize', False)
                 stop = f'if {g.cond(e, 1)} {{ {r.choice(["break", "continue"])}; }}' if r.random() < .5 else ''
                 out.append(f'for {i} in 0usize..{r.randint(1, 9)} {{ {g.block(e, depth - 1, 3, loops + 1)} {stop} {g.block(e, depth - 1, 1, loops + 1)} }}')
         return ' '.join(out) + ' ' + ' '.join(f'v[{r.randrange(8)}] ^= {n} as u64;' for n, (_, m) in env.items() if m and r.random() < .5)
+    def pair(g, env):
+        """Makes a pair or an `Option`, changes and copies it, and takes it apart."""
+        r = g.r; g.n += 1; n = f'q{g.n}'; a, b = r.choice([('u32', 'u32'), ('u32', 'u32'), ('u8', 'u32'), ('u16', 'u16'), ('i32', 'u8'), ('u8', 'u8'), ('u64', 'u32')])
+        x, y = g.expr(env, a, 1), g.expr(env, b, 1); at = lambda: f'v[{r.randrange(8)}]'
+        if r.random() < .3:
+            return f'let mut {n}: Option<{a}> = if {g.cond(env, 1)} {{ Some({x}) }} else {{ None }}; if {g.cond(env, 1)} {{ {n} = None; }} if let Some(it) = {n} {{ {at()} ^= it as u64; }}'
+        if r.random() < .7:
+            # From an array they come and go as a whole, and what is between is in parts.
+            place = lambda: f'{n}[({r.choice([at(), "i", "(i + 1)"])} % 6) as usize]'; e = {**env, 'i': ('u64', False), 'it.0': (a, False), 'it.1': (b, False)}
+            some = [f'{place()} = ({g.expr(e, a, 1)}, it.1);', f'{place()} = (it.0, {g.expr(e, b, 1)});', f'if {g.cond(e, 1)} {{ {place()} = it; }}', f'{at()} ^= it.0 as u64;', f'{at()} = {at()}.wrapping_add(it.1 as u64);',
+                    f'it.0 = {g.expr(e, a, 1)};', f'it.1 = {g.expr(e, b, 1)};', f'let old = it; it = {place()}; {at()} ^= old.0 as u64; {place()} = (old.0, it.1);', f'if {g.cond(e, 1)} {{ {r.choice(["break", "continue"])}; }}']
+            body = ' '.join(r.choice(some) for _ in range(r.randint(3, 9)))
+            return f'let mut {n} = [({x}, {y}); 6]; for i in 0..{r.randint(3, 30)}u64 {{ let mut it = {place()}; {body} }} for it in {n}.iter() {{ {at()} = {at()}.rotate_left(9) ^ it.0 as u64 ^ (it.1 as u64) << 7; }}'
+        some = [f'{n}.0 = {n}.0.wrapping_add({x});', f'{n}.1 ^= {y};', f'let {n}c = {n}; {at()} ^= {n}c.1 as u64;', f'{n} = ({x}, {n}.1);', f'{at()} = {at()}.wrapping_add({n}.0 as u64);',
+                f'if {g.cond(env, 1)} {{ {n}.1 = {y}; }}', f'for i in 0..{r.randint(2, 6)}u32 {{ {n}.0 = {n}.0.wrapping_mul(3 as {a}).wrapping_add({n}.1 as {a}); {n}.1 = {n}.1.wrapping_add(i as {b}); }}']
+        return f'let mut {n}: ({a}, {b}) = ({x}, {y}); ' + ' '.join(r.choice(some) for _ in range(r.randint(2, 6))) + f' {at()} ^= {n}.0 as u64; {at()} = {at()}.rotate_left(9) ^ {n}.1 as u64;'
     def program(g, count):
         text = []
         for i in range(count):
@@ -76,6 +96,11 @@ class Gen:
             for _ in range(g.r.choice([0, 0, 8, 20, 45, 90])):
                 g.n += 1; u = g.r.choice(T); first.append(f'let mut x{g.n}: {u} = {g.expr(env, u, 1)};'); env[f'x{g.n}'] = (u, True)
                 last.append(f'v[{g.r.randrange(8)}] = v[{g.r.randrange(8)}].rotate_left(7) ^ (x{g.n} as u64);')
+            if g.r.random() < .25:
+                # A frame so large that one instruction doesn't reach all of it, with variables on both sides of the array.
+                size = g.r.choice([700, 4200, 6000, 9000]); big = f'big[(p % {size}u64) as usize]'
+                first.insert(g.r.randint(0, len(first)), f'let mut big = [3u64; {size}]; let mut p: u64 = v[1];')
+                last.append(f'for i in 0..40u64 {{ p = p.wrapping_mul(31).wrapping_add(i); {big} = {big}.rotate_left(5) ^ v[(i % 8) as usize]; v[2] ^= {big}; }}')
             g.r.shuffle(last)
             body = ' '.join(first) + ' ' + g.block(env, 3, g.r.randint(3, 9), 0) + ' ' + ' '.join(last); g.funcs = keep
             env2 = {n: x for n, x in env.items()}
@@ -119,7 +144,7 @@ def compare(seed, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("compiler", nargs="?", type=Path, default=HERE / "toolchain" / "libraries" / "build" / "stage5" / "rattle")
+    parser.add_argument("compiler", nargs="?", type=Path, default=FORK / "build" / "rattle")
     parser.add_argument("--random", type=int, default=20)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--functions", type=int, default=20, help="how many each program has")
