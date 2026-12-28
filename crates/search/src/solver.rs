@@ -18,10 +18,10 @@ pub const NONE: usize = usize::MAX;
 /// The reason of a literal that `Costs` can explain, if anyone asks.
 const COSTS: usize = usize::MAX - 1;
 /// From here on up to `COSTS`, a sum's number is added, and `Sums` can explain it.
-const SUMS: usize = 1 << 62;
+const SUMS: usize = 1 << (usize::BITS - 2);
 /// The same for `Tallies`, up to `SUMS`, and for `Cards`, up to `TALLIES`.
-const TALLIES: usize = 3 << 60;
-const CARDS: usize = 1 << 61;
+const TALLIES: usize = 3 << (usize::BITS - 4);
+const CARDS: usize = 1 << (usize::BITS - 3);
 
 /// How many numbers come before a clause's literals: how many there are, its rank with how often it was of use lately, and
 /// its number in the proof. Without a proof, the last is where the search for a literal to watch goes on.
@@ -34,13 +34,15 @@ const NO_ID: u32 = u32::MAX;
 /// The rank of a clause that is never forgotten. For others it is how many levels it spans, at least 1.
 const KEPT: u32 = 0;
 /// The rank that a clause of another solver starts with, so that it is forgotten unless it is of use.
-const FOREIGN: u32 = 3;
+const FOREIGN: u32 = 5;
 /// Learned clauses are shared if they have at most this rank, and no more literals than that.
-const SHARED_RANK: u32 = 6;
+const SHARED_RANK: u32 = 4;
 
 /// How many conflicts there are before it forgets for the first time.
 const GAP: usize = 2000;
-const SHARED_SIZE: usize = 100;
+const SHARED_SIZE: usize = 32;
+/// Maximum foreign clauses imported per solver before the next forget.
+const FOREIGN_BUDGET: usize = 2048;
 /// The ranks of clauses that are only reasons, and that aren't watched. The first is of `Costs`, the others
 /// of `Tallies` and `Sums`.
 const PASSING: u32 = u32::MAX;
@@ -181,7 +183,6 @@ pub struct Solver {
     heap: Heap,
     /// The variables that are never decided, since others fix them.
     is_fixed: Vec<bool>,
-    learned: usize,
     /// How many conflicts there are before it forgets again, and how many come between.
     until: usize,
     gap: usize,
@@ -200,7 +201,7 @@ pub struct Solver {
     assumed: usize,
     /// For each level, when `spread` last saw it.
     stamps: Vec<u32>,
-    stamp: usize,
+    stamp: u32,
     /// Literals that follow from a clause at an earlier level than the one where they were set: that level, the literal and
     /// the clause.
     implied: Vec<(usize, Lit, usize)>,
@@ -212,6 +213,9 @@ pub struct Solver {
     /// they know.
     is_sharing: bool,
     outbox: Vec<Vec<Lit>>,
+    /// Hashes of recently imported foreign clauses, for deduplication and import budgeting.
+    foreign_seen: std::collections::HashSet<u64>,
+    foreign_taken: usize,
     /// Whether clauses are kept if they are often of use, and not if they span few levels. Then the search for a literal to
     /// watch goes on where the last one ended too. Both help most without costs, and with costs neither does.
     pub goes_by_use: bool,
@@ -247,7 +251,6 @@ impl Solver {
             cut: 0,
             heap: Heap::new(),
             is_fixed: Vec::new(),
-            learned: 0,
             until: GAP,
             gap: GAP,
             times: 0,
@@ -265,9 +268,20 @@ impl Solver {
             choices: 0,
             is_sharing: false,
             outbox: Vec::new(),
+            foreign_seen: std::collections::HashSet::new(),
+            foreign_taken: 0,
             goes_by_use: false,
             given: 0,
         }
+    }
+
+    fn next_stamp(&mut self) -> usize {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.stamps.fill(0);
+            self.stamp = 1;
+        }
+        self.stamp as usize
     }
 
     /// Makes room for this many variables.
@@ -418,7 +432,11 @@ impl Solver {
         }
         let level = small(&self.level, all[1] / 2);
         match self.value(first) {
-            Value::False => return Some(clause),
+            Value::False => {
+                self.implied.push((level, first, clause));
+                self.is_due = true;
+                return Some(clause);
+            }
             Value::Open => {
                 if level < self.depth() {
                     self.implied.push((level, first, clause));
@@ -436,17 +454,21 @@ impl Solver {
 
     /// Adds a clause while any level is open. If it is false, then the next propagation finds that.
     pub fn add_later(&mut self, lits: &[Lit]) {
-        if let Some(clause) = self.add_anywhere(lits, true) {
-            let level = if self.size(clause) == 1 { 0 } else { self.level_of(self.lit(clause, 1)) };
-            self.implied.push((level, self.lit(clause, 0), clause));
+        if self.add_anywhere(lits, true).is_some() {
             self.is_due = true;
         }
     }
 
     /// Looks at this clause again with the next propagation, since it may be false.
     pub fn remind(&mut self, clause: usize) {
+        let size = self.size(clause);
+        if size == 0 {
+            return;
+        }
         let first = self.lit(clause, 0);
-        if self.size(clause) == 1 && self.value(first) != Value::True {
+        if self.value(first) != Value::True
+            && (1..size).all(|k| self.value(self.lit(clause, k)) == Value::False)
+        {
             self.implied.push((0, first, clause));
             self.is_due = true;
         }
@@ -457,11 +479,23 @@ impl Solver {
         if self.is_closed || lits.iter().any(|it| self.values[*it] == TRUE) {
             return;
         }
-        let left: Vec<Lit> = lits.iter().copied().filter(|it| self.values[*it] == OPEN).collect();
+        let mut left: Vec<Lit> = lits.iter().copied().filter(|it| self.values[*it] == OPEN).collect();
         match left.len() {
             0 => self.is_closed = true,
             1 => self.set_unit(left[0], NONE),
             _ => {
+                if self.foreign_taken >= FOREIGN_BUDGET {
+                    return;
+                }
+                left.sort_unstable();
+                let mut h: u64 = 0x51_7C_C1_B7;
+                for &lit in left.iter() {
+                    h = (h.rotate_left(23) ^ lit as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                }
+                if !self.foreign_seen.insert(h) {
+                    return;
+                }
+                self.foreign_taken += 1;
                 self.attach(&left, FOREIGN, NONE);
             }
         }
@@ -481,6 +515,16 @@ impl Solver {
         self.is_sharing = true;
         self.given = self.trail.len();
         self.outbox.clear();
+        self.foreign_seen.clear();
+        self.foreign_taken = 0;
+    }
+
+    /// Stops collecting learned clauses for peers and frees buffered clauses.
+    pub fn stop_sharing(&mut self) {
+        self.is_sharing = false;
+        self.outbox.clear();
+        self.foreign_seen.clear();
+        self.foreign_taken = 0;
     }
 
     /// Counts choices and conflicts from 0 again.
@@ -827,9 +871,6 @@ impl Solver {
     fn attach(&mut self, lits: &[Lit], rank: u32, id: usize) -> usize {
         let clause = self.store(lits, rank.min(MOST_RANK), id);
         self.watch(clause);
-        if rank != KEPT {
-            self.learned += 1;
-        }
         clause
     }
 
@@ -842,12 +883,12 @@ impl Solver {
 
     /// How many levels these literals span. All levels of assumptions count as one.
     fn spread(&mut self, lits: &[Lit]) -> u32 {
-        self.stamp += 1;
+        let stamp = self.next_stamp();
         let mut out = 0;
         for lit in lits.iter() {
             let level = small(&self.level, *lit / 2).max(self.assumed);
-            if small(&self.stamps, level) != self.stamp {
-                set_small(&mut self.stamps, level, self.stamp);
+            if small(&self.stamps, level) != stamp {
+                set_small(&mut self.stamps, level, stamp);
                 out += 1;
             }
         }
@@ -859,8 +900,8 @@ impl Solver {
         let both = read(&self.clauses, clause + 1);
         let (rank, uses) = (both & MOST_RANK, both >> RANK_BITS);
         if rank > 2 && both < PASSING_SUM {
-            self.stamp += 1;
-            let (mut now, assumed, stamp) = (0, self.assumed, self.stamp);
+            let stamp = self.next_stamp();
+            let (mut now, assumed) = (0, self.assumed);
             for lit in self.clauses[clause + HEAD..clause + HEAD + self.size(clause)].iter() {
                 let level = small(&self.level, *lit as usize / 2).max(assumed);
                 if small(&self.stamps, level) != stamp {
@@ -990,6 +1031,7 @@ impl Solver {
     /// which are those with this stamp, can follow from it.
     fn is_implied(&mut self, lit: Lit, stamp: usize, used: &mut Vec<usize>, known: &mut Vec<usize>, counters: &Counters) -> bool {
         // Variables with their reasons, and how much of those was looked at.
+        let used_start = used.len();
         let mut path = std::mem::take(&mut self.path);
         path.clear();
         path.push((lit / 2, self.reason(lit / 2, counters), 0));
@@ -1012,6 +1054,9 @@ impl Solver {
             path.push((other, self.reason(other, counters), 0));
         }
         self.work += 1;
+        if !path.is_empty() {
+            used.truncate(used_start);
+        }
         for (var, _, _) in path.iter() {
             if !read(&self.is_needed, *var) {
                 put(&mut self.is_needed, *var, true);
@@ -1091,11 +1136,10 @@ impl Solver {
             used.push(lit / 2);
         }
 
-        self.stamp += 1;
+        let stamp = self.next_stamp();
         for lit in learned.iter() {
-            set_small(&mut self.stamps, small(&self.level, *lit / 2), self.stamp);
+            set_small(&mut self.stamps, small(&self.level, *lit / 2), stamp);
         }
-        let stamp = self.stamp;
         let mut count = 1;
         for k in 1..learned.len() {
             let lit = read(&learned, k);
@@ -1195,6 +1239,10 @@ impl Solver {
         if is_false {
             return Some(clause);
         }
+        let second_level = small(&self.level, lits[1] / 2);
+        if second_level < self.depth() {
+            self.implied.push((second_level, first, clause));
+        }
         self.set(first, clause);
         None
     }
@@ -1251,21 +1299,28 @@ impl Solver {
         for it in self.watches.iter_mut() {
             it.clear();
         }
-        let old = std::mem::take(&mut self.clauses);
+        // Compact clauses in place to keep arena capacity and avoid repeated large allocations.
         self.wasted = 0;
-        self.learned = 0;
-        let mut at = 0;
-        while at < old.len() {
-            let end = at + HEAD + old[at] as usize;
-            let holds = old[at + HEAD..end].iter().any(|it| self.values[*it as usize] == TRUE);
-            if old[at + 1] < PASSING_SUM && !holds {
-                let clause = self.clauses.len();
-                self.clauses.extend_from_slice(&old[at..end]);
-                self.watch(clause);
-                self.learned += (old[at + 1] != KEPT) as usize;
-            }
-            at = end;
+        self.foreign_taken = 0;
+        if self.foreign_seen.len() > 4 * FOREIGN_BUDGET {
+            self.foreign_seen.clear();
         }
+        let total = self.clauses.len();
+        let (mut read_at, mut write_at) = (0, 0);
+        while read_at < total {
+            let len = HEAD + self.clauses[read_at] as usize;
+            let end = read_at + len;
+            let holds = self.clauses[read_at + HEAD..end].iter().any(|it| self.values[*it as usize] == TRUE);
+            if self.clauses[read_at + 1] < PASSING_SUM && !holds {
+                if write_at != read_at {
+                    self.clauses.copy_within(read_at..end, write_at);
+                }
+                self.watch(write_at);
+                write_at += len;
+            }
+            read_at = end;
+        }
+        self.clauses.truncate(write_at);
     }
 
     /// All its clauses, and what holds without them.
@@ -1286,10 +1341,7 @@ impl Solver {
 
     /// Never forgets this clause, for example since no answer may come twice.
     pub fn keep(&mut self, clause: usize) {
-        if self.clauses[clause + 1] != KEPT {
-            self.clauses[clause + 1] = KEPT;
-            self.learned -= 1;
-        }
+        self.clauses[clause + 1] = KEPT;
     }
 
     /// A literal to decide on, or `None` if none is open.

@@ -138,6 +138,9 @@ fn quoted(text: &str) -> String {
                 out.push('\\');
                 out.push(it);
             }
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
             _ => out.push(it),
         }
     }

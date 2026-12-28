@@ -5,7 +5,8 @@ use crate::control::Location;
 use crate::glue::*;
 use crate::symbols::{Symbol, compare, put, stored};
 use crate::{kinds, unpool};
-use std::cell::{Cell, UnsafeCell};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::cmp::Ordering;
 
 unsafe extern "C" {
@@ -27,7 +28,7 @@ pub enum Val {
 }
 
 pub struct Node {
-    owners: Cell<usize>,
+    owners: AtomicUsize,
     pub kind: i32,
     values: UnsafeCell<Vec<(i32, Val)>>,
 }
@@ -43,10 +44,16 @@ impl Clone for Ast {
 
 impl Drop for Ast {
     fn drop(&mut self) {
-        let owners = &self.node().owners;
-        owners.set(owners.get() - 1);
-        if owners.get() == 0 {
+        if self.0.is_null() {
+            return;
+        }
+        let prev = self.node().owners.fetch_sub(1, AtomicOrdering::AcqRel);
+        if prev == 1 {
+            std::sync::atomic::fence(AtomicOrdering::Acquire);
             drop(unsafe { Box::from_raw(self.0) });
+        } else if prev == 0 {
+            // Defensive guard against double-release underflow.
+            self.node().owners.store(0, AtomicOrdering::Relaxed);
         }
     }
 }
@@ -65,13 +72,14 @@ pub fn fixed(text: &str) -> &'static str {
 
 impl Ast {
     pub fn new(kind: i32, values: Vec<(i32, Val)>) -> Ast {
-        Ast(Box::into_raw(Box::new(Node { owners: Cell::new(1), kind, values: UnsafeCell::new(values) })))
+        Ast(Box::into_raw(Box::new(Node { owners: AtomicUsize::new(1), kind, values: UnsafeCell::new(values) })))
     }
 
     /// One more owner of a node that someone else has.
     pub unsafe fn shared(it: *mut Node) -> Ast {
-        let owners = unsafe { &(*it).owners };
-        owners.set(owners.get() + 1);
+        if !it.is_null() {
+            unsafe { (*it).owners.fetch_add(1, AtomicOrdering::Relaxed) };
+        }
         Ast(it)
     }
 
@@ -289,16 +297,35 @@ pub extern "C" fn glue_ast_new(kind: i32) -> *mut Node {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn glue_ast_put(it: *mut Node, attribute: i32, kind: i32, value: u64, size: usize) {
+    if it.is_null() {
+        return;
+    }
     unsafe {
         let value = match kind {
             0 => Val::Num(value as i32),
             1 => Val::Sym(value),
-            2 => Val::At((*(value as *const Location)).kept()),
+            2 => {
+                if value == 0 {
+                    return;
+                }
+                Val::At((*(value as *const Location)).kept())
+            }
             3 => Val::Str(fixed(&string(value as *const u8))),
-            4 => Val::Node(Ast::shared(value as *mut Node)),
+            4 => {
+                if value == 0 {
+                    return;
+                }
+                Val::Node(Ast::shared(value as *mut Node))
+            }
             5 => Val::Maybe(if value == 0 { None } else { Some(Ast::shared(value as *mut Node)) }),
             6 => Val::Strs(slice(value as *const *const u8, size).iter().map(|it| fixed(&string(*it))).collect()),
-            _ => Val::Nodes(slice(value as *const *mut Node, size).iter().map(|it| Ast::shared(*it)).collect()),
+            _ => Val::Nodes(
+                slice(value as *const *mut Node, size)
+                    .iter()
+                    .filter(|it| !it.is_null())
+                    .map(|it| Ast::shared(*it))
+                    .collect(),
+            ),
         };
         (*at(it).values.get()).push((attribute, value));
     }
@@ -307,13 +334,17 @@ pub unsafe extern "C" fn glue_ast_put(it: *mut Node, attribute: i32, kind: i32, 
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn clingo_ast_acquire(it: *mut Node) {
-    std::mem::forget(unsafe { Ast::shared(it) });
+    if !it.is_null() {
+        std::mem::forget(unsafe { Ast::shared(it) });
+    }
 }
 
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn clingo_ast_release(it: *mut Node) {
-    drop(Ast(it));
+    if !it.is_null() {
+        drop(Ast(it));
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -437,14 +468,19 @@ pub unsafe extern "C" fn clingo_ast_attribute_get_optional_ast(it: *mut Node, at
 
 /// Sets an attribute that has this type already.
 fn set(it: *mut Node, attribute: i32, new: Val) -> bool {
-    done(value(it, attribute).and_then(|it| {
-        if it.rank() != new.rank() {
+    let old = value(it, attribute).and_then(|slot| {
+        if slot.rank() != new.rank() {
             return fail(OTHER_TYPE);
         }
-        // What was there goes away only after this is done, since its nodes may be anyone's.
-        drop(std::mem::replace(it, new));
-        Ok(())
-    }))
+        Ok(std::mem::replace(slot, new))
+    });
+    match old {
+        Ok(old) => {
+            drop(old);
+            true
+        }
+        Err(err) => done(Err(err)),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -547,12 +583,18 @@ pub unsafe extern "C" fn clingo_ast_attribute_get_ast_at(it: *mut Node, attribut
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn clingo_ast_attribute_set_ast_at(it: *mut Node, attribute: i32, i: usize, new: *mut Node) -> bool {
-    done(given(new).and_then(|new| {
+    let old = given(new).and_then(|new| {
         let all = list(it, attribute)?;
         within(i, all.len())?;
-        drop(std::mem::replace(&mut all[i], new));
-        Ok(())
-    }))
+        Ok(std::mem::replace(&mut all[i], new))
+    });
+    match old {
+        Ok(old) => {
+            drop(old);
+            true
+        }
+        Err(err) => done(Err(err)),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -569,11 +611,17 @@ pub extern "C" fn clingo_ast_attribute_insert_ast_at(it: *mut Node, attribute: i
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn clingo_ast_attribute_delete_ast_at(it: *mut Node, attribute: i32, i: usize) -> bool {
-    done(list(it, attribute).and_then(|it| {
+    let old = list(it, attribute).and_then(|it| {
         within(i, it.len())?;
-        drop(it.remove(i));
-        Ok(())
-    }))
+        Ok(it.remove(i))
+    });
+    match old {
+        Ok(old) => {
+            drop(old);
+            true
+        }
+        Err(err) => done(Err(err)),
+    }
 }
 
 #[unsafe(no_mangle)]

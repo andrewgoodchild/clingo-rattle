@@ -67,8 +67,17 @@ impl Costs {
             first: Vec::new(),
             given: NONE,
         };
-        out.items.resize_with(2 * weights.iter().map(|it| it.0 + 1).max().unwrap_or(0), || None);
+        let mut combined: std::collections::BTreeMap<(usize, i64), i64> = std::collections::BTreeMap::new();
         for &(atom, weight, priority) in weights.iter().filter(|it| it.1 != 0) {
+            *combined.entry((atom, priority)).or_insert(0) += weight;
+        }
+        let weights: Vec<(usize, i64, i64)> = combined
+            .into_iter()
+            .filter(|(_, w)| *w != 0)
+            .map(|((atom, priority), weight)| (atom, weight, priority))
+            .collect();
+        out.items.resize_with(2 * weights.iter().map(|it| it.0 + 1).max().unwrap_or(0), || None);
+        for &(atom, weight, priority) in weights.iter() {
             let level = out.level(priority);
             let lit = if weight > 0 { 2 * atom } else { 2 * atom + 1 };
             out.base[level] += weight.min(0);

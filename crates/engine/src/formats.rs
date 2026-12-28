@@ -22,13 +22,15 @@ pub struct Variables {
 
 /// Whether some format starts with this.
 pub fn starts(source: &str) -> bool {
-    source.starts_with(|it: char| it.is_ascii_digit() || it == 'c' || it == 'p' || it == '*')
+    let trimmed = source.trim_start();
+    trimmed.starts_with(|it: char| it.is_ascii_digit() || it == 'c' || it == 'p' || it == '*')
 }
 
 /// The problem in the intermediate format. An error has its line.
 pub fn translate(source: &str) -> Result<(String, Option<Variables>), (usize, String)> {
-    let mut it = Reader { all: source.as_bytes(), at: 0, out: "asp 1 0 0\n".to_string(), last: 0 };
-    let done = match source.as_bytes().first() {
+    let trimmed = source.trim_start();
+    let mut it = Reader { all: trimmed.as_bytes(), at: 0, out: "asp 1 0 0\n".to_string(), last: 0 };
+    let done = match trimmed.as_bytes().first() {
         Some(b'c' | b'p') => it.clauses().map(Some),
         Some(b'*') => it.sums().map(Some),
         _ => it.smodels().map(|_| None),
@@ -114,7 +116,7 @@ impl Reader<'_> {
 
     /// A weight, which has 32 bits.
     fn weight(&mut self, what: &str) -> Result<i64, String> {
-        self.number().filter(|it| it.abs() <= i32::MAX as i64).ok_or_else(|| what.to_string())
+        self.number().filter(|it| it.unsigned_abs() <= i32::MAX as u64).ok_or_else(|| what.to_string())
     }
 
     fn rule(&mut self, heads: &[i64], body: &[i64]) {
@@ -174,7 +176,7 @@ impl Reader<'_> {
     }
 
     fn literal(&mut self, count: i64) -> Result<i64, String> {
-        self.number().filter(|it| it.abs() <= count).ok_or_else(|| "invalid variable in constraint".to_string())
+        self.number().filter(|it| it.unsigned_abs() <= count as u64).ok_or_else(|| "invalid variable in constraint".to_string())
     }
 
     /// `p [w]cnf[+] VARIABLES CLAUSES [WEIGHT]` or `p knf VARIABLES CLAUSES`, and the clauses. One with the given weight has
@@ -193,7 +195,7 @@ impl Reader<'_> {
         self.at += has_sums as usize;
         let count = self.count("#vars")?;
         self.count("#clauses")?;
-        while self.peek() == b' ' {
+        while matches!(self.peek(), b' ' | b'\t') {
             self.at += 1;
         }
         let hard = if has_weights && self.peek().is_ascii_digit() { self.number().unwrap_or(0) } else { 0 };
@@ -239,7 +241,7 @@ impl Reader<'_> {
                         is_clause = true;
                         break;
                     }
-                    if it.abs() > count {
+                    if it.unsigned_abs() > count as u64 {
                         return Err("invalid variable in clause".to_string());
                     }
                     all.push((it, 1));
@@ -255,7 +257,14 @@ impl Reader<'_> {
                 }
                 let bound = self.weight("constraint bound expected")?;
                 let sign = if is_most { -1 } else { 1 };
-                self.at_least(&all.iter().map(|it| (it.0, sign * it.1)).collect(), sign * bound, None);
+                let head = if has_weights && weight != hard {
+                    let broken = self.fresh();
+                    costs.push((broken, weight));
+                    Some(broken)
+                } else {
+                    None
+                };
+                self.at_least(&all.iter().map(|it| (it.0, sign * it.1)).collect(), sign * bound, head);
                 continue;
             }
             let mut missed: Vec<i64> = all.iter().map(|it| -it.0).collect();
@@ -305,8 +314,10 @@ impl Reader<'_> {
             costs = self.sum(count, &mut products)?;
             self.need(";")?;
         } else if self.eat("soft:") {
-            most = Some(self.number().filter(|it| *it > 0).ok_or("positive integer expected")?);
-            self.need(";")?;
+            if !self.eat(";") {
+                most = Some(self.number().filter(|it| *it > 0).ok_or("positive integer expected")?);
+                self.need(";")?;
+            }
         }
         loop {
             self.comments(b'*');
@@ -317,6 +328,9 @@ impl Reader<'_> {
             if self.eat("[") {
                 has_costs = true;
                 let cost = self.weight("invalid soft constraint cost")?;
+                if cost <= 0 {
+                    return Err("invalid soft constraint cost".to_string());
+                }
                 self.need("]")?;
                 let it = self.fresh();
                 costs.push((it, cost));
@@ -447,7 +461,9 @@ impl Reader<'_> {
             if atom == 0 {
                 break;
             }
-            self.at += 1;
+            if self.peek() == b' ' {
+                self.at += 1;
+            }
             let start = self.at.min(self.all.len());
             while !matches!(self.peek(), b'\n' | 0) {
                 self.at += 1;

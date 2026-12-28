@@ -134,7 +134,7 @@ pub fn whole(text: &str) -> Option<i64> {
 }
 
 fn fraction(text: &str) -> Option<f64> {
-    text.parse::<f64>().ok().filter(|it| !it.is_nan())
+    text.parse::<f64>().ok().filter(|it| it.is_finite())
 }
 
 fn is_among(words: &str, text: &str) -> bool {

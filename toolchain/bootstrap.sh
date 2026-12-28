@@ -3,6 +3,10 @@
 # rattle/rattle/bootstrap/macos/README.md, "Building From Scratch". JOBS sets how many run at once.
 # ANTT names a checker that is already built, for stage 1 to run.
 set -euo pipefail
+if [ -n "${ANTT:-}" ]; then
+  ANTT=$(cd "$(dirname "$ANTT")" && printf '%s/%s' "$PWD" "$(basename "$ANTT")")
+  [ -x "$ANTT" ] || { echo "ANTT is not executable: $ANTT" >&2; exit 1; }
+fi
 cd "$(dirname "$0")/rattle"
 jobs=${JOBS:-4}
 step() { echo "== $(date +%H:%M:%S) $*"; }

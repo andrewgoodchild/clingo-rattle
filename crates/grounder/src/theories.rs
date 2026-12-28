@@ -117,8 +117,11 @@ impl Theory {
                 return;
             }
             TheoryValue::Fun(name, all) => {
-                let first = name.chars().next().unwrap_or('a');
-                let is_operator = name == "not" || b"/!<=>+-*\\?&@|:;~^.".contains(&(first as u32 as u8)) && first.is_ascii();
+                // Only names made entirely of operator characters (or `not`) are theory operators;
+                // classically negated function names like `-f` are regular function terms.
+                let is_operator = name == "not"
+                    || (!name.is_empty()
+                        && name.bytes().all(|b| b"/!<=>+-*\\?&@|:;~^.".contains(&b)));
                 if is_operator && all.len() <= 2 {
                     out.push('(');
                     if all.len() == 2 {
@@ -286,7 +289,7 @@ impl Grounder {
         };
         let mut elements = Vec::new();
         for (member, plan) in it.members.iter().zip(plans.iter()) {
-            let mut join = Join::new(&self.tables, &mut self.values, binding.to_vec());
+            let mut join = Join::new(&self.tables, &self.atoms, &mut self.values, binding.to_vec());
             join.run(&plan.steps);
             let found = join.found;
             for local in found.chunks(binding.len().max(1)) {

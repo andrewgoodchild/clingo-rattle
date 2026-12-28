@@ -24,7 +24,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TOOLCHAIN = HERE / "toolchain" / "rattle"
-RATTLE = Path(os.environ.get("RATTLE", TOOLCHAIN / "build" / "rattle"))
+RATTLE = Path(os.environ.get("RATTLE", TOOLCHAIN / "build" / "rattle")).resolve()
 LIBRARY = TOOLCHAIN / "rattle" / "library"
 OUT = HERE / "build" / "proofs"
 
@@ -83,16 +83,75 @@ def build(args):
          "--threads", args.jobs, "--library-crates", ",".join(names), *options, *crates])
 
 
+def count_params(text, open_paren):
+    """Counts top-level parameters inside a balanced `(...)` parameter list."""
+    depth = 1
+    angle = 0
+    bracket = 0
+    count = 0
+    has_token = False
+    i = open_paren + 1
+    n = len(text)
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "(":
+            depth += 1
+            has_token = True
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                if has_token:
+                    count += 1
+                return count
+        elif ch == "<":
+            angle += 1
+            has_token = True
+        elif ch == ">" and angle > 0:
+            angle -= 1
+        elif ch == "[":
+            bracket += 1
+            has_token = True
+        elif ch == "]" and bracket > 0:
+            bracket -= 1
+        elif ch == "," and depth == 1 and angle == 0 and bracket == 0:
+            if has_token:
+                count += 1
+                has_token = False
+        elif not ch.isspace():
+            has_token = True
+        i += 1
+    sys.exit("unbalanced parentheses while scanning extern \"C\" fn exports")
+
+
 def write_roots(folder):
     """Writes a function that seems to call all that the library exports. The optimizer drops what nothing leads to."""
     calls = []
-    for file in sorted(folder.glob("*.rs")):
-        for name, given in re.findall(r'^pub (?:unsafe )?extern "C" fn (\w+)\(([^)]*)\)', file.read_text(), re.M):
-            count = len([it for it in given.split(",") if it.strip()])
-            place = "" if file.stem == "lib" else f"{file.stem}::"
+    fn_pat = re.compile(r'^\s*pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(\w+)\s*\(', re.M)
+    for file in sorted(folder.rglob("*.rs")):
+        if file.name == "roots.rs":
+            continue
+        source = file.read_text()
+        rel = file.relative_to(folder).with_suffix("")
+        parts = list(rel.parts)
+        if parts == ["lib"]:
+            place = ""
+        else:
+            if parts[-1] == "mod":
+                parts.pop()
+            place = "::".join(parts) + "::"
+        for match in fn_pat.finditer(source):
+            name = match.group(1)
+            count = count_params(source, match.end() - 1)
             calls.append(f"        crate::{place}{name}({', '.join(['zeroed()'] * count)});")
-        for size, give in re.findall(r"^text!\((\w+), (\w+),", file.read_text(), re.M):
-            calls += [f"        crate::{file.stem}::{size}({', '.join(['zeroed()'] * 3)});", f"        crate::{file.stem}::{give}({', '.join(['zeroed()'] * 4)});"]
+        for size, give in re.findall(r"^\s*text!\(\s*(\w+)\s*,\s*(\w+)\s*,", source, re.M):
+            calls += [
+                f"        crate::{place}{size}({', '.join(['zeroed()'] * 3)});",
+                f"        crate::{place}{give}({', '.join(['zeroed()'] * 4)});",
+            ]
     text = "//! Written by `rattle.py capi`.\n\nuse std::mem::zeroed;\n\n"
     text += "/// Never called. It leads to all that the library exports, since the optimizer drops all else.\n"
     text += "pub fn all() {\n    unsafe {\n" + "\n".join(calls) + "\n    }\n}\n"
@@ -130,9 +189,10 @@ def capi(args):
     run([own_compiler(), "build", "--unproved", "--target", "arm64-macos", "--crate-type", "cdylib", "--crate-name", "capi",
          "--output", inner, "--threads", args.jobs, "--image", glue, "--library-crates", ",".join(names), *options, *crates])
     stub = folder / "c" / "stub.c"
-    if stub.exists():
-        subprocess.run([*cc, "-install_name", f"@rpath/{outer.name}", "-Wl,-rpath,@loader_path",
-                        f"-Wl,-reexport_library,{inner}", f"-Wl,-reexport_library,{glue}", "-o", outer, stub], check=True)
+    if not stub.exists():
+        sys.exit(f"{stub} is missing; cannot build {outer}")
+    subprocess.run([*cc, "-install_name", f"@rpath/{outer.name}", "-Wl,-rpath,@loader_path",
+                    f"-Wl,-reexport_library,{inner}", f"-Wl,-reexport_library,{glue}", "-o", outer, stub], check=True)
 
 
 def logic_words():
@@ -153,8 +213,8 @@ def logic_words():
 
 
 def interface(name, root, below, library):
-    words = [RATTLE, "interface", "--crate-name", name, "--output", OUT / f"{name}.rti",
-             "--codegen-output", OUT / f"{name}.rtc"]
+    words = [RATTLE, "interface", "--crate-name", name, "--output", fresh(OUT / f"{name}.rti"),
+             "--codegen-output", fresh(OUT / f"{name}.rtc")]
     if library:
         words += ["--library-crates", ",".join([*below, name])]
     for it in below:
@@ -169,6 +229,13 @@ def all_below(name):
     return [it for it in LIBRARY_CRATES if it in found]
 
 
+def all_ours_below(name):
+    """The crates of ours that this one uses, transitively, in dependency order."""
+    direct = OURS[name][0]
+    found = {it for near in direct for it in [near, *all_ours_below(near)]}
+    return [it for it in OURS if it in found]
+
+
 def antt_files(option, folder):
     """The files of a crate's specs/ or proofs/."""
     return [word for file in sorted(folder.rglob("*.antt")) for word in [option, f"{file.relative_to(folder)}={file}"]]
@@ -178,7 +245,7 @@ def contracts(name, logic, threads):
     below, depth = LIBRARY_CRATES[name]
     folder = LIBRARY / name
     words = [RATTLE, "contracts", "--crate-name", name, "--library-crates", ",".join([*all_below(name), name]),
-             "--output", OUT / f"{name}.contracts", "--threads", threads, "--checked-logic", OUT / "logic", *logic]
+             "--output", fresh(OUT / f"{name}.contracts"), "--threads", threads, "--checked-logic", OUT / "logic", *logic]
     if depth is not None:
         words += ["--max-type-depth", depth]
     for it in below:
@@ -211,11 +278,13 @@ def in_order(step, jobs):
 
 def setup(args):
     OUT.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(OUT / "logic", ignore_errors=True)
     (OUT / "logic").mkdir(exist_ok=True)
     logic = logic_words()
     run([RATTLE, "logic", "--crate-name", "logic", "--output", OUT / "logic", "--threads", args.jobs, *logic])
-    in_order(lambda name: interface(name, LIBRARY / name / "src" / "lib.rt", LIBRARY_CRATES[name][0], True), len(LIBRARY_CRATES))
-    in_order(lambda name: contracts(name, logic, max(1, args.jobs // 2)), len(LIBRARY_CRATES))
+    in_order(lambda name: interface(name, LIBRARY / name / "src" / "lib.rt", LIBRARY_CRATES[name][0], True), min(args.jobs, len(LIBRARY_CRATES)))
+    workers = max(1, min(args.jobs, 2))
+    in_order(lambda name: contracts(name, logic, max(1, args.jobs // workers)), workers)
 
 
 def fresh(output):
@@ -235,8 +304,12 @@ def typing(name, theorem, below, logic, options, threads):
 
 
 def library(args):
+    if args.name and args.name not in LIBRARY_CRATES:
+        sys.exit(f"unknown library crate `{args.name}`; choose one of: {', '.join(LIBRARY_CRATES)}")
     logic = logic_words()
-    threads = max(1, args.jobs // 2)
+    names = [args.name] if args.name else sorted(LIBRARY_CRATES, key=lambda it: it not in ("core", "std"))
+    workers = 1 if len(names) == 1 else min(2, max(1, args.jobs))
+    threads = max(1, args.jobs // workers)
 
     def one(name):
         direct, depth = LIBRARY_CRATES[name]
@@ -256,8 +329,7 @@ def library(args):
         run([*words, "--untracked", folder / "src" / "lib.rt"])
         typing(name, theorem, all_below(name), logic, ["--sliced"], threads)
 
-    names = [args.name] if args.name else sorted(LIBRARY_CRATES, key=lambda it: it not in ("core", "std"))
-    with ThreadPoolExecutor(2) as pool:
+    with ThreadPoolExecutor(workers) as pool:
         list(pool.map(one, names))
 
 
@@ -287,10 +359,15 @@ def prove(args):
     crates, only = PROVED, args.name
     if only in PROVED:
         crates, only = [only], None
+    elif only and not is_trial:
+        sys.exit(f"unknown crate `{only}`; choose one of: {', '.join(PROVED)} (use `trial {only}` to filter functions)")
+    built_contracts = set()
     for name in crates:
         folder = HERE / "crates" / name
-        for it in OURS[name][0]:
-            own_contracts(it, logic, args.jobs)
+        for it in all_ours_below(name):
+            if it not in built_contracts:
+                own_contracts(it, logic, args.jobs)
+                built_contracts.add(it)
         theorem = OUT / f"{name}.trial" if is_trial else fresh(OUT / f"{name}.theorem")
         words = [RATTLE, "theorem", "--crate-name", name, "--output", theorem, *proof_words(name, logic, args.jobs)]
         if is_trial:

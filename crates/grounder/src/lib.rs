@@ -57,14 +57,14 @@ pub struct Ground {
     pub costs: Vec<Option<(i64, i64)>>,
 }
 
-struct Atom {
+pub(crate) struct Atom {
     pred: u32,
     /// Where its arguments are in the table of its predicate, or the place of a theory's atom, or that of what a hidden
     /// atom stands for.
     row: u32,
     /// Some rule may derive it.
-    is_possible: bool,
-    is_fact: bool,
+    pub(crate) is_possible: bool,
+    pub(crate) is_fact: bool,
     /// It was there before the program parts that are grounded now.
     is_old: bool,
     /// It is there without a rule.
@@ -134,7 +134,7 @@ pub struct Grounder {
     written: Vec<(usize, totals::Body)>,
     /// Some aggregate needed atoms for `not` of its items, which no proof covers.
     has_false: bool,
-    sum_ids: HashMap<totals::Key, usize>,
+    sum_ids: HashMap<u64, Vec<usize>>,
     /// While this looks which atoms are still possible, those that are.
     kept: Option<HashSet<usize>>,
     /// Where each external atom is in `externals`.
@@ -373,7 +373,11 @@ impl Grounder {
                     _ => return Ok(()),
                 };
                 let id = self.atom(atom.pred, &at);
-                self.add_external(id, value);
+                if is_trying {
+                    self.derive(id);
+                } else {
+                    self.add_external(id, value);
+                }
                 return Ok(());
             }
             Target::Directive(topic, atom, all) => {
@@ -459,7 +463,10 @@ impl Grounder {
         self.sums.truncate(sums);
         self.extremes.truncate(extremes);
         self.wishes.truncate(wishes);
-        self.sum_ids.retain(|_, it| *it < sums);
+        self.sum_ids.retain(|_, list| {
+            list.retain(|it| *it < sums);
+            !list.is_empty()
+        });
         Ok(())
     }
 
@@ -510,13 +517,18 @@ impl Grounder {
 
     /// Writes a component's rules whose aggregates had to wait. If this shows that some atoms are true in every answer, and
     /// others impossible for that, then it starts again, so that no sum has a condition on one of those.
-    fn write_waiting(&mut self, preds: &[usize], start: (usize, usize), waiting: &[(&Compiled, &Vec<Mode>)]) -> Result<(), String> {
-        self.prune(preds, start, waiting)?;
+    fn write_waiting(&mut self, preds: &[usize], start: (usize, usize), waiting: &[(usize, &Compiled, &Vec<Mode>)]) -> Result<(), String> {
+        let try_list: Vec<(&Compiled, &Vec<Mode>)> = waiting.iter().map(|(_, r, m)| (*r, *m)).collect();
+        self.prune(preds, start, &try_list)?;
         loop {
             let (rules, atoms, eithers, asked) = (self.rules.len(), self.atoms.len(), self.eithers.len(), self.asked.len());
             let (sums, extremes, wishes) = (self.sums.len(), self.extremes.len(), self.wishes.len());
             let (theory, kinds) = (self.theory.atoms.len(), self.kinds.len());
-            for (rule, modes) in waiting.iter() {
+            let saved_externals = self.externals.clone();
+            let saved_external_at = self.external_at.clone();
+            let saved_stated = self.stated.clone();
+            for (idx, rule, modes) in waiting.iter() {
+                self.current = *idx;
                 self.run(rule, &[], modes)?;
             }
             if !self.prune(preds, start, &[])? {
@@ -537,7 +549,18 @@ impl Grounder {
             self.extremes.truncate(extremes);
             self.wishes.truncate(wishes);
             self.asked.truncate(asked);
-            self.sum_ids.retain(|_, it| *it < sums);
+            self.sum_ids.retain(|_, list| {
+                list.retain(|it| *it < sums);
+                !list.is_empty()
+            });
+            for &(id, _) in self.externals[saved_externals.len()..].iter() {
+                if id < self.atoms.len() {
+                    self.atoms[id].is_external = false;
+                }
+            }
+            self.externals = saved_externals;
+            self.external_at = saved_external_at;
+            self.stated = saved_stated;
         }
     }
 
@@ -590,7 +613,7 @@ impl Grounder {
         for phase in phases.iter() {
             let mut next = Vec::new();
             for it in found.chunks(count.max(1)) {
-                let mut join = Join::new(&self.tables, &mut self.values, it.to_vec());
+                let mut join = Join::new(&self.tables, &self.atoms, &mut self.values, it.to_vec());
                 join.run(&phase.plan.steps);
                 next.append(&mut join.found);
             }
@@ -1136,10 +1159,12 @@ impl Grounder {
                         });
                     }
                     let rule = &compiled[*r];
+                    self.current = *r;
                     self.run(rule, &parts, &vec![Mode::Plain; rule.totals.len()])?;
                 }
             }
             for (r, modes) in waiting.iter() {
+                self.current = *r;
                 self.attempt(&compiled[*r], modes)?;
             }
         }
@@ -1149,7 +1174,7 @@ impl Grounder {
         if !waiting.is_empty() {
             let mut rules = Vec::new();
             for (r, modes) in waiting.iter() {
-                rules.push((&compiled[*r], modes));
+                rules.push((*r, &compiled[*r], modes));
             }
             return self.write_waiting(preds, start, &rules);
         }

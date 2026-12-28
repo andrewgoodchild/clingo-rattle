@@ -290,68 +290,94 @@ impl Values {
     }
 
     /// Clingo's order: numbers, constants, strings, then functions by arity, name and arguments. Among constants and
-    /// among functions, those with a sign come last.
+    /// among functions, those with a sign come last. Iterative so deeply nested terms never overflow the stack.
     pub fn compare(&self, a: u32, b: u32) -> Ordering {
         if a == b {
             return Ordering::Equal;
         }
-        let (a, b) = (self.get(a), self.get(b));
-        match (a, b) {
-            (Value::Num(a), Value::Num(b)) => a.cmp(&b),
-            (Value::Sym(a), Value::Sym(b)) => {
-                self.is_negated(a).cmp(&self.is_negated(b)).then(self.compare_names(a, b))
+        let mut stack = vec![(a, b)];
+        while let Some((a, b)) = stack.pop() {
+            if a == b {
+                continue;
             }
-            (Value::Str(a), Value::Str(b)) => self.compare_names(a, b),
-            (Value::Fun(f, xs), Value::Fun(g, ys)) => {
-                if f != g && self.is_negated(f) != self.is_negated(g) {
-                    return self.is_negated(f).cmp(&self.is_negated(g));
+            let (va, vb) = (self.get(a), self.get(b));
+            let order = match (va, vb) {
+                (Value::Num(a), Value::Num(b)) => a.cmp(&b),
+                (Value::Sym(a), Value::Sym(b)) => {
+                    self.is_negated(a).cmp(&self.is_negated(b)).then(self.compare_names(a, b))
                 }
-                if xs.len() != ys.len() {
-                    return xs.len().cmp(&ys.len());
-                }
-                if f != g {
-                    return self.compare_names(f, g);
-                }
-                for i in 0..xs.len() {
-                    let order = self.compare(xs[i], ys[i]);
-                    if order != Ordering::Equal {
-                        return order;
+                (Value::Str(a), Value::Str(b)) => self.compare_names(a, b),
+                (Value::Fun(f, xs), Value::Fun(g, ys)) => {
+                    if f != g && self.is_negated(f) != self.is_negated(g) {
+                        self.is_negated(f).cmp(&self.is_negated(g))
+                    } else if xs.len() != ys.len() {
+                        xs.len().cmp(&ys.len())
+                    } else if f != g {
+                        self.compare_names(f, g)
+                    } else {
+                        for i in (0..xs.len()).rev() {
+                            if xs[i] != ys[i] {
+                                stack.push((xs[i], ys[i]));
+                            }
+                        }
+                        Ordering::Equal
                     }
                 }
-                Ordering::Equal
+                _ => kind(&va).cmp(&kind(&vb)),
+            };
+            if order != Ordering::Equal {
+                return order;
             }
-            _ => kind(&a).cmp(&kind(&b)),
         }
+        Ordering::Equal
     }
 
     pub fn show(&self, id: u32, out: &mut String) {
-        match self.get(id) {
-            Value::Inf => out.push_str("#inf"),
-            Value::Sup => out.push_str("#sup"),
-            Value::Num(it) => out.push_str(&it.to_string()),
-            Value::Sym(it) => {
-                let name = &self.names[it as usize];
-                out.push_str(name);
-                if name.is_empty() || name == "-" {
-                    out.push_str("()");
-                }
-            }
-            Value::Str(it) => {
-                out.push('"');
-                for c in self.names[it as usize].chars() {
-                    match c {
-                        '\n' => out.push_str("\\n"),
-                        '\\' => out.push_str("\\\\"),
-                        '"' => out.push_str("\\\""),
-                        _ => out.push(c),
+        enum Part {
+            Val(u32),
+            Text(&'static str),
+        }
+        let mut stack = vec![Part::Val(id)];
+        while let Some(part) = stack.pop() {
+            match part {
+                Part::Text(text) => out.push_str(text),
+                Part::Val(id) => match self.get(id) {
+                    Value::Inf => out.push_str("#inf"),
+                    Value::Sup => out.push_str("#sup"),
+                    Value::Num(it) => out.push_str(&it.to_string()),
+                    Value::Sym(it) => {
+                        let name = &self.names[it as usize];
+                        out.push_str(name);
+                        if name.is_empty() || name == "-" {
+                            out.push_str("()");
+                        }
                     }
-                }
-                out.push('"');
-            }
-            Value::Fun(name, arguments) => {
-                let name = &self.names[name as usize];
-                out.push_str(name);
-                self.show_all(arguments, name.is_empty() || name == "-", out);
+                    Value::Str(it) => {
+                        out.push('"');
+                        for c in self.names[it as usize].chars() {
+                            match c {
+                                '\n' => out.push_str("\\n"),
+                                '\\' => out.push_str("\\\\"),
+                                '"' => out.push_str("\\\""),
+                                _ => out.push(c),
+                            }
+                        }
+                        out.push('"');
+                    }
+                    Value::Fun(name, arguments) => {
+                        let name = &self.names[name as usize];
+                        let is_tuple = name.is_empty() || name == "-";
+                        out.push_str(name);
+                        out.push('(');
+                        stack.push(Part::Text(if is_tuple && arguments.len() == 1 { ",)" } else { ")" }));
+                        for i in (0..arguments.len()).rev() {
+                            stack.push(Part::Val(arguments[i]));
+                            if i > 0 {
+                                stack.push(Part::Text(","));
+                            }
+                        }
+                    }
+                },
             }
         }
     }

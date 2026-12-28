@@ -145,6 +145,9 @@ impl Helped {
         let mut view = Helped::view(solver, &mut self.watches);
         view.is_init = true;
         self.helper.init(&mut view);
+        if view.conflict.is_some() {
+            view.solver.is_closed = true;
+        }
         let (costs, linear) = (std::mem::take(&mut view.costs), std::mem::take(&mut view.linear));
         self.seen = 0;
         (costs, linear)
@@ -357,7 +360,7 @@ impl Helper for Linear {
 
     fn propagate(&mut self, view: &mut View, _changes: &[Lit]) {
         // What is true for sure, and what may be.
-        let (mut low, mut high) = (0, 0);
+        let (mut low, mut high) = (0i64, 0i64);
         for (lit, weight) in self.items.iter() {
             match view.solver.value(*lit) {
                 Value::True => {
@@ -368,10 +371,18 @@ impl Helper for Linear {
                 Value::False => {}
             }
         }
-        let trues: Vec<Lit> = self.items.iter().filter(|it| view.solver.value(it.0) == Value::True).map(|it| negate(it.0)).collect();
-        let falses: Vec<Lit> = self.items.iter().filter(|it| view.solver.value(it.0) == Value::False).map(|it| it.0).collect();
         let value = view.solver.value(self.lit);
+        let need_trues = (self.is_right && low >= self.bound && value != Value::True)
+            || (self.is_right && value == Value::False);
+        let need_falses = (self.is_left && high < self.bound && value != Value::False)
+            || (self.is_left && value == Value::True);
+        if !need_trues && !need_falses {
+            return;
+        }
+        let mut trues = Vec::new();
+        let mut falses = Vec::new();
         if self.is_right && low >= self.bound && value != Value::True {
+            trues = self.items.iter().filter(|it| view.solver.value(it.0) == Value::True).map(|it| negate(it.0)).collect();
             let mut clause = trues.clone();
             clause.push(self.lit);
             if !view.add_clause(&clause, false) {
@@ -379,6 +390,7 @@ impl Helper for Linear {
             }
         }
         if self.is_left && high < self.bound && value != Value::False {
+            falses = self.items.iter().filter(|it| view.solver.value(it.0) == Value::False).map(|it| it.0).collect();
             let mut clause = falses.clone();
             clause.push(negate(self.lit));
             if !view.add_clause(&clause, false) {
@@ -392,10 +404,16 @@ impl Helper for Linear {
                 continue;
             }
             let clause = if self.is_right && value == Value::False && low + weight >= self.bound {
+                if trues.is_empty() {
+                    trues = self.items.iter().filter(|it| view.solver.value(it.0) == Value::True).map(|it| negate(it.0)).collect();
+                }
                 let mut clause = trues.clone();
                 clause.extend([self.lit, negate(lit)]);
                 clause
             } else if self.is_left && value == Value::True && high - weight < self.bound {
+                if falses.is_empty() {
+                    falses = self.items.iter().filter(|it| view.solver.value(it.0) == Value::False).map(|it| it.0).collect();
+                }
                 let mut clause = falses.clone();
                 clause.extend([negate(self.lit), lit]);
                 clause
@@ -439,8 +457,8 @@ pub struct Hint {
     pub when: Vec<Lit>,
 }
 
-/// The literal to decide on by these hints, or `None` if they say nothing about an open atom.
-pub fn choose(hints: &[Hint], solver: &Solver) -> Option<Lit> {
+/// The literal to decide on by these hints, with its `(level, score)`, or `None` if no active hint applies.
+pub fn choose(hints: &[Hint], solver: &Solver) -> Option<(i64, f64, Lit)> {
     // For each atom with hints: its level, sign and factor, each with the priority that it is from.
     let mut found: Vec<(usize, [(i64, i64); 4])> = Vec::new();
     for it in hints.iter() {
@@ -481,7 +499,7 @@ pub fn choose(hints: &[Hint], solver: &Solver) -> Option<Lit> {
             best = Some((level.0, score, 2 * *atom + !is_true as usize));
         }
     }
-    best.map(|it| it.2)
+    best
 }
 
 /// The sign that hints give an atom, if any.
@@ -504,12 +522,19 @@ pub fn sign(hints: &[Hint], solver: &Solver, atom: usize) -> Option<bool> {
     out.map(|it| it.1)
 }
 
-/// Whether an atom is to be decided only after all others.
+/// Whether an atom is to be decided only after all others (highest-priority active level hint is negative).
 pub fn is_last(hints: &[Hint], solver: &Solver, atom: usize) -> bool {
-    hints.iter().any(|it| {
-        it.atom == atom
-            && it.bias < 0
-            && matches!(it.modifier, Modifier::Level | Modifier::True | Modifier::False)
-            && it.when.iter().all(|it| solver.value(*it) == Value::True)
-    })
+    let mut best: Option<(i64, i64)> = None;
+    for it in hints.iter() {
+        if it.atom != atom
+            || !matches!(it.modifier, Modifier::Level | Modifier::True | Modifier::False)
+            || !it.when.iter().all(|it| solver.value(*it) == Value::True)
+        {
+            continue;
+        }
+        if best.is_none_or(|last| it.priority >= last.0) {
+            best = Some((it.priority, it.bias));
+        }
+    }
+    best.is_some_and(|(_, bias)| bias < 0)
 }

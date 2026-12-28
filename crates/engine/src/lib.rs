@@ -465,7 +465,7 @@ impl Control {
     /// Reads a part of a program from this text.
     pub fn add(&mut self, name: &str, parameters: &[String], source: &str) -> Result<(), String> {
         let part = text::Block { name: name.to_string(), parameters: parameters.to_vec() };
-        if source.starts_with("asp ") {
+        if is_aspif_header(source) {
             return self.read_aspif(source, "<block>");
         }
         self.program.file = "<block>".to_string();
@@ -817,6 +817,13 @@ impl Control {
 }
 
 /// Runs a program that includes `<incmode>`: `base` and `check(0)`, then `step(t)` and `check(t)` for each `t` from 1.
+/// Whether `source` starts with an ASPIF header (`asp <digits> ...`) rather than an ASP predicate named `asp`.
+pub(crate) fn is_aspif_header(source: &str) -> bool {
+    source
+        .strip_prefix("asp ")
+        .is_some_and(|rest| rest.trim_start_matches(' ').starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// The constants `imin`, `imax` and `istop` say when it ends. `query(t)` holds only in the last step.
 pub fn incremental<T>(it: &mut T, control: impl Fn(&mut T) -> &mut Control, mut solve: impl FnMut(&mut T) -> Result<Outcome, String>) -> Result<(), String> {
     use grounder::values::Value;
@@ -834,10 +841,14 @@ pub fn incremental<T>(it: &mut T, control: impl Fn(&mut T) -> &mut Control, mut 
     let mut step = 0;
     let mut last = Outcome::default();
     loop {
+        if step > 0 && last.is_interrupted {
+            return Ok(());
+        }
         let is_reached = match goal.trim_matches('"') {
             "SAT" => last.is_sat,
             "UNSAT" => !last.is_sat && last.is_exhausted,
-            _ => !last.is_sat && !last.is_exhausted,
+            "UNKNOWN" => !last.is_sat && !last.is_exhausted,
+            _ => false,
         };
         if most.is_some_and(|it| step >= it) || step > 0 && step >= least && is_reached {
             return Ok(());
@@ -883,6 +894,17 @@ pub fn definition(text: &str) -> Result<text::Constant, String> {
     program.file = format!("<{text}>");
     let whole = if text.contains('=') { format!("#const {text}.") } else { format!("#const {text}=1.") };
     text::parse(&whole, &mut program)?;
+    if program.constants.len() != 1
+        || !program.rules.is_empty()
+        || !program.includes.is_empty()
+        || !program.theories.is_empty()
+        || !program.scripts.is_empty()
+        || !program.defined.is_empty()
+        || program.shown.is_some()
+        || program.projected.is_some()
+    {
+        return Err(format!("`{text}` isn't a definition"));
+    }
     let it = program.constants.pop().ok_or_else(|| format!("`{text}` isn't a definition"))?;
     Ok(text::Constant { is_default: false, ..it })
 }

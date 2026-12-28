@@ -1,5 +1,6 @@
 //! Finds the bindings of a rule's variables that meet its conditions.
 
+use crate::Atom;
 use crate::compile::{Cond, Expr, Pattern, Spot};
 use crate::values::{Value, Values};
 use std::cmp::Ordering;
@@ -167,6 +168,12 @@ pub enum Step {
     /// Matches the first with the value of the second.
     Assign(Expr, Expr),
     Range(Expr, Expr, Expr),
+    /// Fast O(1) check that an already-bound expression is a number in `low..=high`.
+    InRange(Expr, Expr, Expr),
+    /// Pushed-down negative literal check: fails if the atom is already a fact.
+    NotFact(Pattern),
+    /// Pushed-down `not not` check for a settled predicate: fails if the atom cannot be possible.
+    NotAbsent(Pattern),
     Call(Expr, String, Vec<Expr>, Place),
 }
 
@@ -277,6 +284,14 @@ pub fn plan(conds: &[Cond], parts: &[Part], bound: &mut [bool], tables: &mut [Ta
     plan_left(conds, &mut left, parts, bound, tables, values)
 }
 
+fn is_pure_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Const(_) | Expr::Var(_) => true,
+        Expr::Fun(_, all) => all.iter().all(is_pure_expr),
+        _ => false,
+    }
+}
+
 /// As `plan` does, for the conditions at the places in `left`. It leaves there those that need another variable.
 pub fn plan_left(
     conds: &[Cond],
@@ -300,7 +315,9 @@ pub fn plan_left(
         part_of.push(part);
     }
     left.retain(|it| match &conds[*it] {
-        Cond::Neg(_, _) => false,
+        Cond::Neg(nots, atom) => {
+            (*nots == 1 || tables[atom.pred].settled) && atom.args.iter().all(is_pure_expr)
+        }
         _ => true,
     });
 
@@ -341,7 +358,21 @@ pub fn plan_left(
                 }
                 Cond::Range(a, low, high) => {
                     if is_bound(low, bound) && is_bound(high, bound) && is_bound(a, bound) {
-                        steps.push(Step::Range(a.clone(), low.clone(), high.clone()));
+                        steps.push(Step::InRange(a.clone(), low.clone(), high.clone()));
+                    } else {
+                        found = false;
+                    }
+                }
+                Cond::Neg(1, atom) => {
+                    if atom.args.iter().all(|it| is_bound(it, bound)) {
+                        steps.push(Step::NotFact(atom.clone()));
+                    } else {
+                        found = false;
+                    }
+                }
+                Cond::Neg(_, atom) => {
+                    if tables[atom.pred].settled && atom.args.iter().all(|it| is_bound(it, bound)) {
+                        steps.push(Step::NotAbsent(atom.clone()));
                     } else {
                         found = false;
                     }
@@ -385,13 +416,20 @@ pub fn plan_left(
                     if !is_bound(low, bound) || !is_bound(high, bound) || !can_match(a, bound) {
                         continue;
                     }
-                    16
+                    match (low, high) {
+                        (Expr::Const(lo), Expr::Const(hi)) => match (values.number(*lo), values.number(*hi)) {
+                            (Some(lo), Some(hi)) if hi >= lo => hi.saturating_sub(lo).saturating_add(1).min(usize::MAX as i64) as usize,
+                            (Some(_), Some(_)) => 0,
+                            _ => 1024,
+                        },
+                        _ => 1024,
+                    }
                 }
                 Cond::Call(a, _, args, _) => {
                     if !args.iter().all(|it| is_bound(it, bound)) || !can_match(a, bound) {
                         continue;
                     }
-                    16
+                    64
                 }
                 _ => continue,
             };
@@ -494,12 +532,12 @@ fn power(base: i64, exponent: i64) -> Option<i64> {
             _ => Some(0),
         };
     }
-    let (mut result, mut square, mut left) = (1, base, exponent);
+    let (mut result, mut square, mut left) = (1i64, wrap(base), exponent);
     while left > 0 {
         if left % 2 == 1 {
-            result = wrap(result * square);
+            result = wrap(result.wrapping_mul(square));
         }
-        square = wrap(square * square);
+        square = wrap(square.wrapping_mul(square));
         left /= 2;
     }
     Some(result)
@@ -507,20 +545,20 @@ fn power(base: i64, exponent: i64) -> Option<i64> {
 
 fn compute(op: Op, a: i64, b: i64) -> Option<i64> {
     Some(wrap(match op {
-        Op::Add => a + b,
-        Op::Sub => a - b,
-        Op::Mul => a * b,
+        Op::Add => a.wrapping_add(b),
+        Op::Sub => a.wrapping_sub(b),
+        Op::Mul => a.wrapping_mul(b),
         Op::Div => {
             if b == 0 {
                 return None;
             }
-            a / b
+            a.wrapping_div(b)
         }
         Op::Mod => {
             if b == 0 {
                 return None;
             }
-            a % b
+            a.wrapping_rem(b)
         }
         Op::Pow => power(a, b)?,
         Op::And => a & b,
@@ -584,9 +622,9 @@ fn eval_number(expr: &Expr, binding: &[u32], values: &mut Values) -> Option<i64>
             let b = operand(b, at, binding, values)?;
             told(compute(*op, a, b), at, values)
         }
-        Expr::Neg(a, at) => Some(wrap(-operand(a, at, binding, values)?)),
+        Expr::Neg(a, at) => Some(wrap(operand(a, at, binding, values)?.wrapping_neg())),
         Expr::Not(a, at) => Some(!operand(a, at, binding, values)?),
-        Expr::Abs(a, at) => Some(wrap(operand(a, at, binding, values)?.abs())),
+        Expr::Abs(a, at) => Some(wrap(operand(a, at, binding, values)?.wrapping_abs())),
     }
 }
 
@@ -603,6 +641,7 @@ pub fn compares(order: Ordering, rel: Rel) -> bool {
 
 pub struct Join<'a> {
     pub tables: &'a [Table],
+    pub atoms: &'a [Atom],
     pub values: &'a mut Values,
     pub binding: Vec<u32>,
     /// The variables that were bound, in order.
@@ -616,9 +655,10 @@ pub struct Join<'a> {
 }
 
 impl<'a> Join<'a> {
-    pub fn new(tables: &'a [Table], values: &'a mut Values, binding: Vec<u32>) -> Join<'a> {
+    pub fn new(tables: &'a [Table], atoms: &'a [Atom], values: &'a mut Values, binding: Vec<u32>) -> Join<'a> {
         Join {
             tables,
+            atoms,
             values,
             binding,
             trail: Vec::new(),
@@ -699,8 +739,46 @@ impl<'a> Join<'a> {
                             self.run(rest);
                         }
                         self.undo(mark);
+                        if at == high {
+                            break;
+                        }
                         at += 1;
                     }
+                }
+            }
+            Step::InRange(expr, low, high) => {
+                if let (Some(val), Some(low), Some(high)) = (
+                    eval_number(expr, &self.binding, self.values),
+                    eval_number(low, &self.binding, self.values),
+                    eval_number(high, &self.binding, self.values),
+                ) {
+                    if low <= val && val <= high {
+                        self.run(rest);
+                    }
+                }
+            }
+            Step::NotFact(atom) => {
+                let mut args = Vec::with_capacity(atom.args.len());
+                for it in atom.args.iter() {
+                    match eval(it, &self.binding, self.values) {
+                        Some(v) => args.push(v),
+                        None => return,
+                    }
+                }
+                if !self.tables[atom.pred].find(&args).is_some_and(|id| self.atoms[id].is_fact) {
+                    self.run(rest);
+                }
+            }
+            Step::NotAbsent(atom) => {
+                let mut args = Vec::with_capacity(atom.args.len());
+                for it in atom.args.iter() {
+                    match eval(it, &self.binding, self.values) {
+                        Some(v) => args.push(v),
+                        None => return,
+                    }
+                }
+                if self.tables[atom.pred].find(&args).is_some_and(|id| self.atoms[id].is_possible) {
+                    self.run(rest);
                 }
             }
             Step::Call(pattern, name, args, at) => {

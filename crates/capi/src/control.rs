@@ -59,7 +59,7 @@ pub struct Ctl {
     pub numbers: Numbers,
     /// The time that grounding took since the last solve call.
     pub grounding: f64,
-    pub whole_stats: Option<Box<Stats>>,
+    pub whole_stats: Vec<Box<Stats>>,
     /// The program part that trees are added to.
     pub part: (String, Vec<String>),
 }
@@ -243,7 +243,7 @@ impl Ctl {
             blocked: Vec::new(),
             numbers: Numbers::default(),
             grounding: 0.0,
-            whole_stats: None,
+            whole_stats: Vec::new(),
             part: ("base".to_string(), Vec::new()),
         }
     }
@@ -495,7 +495,13 @@ pub unsafe extern "C" fn clingo_control_new(args: *const *const u8, size: usize,
 #[inline(never)]
 pub unsafe extern "C" fn clingo_control_free(it: *mut Ctl) {
     if !it.is_null() {
-        unsafe { drop(Box::from_raw(it)) }
+        unsafe {
+            let handle = (*it).handle;
+            if !handle.is_null() {
+                crate::solve::clingo_solve_handle_close(handle);
+            }
+            drop(Box::from_raw(it));
+        }
     }
 }
 

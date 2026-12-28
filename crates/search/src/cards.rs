@@ -148,7 +148,10 @@ impl Cards {
                 break;
             }
             if solver.value(*it) == Value::True && solver.place(*it) < length {
-                clause.push(negate(*it));
+                let neg = negate(*it);
+                if neg != negate(card.guard) {
+                    clause.push(neg);
+                }
                 left -= 1;
             }
         }

@@ -443,7 +443,12 @@ impl Options {
                     match (it, names.iter().position(|it| *it == name && !name.is_empty())) {
                         ("none", _) => self.silent = vec![0, 2, 3, 4, 5, 6],
                         ("all", _) => self.silent.clear(),
-                        (_, Some(code)) if is_off => self.silent.push(code as i32),
+                        (_, Some(code)) if is_off => {
+                            let code = code as i32;
+                            if !self.silent.contains(&code) {
+                                self.silent.push(code);
+                            }
+                        }
                         (_, Some(code)) => self.silent.retain(|it| *it != code as i32),
                         _ => return Err(None),
                     }

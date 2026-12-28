@@ -5,6 +5,7 @@
 //! a reason. If answers have costs, then these clauses hold in every answer that is cheap enough. The rest is an LRAT proof that these clauses contradict each other. It has only the clauses that this needs.
 
 use crate::solver::{Lit, NONE};
+use std::fmt::Write as _;
 
 #[derive(Clone)]
 pub enum Why {
@@ -247,29 +248,29 @@ impl Log {
             if let Why::Loop(group) = &step.why {
                 clauses.push_str(" 0");
                 for atom in group.iter() {
-                    clauses.push_str(&format!(" {}", atoms.of(*atom)));
+                    let _ = write!(clauses, " {}", atoms.of(*atom));
                 }
             }
             if let Why::Item(sum, at) | Why::Next(sum, at) = &step.why {
-                clauses.push_str(&format!(" 0 {} {at}", sums.of(*sum)));
+                let _ = write!(clauses, " 0 {} {at}", sums.of(*sum));
             }
             if let Why::Cost(version) = &step.why {
-                clauses.push_str(&format!(" 0 {}", versions.of(*version)));
+                let _ = write!(clauses, " 0 {}", versions.of(*version));
             }
             if let Why::Answer(which) = &step.why {
-                clauses.push_str(&format!(" 0 {}", *which + 1));
+                let _ = write!(clauses, " 0 {}", *which + 1);
             }
             clauses.push('\n');
         }
-        let mut lrat = String::new();
+        let mut lrat = String::with_capacity(rest.len() * 24);
         for i in rest.iter() {
             let step = &self.steps[*i];
-            lrat.push_str(&format!("{}", place[*i]));
+            let _ = write!(lrat, "{}", place[*i]);
             vars.lits(&step.lits, &mut lrat);
             lrat.push_str(" 0");
             if let Why::Follows(from) = &step.why {
                 for it in from.iter() {
-                    lrat.push_str(&format!(" {}", place[*it]));
+                    let _ = write!(lrat, " {}", place[*it]);
                 }
             }
             lrat.push_str(" 0\n");
@@ -279,9 +280,9 @@ impl Log {
         for version in versions.all.iter() {
             costs.push('v');
             for step in self.versions[*version].iter() {
-                costs.push_str(&format!(" {} {} {}", step.level + 1, groups.of(step.group), step.weight));
+                let _ = write!(costs, " {} {} {}", step.level + 1, groups.of(step.group), step.weight);
                 for var in step.outputs.iter() {
-                    costs.push_str(&format!(" {}", vars.of(*var)));
+                    let _ = write!(costs, " {}", vars.of(*var));
                 }
                 costs.push_str(" 0");
             }
@@ -290,19 +291,23 @@ impl Log {
         let mut variables = String::new();
         for var in vars.all.iter() {
             match &meanings[*var] {
-                Meaning::Atom(atom) => variables.push_str(&format!("a {}\n", atoms.of(*atom))),
+                Meaning::Atom(atom) => {
+                    let _ = writeln!(variables, "a {}", atoms.of(*atom));
+                }
                 Meaning::All(all) => {
                     variables.push('b');
                     for (atom, is_true) in all.iter() {
-                        variables.push_str(&format!(" {}{}", if *is_true { "" } else { "-" }, atoms.of(*atom)));
+                        let _ = write!(variables, " {}{}", if *is_true { "" } else { "-" }, atoms.of(*atom));
                     }
                     variables.push('\n');
                 }
                 Meaning::Never => variables.push_str("n\n"),
                 Meaning::Count(list, of, least) => {
-                    variables.push_str(&format!("c {} {of} {least}\n", used_lists.of(*list)));
+                    let _ = writeln!(variables, "c {} {of} {least}", used_lists.of(*list));
                 }
-                Meaning::Tally(group, least) => variables.push_str(&format!("u {} {least}\n", groups.of(*group))),
+                Meaning::Tally(group, least) => {
+                    let _ = writeln!(variables, "u {} {least}", groups.of(*group));
+                }
             }
         }
         let mut grouped = String::new();
@@ -315,7 +320,7 @@ impl Log {
         for list in used_lists.all.iter() {
             counted.push('s');
             for atom in lists[*list].iter() {
-                counted.push_str(&format!(" {}", atoms.of(*atom)));
+                let _ = write!(counted, " {}", atoms.of(*atom));
             }
             counted.push('\n');
         }
@@ -327,7 +332,7 @@ impl Log {
                 answers.push('t');
                 for lit in step.lits.iter() {
                     if *lit % 2 == 1 {
-                        answers.push_str(&format!(" {}", atoms.of(*lit / 2)));
+                        let _ = write!(answers, " {}", atoms.of(*lit / 2));
                     }
                 }
                 answers.push('\n');
@@ -338,7 +343,7 @@ impl Log {
             count = 1;
             answers.push('t');
             for atom in best.iter() {
-                answers.push_str(&format!(" {}", atoms.of(*atom)));
+                let _ = write!(answers, " {}", atoms.of(*atom));
             }
             answers.push('\n');
         }
@@ -346,23 +351,33 @@ impl Log {
         let mut table = String::new();
         for atom in atoms.all.iter() {
             match names.hidden.of(*atom) {
-                Hidden::No if names.costs.binary_search_by_key(atom, |it| it.0).is_ok() => table.push_str(&format!(":~.{}\n", names.atoms[*atom])),
-                Hidden::No => table.push_str(&format!("{}.\n", names.atoms[*atom])),
-                Hidden::Item(sum, at) => table.push_str(&format!("#item {} {at}\n", sums.of(sum))),
-                Hidden::Sum(sum, count, least) => table.push_str(&format!("#sum {} {count} {least}\n", sums.of(sum))),
+                Hidden::No if names.costs.binary_search_by_key(atom, |it| it.0).is_ok() => {
+                    let _ = writeln!(table, ":~.{}", names.atoms[*atom]);
+                }
+                Hidden::No => {
+                    let _ = writeln!(table, "{}.", names.atoms[*atom]);
+                }
+                Hidden::Item(sum, at) => {
+                    let _ = writeln!(table, "#item {} {at}", sums.of(sum));
+                }
+                Hidden::Sum(sum, count, least) => {
+                    let _ = writeln!(table, "#sum {} {count} {least}", sums.of(sum));
+                }
             }
         }
-        let mut out = match goal {
+        let mut out = String::with_capacity(
+            table.len() + answers.len() + counted.len() + grouped.len() + variables.len() + costs.len() + clauses.len() + lrat.len() + 256,
+        );
+        out.push_str(match goal {
             Goal::All | Goal::Optimum(None) => "goal all\n",
             Goal::Optimum(Some(_)) => "goal optimum\n",
             Goal::Optima => "goal optima\n",
-        }
-        .to_string();
-        out.push_str(&format!("sums {}\n", sums.all.len()));
+        });
+        let _ = writeln!(out, "sums {}", sums.all.len());
         for sum in sums.all.iter() {
-            out.push_str(&format!(":- 0<={}.\n", names.sums[*sum]));
+            let _ = writeln!(out, ":- 0<={}.", names.sums[*sum]);
         }
-        out.push_str(&format!("atoms {}\n", atoms.all.len()));
+        let _ = writeln!(out, "atoms {}", atoms.all.len());
         out.push_str(&table);
         for (name, count, text) in [
             ("answers", count, &answers),
@@ -372,7 +387,7 @@ impl Log {
             ("costs", versions.all.len(), &costs),
             ("clauses", first.len(), &clauses),
         ] {
-            out.push_str(&format!("{name} {count}\n"));
+            let _ = writeln!(out, "{name} {count}");
             out.push_str(text);
         }
         out.push_str("proof\n");
@@ -435,8 +450,7 @@ impl Numbers {
 
     fn lits(&mut self, lits: &[Lit], out: &mut String) {
         for lit in lits.iter() {
-            out.push_str(if *lit % 2 == 0 { " " } else { " -" });
-            out.push_str(&format!("{}", self.of(*lit / 2)));
+            let _ = write!(out, "{}{}", if *lit % 2 == 0 { " " } else { " -" }, self.of(*lit / 2));
         }
     }
 }

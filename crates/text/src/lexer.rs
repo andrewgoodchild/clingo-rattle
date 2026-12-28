@@ -65,7 +65,7 @@ pub fn number(bytes: &[u8], at: &mut usize, line: usize) -> Result<i64, String> 
             None => break,
         };
         value = value * radix as i64 + digit;
-        if value > i32::MAX as i64 {
+        if value > -(i32::MIN as i64) {
             return Err(format!("line {line}: this number doesn't fit in 32 bits"));
         }
         *at += 1;
@@ -132,7 +132,7 @@ fn script(bytes: &[u8], at: &mut usize, line: &mut usize) -> Result<Token, Strin
     }
     *at += 1;
     let start = *at;
-    while !bytes[*at..].starts_with(b"#end") {
+    while !(bytes[*at..].starts_with(b"#end") && !bytes.get(*at + 4).is_some_and(|b| is_word(*b))) {
         if *at >= bytes.len() {
             return fail("this script has no `#end`");
         }

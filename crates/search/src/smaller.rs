@@ -103,8 +103,8 @@ fn sure(demands: &[Demand], atoms: usize) -> (Vec<usize>, Vec<bool>) {
     (order, is_sure)
 }
 
-/// Steps which show that no closed proper subset of the model exists, or else one.
-pub fn find(rules: &[Rule], eithers: &[Either], model: &[bool]) -> Result<Vec<Step>, Vec<bool>> {
+/// Steps which show that no closed proper subset of the model exists, or else one, or `None` if interrupted.
+pub fn find(rules: &[Rule], eithers: &[Either], model: &[bool], stop: &dyn Fn() -> bool) -> Option<Result<Vec<Step>, Vec<bool>>> {
     let demands = demands(rules, eithers, model);
     let named: Vec<usize> = (0..model.len()).filter(|it| model[*it]).collect();
     let (order, is_sure) = sure(&demands, model.len());
@@ -117,7 +117,7 @@ pub fn find(rules: &[Rule], eithers: &[Either], model: &[bool]) -> Result<Vec<St
         }
         inferences.push(Inference { from: Source::ByGoal, atom: last, is_head: false });
         let clause = Clause { body: Vec::new(), heads: Vec::new() };
-        return Ok(vec![Step { clause, inferences, clash: last }]);
+        return Some(Ok(vec![Step { clause, inferences, clash: last }]));
     }
 
     let mut var_of = vec![NONE; model.len()];
@@ -149,7 +149,12 @@ pub fn find(rules: &[Rule], eithers: &[Either], model: &[bool]) -> Result<Vec<St
 
     let counters = Counters::none();
     let (mut restarts, mut until_restart) = (0, 100);
+    let mut checks = 0usize;
     while !solver.is_closed {
+        checks += 1;
+        if checks & 255 == 0 && stop() {
+            return None;
+        }
         if let Some(conflict) = solver.propagate() {
             solver.resolve(conflict, &counters);
             until_restart -= 1;
@@ -166,13 +171,13 @@ pub fn find(rules: &[Rule], eithers: &[Either], model: &[bool]) -> Result<Vec<St
             for atom in named.iter() {
                 inside[*atom] = solver.value(2 * var_of[*atom]) == Value::True;
             }
-            return Err(inside);
+            return Some(Err(inside));
         }
     }
-    match &solver.log {
+    Some(match &solver.log {
         Some(log) => Ok(steps(log, &sources, &named)),
         None => Ok(Vec::new()),
-    }
+    })
 }
 
 /// What the log's last clause, which is empty, needs.

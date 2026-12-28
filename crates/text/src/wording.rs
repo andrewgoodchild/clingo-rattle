@@ -70,7 +70,7 @@ fn word(bytes: &[u8]) -> Option<(usize, bool)> {
 fn number(bytes: &[u8]) -> usize {
     let digits = match bytes.get(1) {
         Some(b'x') => count(&bytes[2..], |it| it.is_ascii_hexdigit()),
-        Some(b'o') => count(&bytes[2..], |it| matches!(it, b'1'..=b'7')),
+        Some(b'o') => count(&bytes[2..], |it| matches!(it, b'0'..=b'7')),
         Some(b'b') => count(&bytes[2..], |it| matches!(it, b'0' | b'1')),
         _ => 0,
     };
@@ -195,7 +195,7 @@ impl<'a> Lexer<'a> {
     fn next(&mut self) -> (&'static str, Range) {
         self.begin();
         if self.script == Script::Code {
-            while !self.bytes[self.at..].starts_with(b"#end") {
+            while !(self.bytes[self.at..].starts_with(b"#end") && !self.bytes.get(self.at + 4).is_some_and(|it| is_part(*it))) {
                 match self.bytes.get(self.at) {
                     None => return self.end(true),
                     Some(b'\n') => self.end_line(),

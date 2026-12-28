@@ -46,7 +46,7 @@ impl Grounder {
     fn given(&mut self, parts: &[Part], plans: &[Plan], binding: &[u32]) -> Vec<Given> {
         let mut out = Vec::new();
         for i in 0..parts.len() {
-            let mut join = Join::new(&self.tables, &mut self.values, binding.to_vec());
+            let mut join = Join::new(&self.tables, &self.atoms, &mut self.values, binding.to_vec());
             join.run(&plans[i].steps);
             let found = join.found;
             for local in found.chunks(binding.len().max(1)) {

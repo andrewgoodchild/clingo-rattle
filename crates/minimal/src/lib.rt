@@ -161,29 +161,42 @@ fn atoms_of(model: &[bool]) -> Vec<usize>
     out
 }
 
-/// Adds an atom, if it is in range.
-fn add(set: &mut [bool], atom: usize)
-    ensures { (X : ℕ → Bool) → X atom ≡ true → specs.Within set.old X → specs.Within set.new X }
+/// Whether the array marks this atom with `mark`. Out-of-range atoms are unmarked.
+fn has_mark(set: &[usize], mark: usize, atom: usize) -> bool
+    ensures { result ≡ true → specs.mark_at set.now atom ≡ mark }
+{
+    if atom < set.len() { set[atom] == mark } else { false }
+}
+
+/// Marks an atom with `mark`, if it is in range.
+fn add(set: &mut [usize], mark: usize, atom: usize)
+    ensures {
+        (specs.Below set.old (mark + 1) → specs.Below set.new (mark + 1)) ×
+        ((X : ℕ → Bool) → X atom ≡ true → specs.Marked set.old mark X → specs.Marked set.new mark X)
+    }
 {
     if atom < set.len() {
-        set[atom] = true;
+        set[atom] = mark;
     }
 }
 
-fn add_all(set: &mut [bool], atoms: &[usize])
-    ensures { (X : ℕ → Bool) → specs.all_in X atoms.now ≡ true → specs.Within set.old X → specs.Within set.new X }
+fn add_all(set: &mut [usize], mark: usize, atoms: &[usize])
+    ensures {
+        (specs.Below set.old (mark + 1) → specs.Below set.new (mark + 1)) ×
+        ((X : ℕ → Bool) → specs.all_in X atoms.now ≡ true → specs.Marked set.old mark X → specs.Marked set.new mark X)
+    }
 {
     for &atom in atoms {
-        add(set, atom);
+        add(set, mark, atom);
     }
 }
 
 /// Whether the set has all of these but the one that is skipped.
-fn has_rest(set: &[bool], atoms: &[usize], is_skipping: bool, skipped: usize) -> bool
-    ensures { result ≡ true → (X : ℕ → Bool) → specs.Within set.now X → specs.Rest is_skipping skipped X atoms.now }
+fn has_rest(set: &[usize], mark: usize, atoms: &[usize], is_skipping: bool, skipped: usize) -> bool
+    ensures { result ≡ true → (X : ℕ → Bool) → specs.Marked set.now mark X → specs.Rest is_skipping skipped X atoms.now }
 {
     for &atom in atoms {
-        if !(is_skipping && atom == skipped) && !has(set, atom) {
+        if !(is_skipping && atom == skipped) && !has_mark(set, mark, atom) {
             return false;
         }
     }
@@ -191,11 +204,11 @@ fn has_rest(set: &[bool], atoms: &[usize], is_skipping: bool, skipped: usize) ->
 }
 
 /// Whether none of these can be in the subset, but for the one that is skipped.
-fn lacks_rest(model: &[bool], gone: &[bool], atoms: &[usize], is_skipping: bool, skipped: usize) -> bool
-    ensures { result ≡ true → (X : ℕ → Bool) → specs.Inside X model.now → specs.Outside gone.now X → specs.Rest is_skipping skipped (specs.lacks X) atoms.now }
+fn lacks_rest(model: &[bool], gone: &[usize], mark: usize, atoms: &[usize], is_skipping: bool, skipped: usize) -> bool
+    ensures { result ≡ true → (X : ℕ → Bool) → specs.Inside X model.now → specs.Outside gone.now mark X → specs.Rest is_skipping skipped (specs.lacks X) atoms.now }
 {
     for &atom in atoms {
-        if !(is_skipping && atom == skipped) && has(model, atom) && !has(gone, atom) {
+        if !(is_skipping && atom == skipped) && has(model, atom) && !has_mark(gone, mark, atom) {
             return false;
         }
     }
@@ -203,22 +216,30 @@ fn lacks_rest(model: &[bool], gone: &[bool], atoms: &[usize], is_skipping: bool,
 }
 
 /// Adds what the clause says about this atom, if the rest of it is false.
-fn conclude(body: &[usize], heads: &[usize], model: &[bool], there: &mut [bool], gone: &mut [bool], is_head: bool, atom: usize) -> bool
-    ensures { result ≡ true → (X : ℕ → Bool) → specs.clause_holds X body.now heads.now ≡ true → specs.Inside X model.now → specs.Between there.old gone.old X → specs.Between there.new gone.new X }
+fn conclude(body: &[usize], heads: &[usize], model: &[bool], there: &mut [usize], gone: &mut [usize], mark: usize, is_head: bool, atom: usize) -> bool
+    ensures {
+        (specs.Below there.old (mark + 1) → specs.Below there.new (mark + 1)) ×
+        (specs.Below gone.old (mark + 1) → specs.Below gone.new (mark + 1)) ×
+        (result ≡ true → (X : ℕ → Bool) → specs.clause_holds X body.now heads.now ≡ true → specs.Inside X model.now → specs.Between there.old gone.old mark X → specs.Between there.new gone.new mark X)
+    }
 {
-    if !has_rest(there, body, !is_head, atom) || !lacks_rest(model, gone, heads, is_head, atom) {
+    if !has_rest(there, mark, body, !is_head, atom) || !lacks_rest(model, gone, mark, heads, is_head, atom) {
         return false;
     }
     if is_head {
-        add(there, atom);
+        add(there, mark, atom);
     } else {
-        add(gone, atom);
+        add(gone, mark, atom);
     }
     true
 }
 
-fn by_rule(rules: &[Rule], at: usize, model: &[bool], there: &mut [bool], gone: &mut [bool], is_head: bool, atom: usize) -> bool
-    ensures { result ≡ true → (X : ℕ → Bool) → specs.Closed rules.now model.now X → specs.Inside X model.now → specs.Between there.old gone.old X → specs.Between there.new gone.new X }
+fn by_rule(rules: &[Rule], at: usize, model: &[bool], there: &mut [usize], gone: &mut [usize], mark: usize, is_head: bool, atom: usize) -> bool
+    ensures {
+        (specs.Below there.old (mark + 1) → specs.Below there.new (mark + 1)) ×
+        (specs.Below gone.old (mark + 1) → specs.Below gone.new (mark + 1)) ×
+        (result ≡ true → (X : ℕ → Bool) → specs.Closed rules.now model.now X → specs.Inside X model.now → specs.Between there.old gone.old mark X → specs.Between there.new gone.new mark X)
+    }
 {
     if at >= rules.len() {
         return false;
@@ -230,11 +251,15 @@ fn by_rule(rules: &[Rule], at: usize, model: &[bool], there: &mut [bool], gone: 
     if !has_none(model, &rule.neg) {
         return false;
     }
-    conclude(&rule.pos, &[*head], model, there, gone, is_head, atom)
+    conclude(&rule.pos, &[*head], model, there, gone, mark, is_head, atom)
 }
 
-fn by_choice(rules: &[Rule], at: usize, place: usize, model: &[bool], there: &mut [bool], gone: &mut [bool], is_head: bool, atom: usize) -> bool
-    ensures { result ≡ true → (X : ℕ → Bool) → specs.Closed rules.now model.now X → specs.Inside X model.now → specs.Between there.old gone.old X → specs.Between there.new gone.new X }
+fn by_choice(rules: &[Rule], at: usize, place: usize, model: &[bool], there: &mut [usize], gone: &mut [usize], mark: usize, is_head: bool, atom: usize) -> bool
+    ensures {
+        (specs.Below there.old (mark + 1) → specs.Below there.new (mark + 1)) ×
+        (specs.Below gone.old (mark + 1) → specs.Below gone.new (mark + 1)) ×
+        (result ≡ true → (X : ℕ → Bool) → specs.Closed rules.now model.now X → specs.Inside X model.now → specs.Between there.old gone.old mark X → specs.Between there.new gone.new mark X)
+    }
 {
     if at >= rules.len() {
         return false;
@@ -250,11 +275,15 @@ fn by_choice(rules: &[Rule], at: usize, place: usize, model: &[bool], there: &mu
     if !has(model, head) || !has_none(model, &rule.neg) {
         return false;
     }
-    conclude(&rule.pos, &[head], model, there, gone, is_head, atom)
+    conclude(&rule.pos, &[head], model, there, gone, mark, is_head, atom)
 }
 
-fn by_either(eithers: &[Either], at: usize, model: &[bool], there: &mut [bool], gone: &mut [bool], is_head: bool, atom: usize) -> bool
-    ensures { result ≡ true → (X : ℕ → Bool) → specs.Closed_eithers eithers.now model.now X → specs.Inside X model.now → specs.Between there.old gone.old X → specs.Between there.new gone.new X }
+fn by_either(eithers: &[Either], at: usize, model: &[bool], there: &mut [usize], gone: &mut [usize], mark: usize, is_head: bool, atom: usize) -> bool
+    ensures {
+        (specs.Below there.old (mark + 1) → specs.Below there.new (mark + 1)) ×
+        (specs.Below gone.old (mark + 1) → specs.Below gone.new (mark + 1)) ×
+        (result ≡ true → (X : ℕ → Bool) → specs.Closed_eithers eithers.now model.now X → specs.Inside X model.now → specs.Between there.old gone.old mark X → specs.Between there.new gone.new mark X)
+    }
 {
     if at >= eithers.len() {
         return false;
@@ -263,50 +292,61 @@ fn by_either(eithers: &[Either], at: usize, model: &[bool], there: &mut [bool], 
     if !has_none(model, &either.neg) {
         return false;
     }
-    conclude(&either.pos, &either.heads, model, there, gone, is_head, atom)
+    conclude(&either.pos, &either.heads, model, there, gone, mark, is_head, atom)
 }
 
-fn by_step(steps: &[Step], at: usize, index: usize, model: &[bool], there: &mut [bool], gone: &mut [bool], is_head: bool, atom: usize) -> bool
-    ensures { result ≡ true → (X : ℕ → Bool) → specs.Known steps.now index X → specs.Inside X model.now → specs.Between there.old gone.old X → specs.Between there.new gone.new X }
+fn by_step(steps: &[Step], at: usize, index: usize, model: &[bool], there: &mut [usize], gone: &mut [usize], mark: usize, is_head: bool, atom: usize) -> bool
+    ensures {
+        (specs.Below there.old (mark + 1) → specs.Below there.new (mark + 1)) ×
+        (specs.Below gone.old (mark + 1) → specs.Below gone.new (mark + 1)) ×
+        (result ≡ true → (X : ℕ → Bool) → specs.Known steps.now index X → specs.Inside X model.now → specs.Between there.old gone.old mark X → specs.Between there.new gone.new mark X)
+    }
 {
     if at >= index || at >= steps.len() {
         return false;
     }
     let clause = &steps[at].clause;
-    conclude(&clause.body, &clause.heads, model, there, gone, is_head, atom)
+    conclude(&clause.body, &clause.heads, model, there, gone, mark, is_head, atom)
 }
 
 /// Makes one inference. The step is the one with this index.
-fn infer(rules: &[Rule], eithers: &[Either], model: &[bool], goal: &[usize], steps: &[Step], index: usize, it: &Inference, there: &mut [bool], gone: &mut [bool]) -> bool
-    ensures { result ≡ true → (X : ℕ → Bool) → specs.Smaller rules.now eithers.now model.now goal.now X → specs.Known steps.now index X → specs.Between there.old gone.old X → specs.Between there.new gone.new X }
+fn infer(rules: &[Rule], eithers: &[Either], model: &[bool], goal: &[usize], steps: &[Step], index: usize, it: &Inference, there: &mut [usize], gone: &mut [usize], mark: usize) -> bool
+    ensures {
+        (specs.Below there.old (mark + 1) → specs.Below there.new (mark + 1)) ×
+        (specs.Below gone.old (mark + 1) → specs.Below gone.new (mark + 1)) ×
+        (result ≡ true → (X : ℕ → Bool) → specs.Smaller rules.now eithers.now model.now goal.now X → specs.Known steps.now index X → specs.Between there.old gone.old mark X → specs.Between there.new gone.new mark X)
+    }
 {
     match &it.from {
-        Source::ByRule(at) => by_rule(rules, *at, model, there, gone, it.is_head, it.atom),
-        Source::ByChoice(at, place) => by_choice(rules, *at, *place, model, there, gone, it.is_head, it.atom),
-        Source::ByEither(at) => by_either(eithers, *at, model, there, gone, it.is_head, it.atom),
-        Source::ByGoal => conclude(goal, &[], model, there, gone, it.is_head, it.atom),
-        Source::ByStep(at) => by_step(steps, *at, index, model, there, gone, it.is_head, it.atom),
+        Source::ByRule(at) => by_rule(rules, *at, model, there, gone, mark, it.is_head, it.atom),
+        Source::ByChoice(at, place) => by_choice(rules, *at, *place, model, there, gone, mark, it.is_head, it.atom),
+        Source::ByEither(at) => by_either(eithers, *at, model, there, gone, mark, it.is_head, it.atom),
+        Source::ByGoal => conclude(goal, &[], model, there, gone, mark, it.is_head, it.atom),
+        Source::ByStep(at) => by_step(steps, *at, index, model, there, gone, mark, it.is_head, it.atom),
     }
 }
 
 /// Whether this step's clause follows from the rules and earlier steps.
-fn follows(rules: &[Rule], eithers: &[Either], model: &[bool], goal: &[usize], steps: &[Step], index: usize) -> bool
-    ensures { result ≡ true → (X : ℕ → Bool) → specs.Smaller rules.now eithers.now model.now goal.now X → specs.Known steps.now index X → specs.Known steps.now (index + 1) X }
+fn follows(rules: &[Rule], eithers: &[Either], model: &[bool], goal: &[usize], steps: &[Step], index: usize, there: &mut [usize], gone: &mut [usize]) -> bool
+    ensures {
+        (specs.Below there.old (index + 1) → specs.Below there.new (index + 2)) ×
+        (specs.Below gone.old (index + 1) → specs.Below gone.new (index + 2)) ×
+        (result ≡ true → specs.Below there.old (index + 1) → specs.Below gone.old (index + 1) → (X : ℕ → Bool) → specs.Smaller rules.now eithers.now model.now goal.now X → specs.Known steps.now index X → specs.Known steps.now (index + 1) X)
+    }
 {
     if index >= steps.len() {
         return false;
     }
+    let mark = index + 1;
     let step = &steps[index];
-    let mut there = vec![false; model.len()];
-    let mut gone = vec![false; model.len()];
-    add_all(&mut there, &step.clause.body);
-    add_all(&mut gone, &step.clause.heads);
+    add_all(there, mark, &step.clause.body);
+    add_all(gone, mark, &step.clause.heads);
     for it in &step.inferences {
-        if !infer(rules, eithers, model, goal, steps, index, it, &mut there, &mut gone) {
+        if !infer(rules, eithers, model, goal, steps, index, it, there, gone, mark) {
             return false;
         }
     }
-    has(&there, step.clash) && has(&gone, step.clash)
+    has_mark(there, mark, step.clash) && has_mark(gone, mark, step.clash)
 }
 
 /// Whether these steps show that no closed proper subset of the model exists.
@@ -317,9 +357,11 @@ fn is_minimal(rules: &[Rule], eithers: &[Either], model: &[bool], steps: &[Step]
     if goal.len() == 0 {
         return true;
     }
+    let mut there = vec![0; model.len()];
+    let mut gone = vec![0; model.len()];
     let mut index = 0;
     while index < steps.len() {
-        if !follows(rules, eithers, model, &goal, steps, index) {
+        if !follows(rules, eithers, model, &goal, steps, index, &mut there, &mut gone) {
             return false;
         }
         index += 1;

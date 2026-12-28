@@ -414,7 +414,7 @@
 +}
 --- a/rattle/compiler/backend/arm64/src/buf/tidy.rt
 +++ b/rattle/compiler/backend/arm64/src/buf/tidy.rt
-@@ -0,0 +1,949 @@
+@@ -0,0 +1,956 @@
 +// SPDX-License-Identifier: Apache-2.0
 +
 +//! Makes a function's code shorter, once its locals have their registers.
@@ -517,7 +517,10 @@
 +fn effect(w: u32) -> Effect {
 +    let how = usage(w);
 +    if how == 0 { return Effect { sets: 0, uses: !SAVED, is_pure: false, is_known: false }; }
-+    if how & NO_GPR != 0 { return Effect { sets: 0, uses: 0, is_pure: false, is_known: true }; }
++    if how & NO_GPR != 0 {
++        let is_fcmp = w & 0xffe0_fc00 == 0x1e60_2000 || w & 0xffe0_fc00 == 0x1e20_2000;
++        return Effect { sets: if is_fcmp { FLAGS } else { 0 }, uses: 0, is_pure: false, is_known: true };
++    }
 +    let (rd, rn, rm, ra) = (w & 31, (w >> 5) & 31, (w >> 16) & 31, (w >> 10) & 31);
 +    let mut sets = 0;
 +    let mut uses = 0;
@@ -528,8 +531,12 @@
 +    if how & THIRD != 0 { uses |= bit(ra); }
 +    if how & PAIR != 0 {
 +        if how & DEST != 0 { sets |= bit(ra); } else { uses |= bit(ra); }
++        // Pre- and post-index LDP/STP (bit 23 set) write back to the base register Rn.
++        if w & 0x0080_0000 != 0 { sets |= bit(rn); }
 +    }
-+    let mut is_pure = how & DEST != 0 && how & PAIR == 0;
++    // FMOV Xd/Wd, Dn/Sn reads an FP register, which is not tracked in `uses`, so it must not sink across FP writes.
++    let is_fmov_from_fp = w & 0xffff_fc00 == 0x9e66_0000 || w & 0xffff_fc00 == 0x1e26_0000;
++    let mut is_pure = how & DEST != 0 && how & PAIR == 0 && !is_fmov_from_fp;
 +    if is_load(w) {
 +        // Only the frame is sure to be there whether or not the code gets here.
 +        is_pure = rn == FP || rn == SP;
@@ -1659,21 +1666,24 @@
  
 --- a/rattle/compiler/backend/arm64/src/runtime.rt
 +++ b/rattle/compiler/backend/arm64/src/runtime.rt
-@@ -313,6 +313,11 @@
+@@ -313,6 +313,14 @@
      b.emit(add_imm(X0, SP, 64));
      b.call_import(IMP_PTHREAD_ATTR_INIT);
- 
-+    // Nothing joins the thread, so it's detached (2). Otherwise its stack would stay mapped after its end.
++    b.cbnz(X0, create_fail);
++
++    // Nothing joins the thread, so it's detached (PTHREAD_CREATE_DETACHED = 2 on Darwin).
++    // Otherwise its stack would stay mapped after its end.
 +    b.emit(add_imm(X0, SP, 64));
 +    b.emit(movz(X1, 2, 0));
 +    b.call_import(IMP_PTHREAD_ATTR_SETDETACHSTATE);
-+
++    b.cbnz(X0, create_fail);
+ 
      // Default stack = 8 MiB, min = 2 MiB, max = 16 TiB, so that rounding up can't wrap.
      b.emit(cmp_imm(X21, 0));
      b.b_cond(Cond::Ne, have_stack);
 --- a/rattle/compiler/cli/rattle/src/proved.rt
 +++ b/rattle/compiler/cli/rattle/src/proved.rt
-@@ -131,7 +131,7 @@
+@@ -131,12 +131,12 @@
  ) -> Result<Vec<u8>, String> {
      let is_bin = matches!(arguments.crate_type, CrateType::Bin);
      let optimized = if matches!(arguments.level(), cli::arguments::Level::O3) {
@@ -1681,7 +1691,14 @@
 +        if !is_bin && !matches!(arguments.crate_type, CrateType::Cdylib) {
              if arguments.refuses_fallback {
                  return Err(String::from(
-                     "error: `-O3 --no-fallback` is not yet supported with `--crate-type cdylib|staticlib`",
+-                    "error: `-O3 --no-fallback` is not yet supported with `--crate-type cdylib|staticlib`",
++                    "error: `-O3 --no-fallback` is not yet supported with `--crate-type staticlib`",
+                 ));
+             }
+-            disk::note("note: skipping -O3 MIR passes for `--crate-type cdylib|staticlib`")?;
++            disk::note("note: skipping -O3 MIR passes for `--crate-type staticlib`")?;
+             None
+         } else {
 @@ -175,6 +175,7 @@
          arguments.dynamic_linker,
          effective_soname(arguments),

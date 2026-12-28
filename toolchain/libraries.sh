@@ -7,16 +7,19 @@ set -euo pipefail
 cd "$(dirname "$0")"
 jobs=${JOBS:-4}
 [ -x rattle/build/rattle ] || { echo "run toolchain/bootstrap.sh first" >&2; exit 1; }
+copy_tree() {
+  cp -cR "$@" 2>/dev/null || cp -R "$@"
+}
 rm -rf libraries
 mkdir -p libraries/build
-cp -cR rattle/rattle rattle/antt libraries/
-cp -cR rattle/build/stage4 libraries/build/stage5
+copy_tree rattle/rattle rattle/antt libraries/
+copy_tree rattle/build/stage4 libraries/build/stage5
 for it in logic-cache macos-facade-dylib cargo-macos-facade libantt_facade.dylib rattle; do
-  cp -cR "rattle/build/$it" libraries/build/
+  copy_tree "rattle/build/$it" libraries/build/
 done
 cd libraries
-patch -p1 < ../libraries.patch
-# All that the patch doesn't change stays as it was compiled for the usual one.
+patch -p1 --batch --forward --fuzz=0 < ../libraries.patch
+# Drop cached artifacts for all crates modified by libraries.patch (and the final binary).
 rm -f build/stage5/rattle build/stage5/{rattle,cli,arm64_macos}.{interface,mir,rtc}
 cd rattle
 python3 -B bootstrap/macos/build_rattle.py build-rattle ../build/rattle ../build/stage5 -j "$jobs" --skip-existing --dylib ../build/libantt_facade.dylib

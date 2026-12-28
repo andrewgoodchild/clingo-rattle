@@ -170,24 +170,138 @@ impl Constants {
     pub fn new(given: &[text::Constant]) -> Result<Constants, String> {
         // `x=x` changes nothing.
         let given: Vec<text::Constant> = given.iter().filter(|it| it.value != Term::Sym(it.name.clone())).cloned().collect();
-        let mut out = Constants { values: HashMap::new() };
-        // One may use another, whatever their order.
-        for _ in 0..given.len() {
-            let mut next = HashMap::new();
-            for it in given.iter() {
-                next.insert(it.name.clone(), out.replace(&it.value));
+        let by_name: HashMap<&str, usize> = given.iter().enumerate().map(|(i, it)| (it.name.as_str(), i)).collect();
+        // Detect cycles before expanding so cyclic definitions like `#const a = f(a, a).` never blow up memory.
+        let mut state = vec![0u8; given.len()];
+        fn check_cycle(
+            at: usize,
+            given: &[text::Constant],
+            by_name: &HashMap<&str, usize>,
+            state: &mut [u8],
+        ) -> Result<(), usize> {
+            fn walk(
+                term: &Term,
+                given: &[text::Constant],
+                by_name: &HashMap<&str, usize>,
+                state: &mut [u8],
+            ) -> Result<(), usize> {
+                match term {
+                    Term::Sym(name) => {
+                        if let Some(&next) = by_name.get(name.as_str()) {
+                            if state[next] == 1 {
+                                return Err(next);
+                            }
+                            if state[next] == 0 {
+                                check_cycle(next, given, by_name, state)?;
+                            }
+                        }
+                        Ok(())
+                    }
+                    Term::Fun(_, all) | Term::Pool(all) | Term::Call(_, all, _) => {
+                        for it in all.iter() {
+                            walk(it, given, by_name, state)?;
+                        }
+                        Ok(())
+                    }
+                    Term::Bin(_, a, b, _) | Term::Range(a, b) => {
+                        walk(a, given, by_name, state)?;
+                        walk(b, given, by_name, state)
+                    }
+                    Term::Neg(a, _) | Term::Not(a, _) | Term::Abs(a, _) => walk(a, given, by_name, state),
+                    _ => Ok(()),
+                }
             }
-            if next == out.values {
-                break;
-            }
-            out.values = next;
+            state[at] = 1;
+            walk(&given[at].value, given, by_name, state)?;
+            state[at] = 2;
+            Ok(())
         }
-        for it in given.iter() {
-            let whole = out.replace(&it.value);
-            if given.iter().any(|it| mentions(&whole, &it.name)) {
-                let what = format!("#const {}={}.", it.name, it.value.text());
-                return Err(format!("{}: error: cyclic constant definition:\n  {what}", it.place.text()));
+        for i in 0..given.len() {
+            if state[i] == 0 {
+                if let Err(cycle) = check_cycle(i, &given, &by_name, &mut state) {
+                    let it = &given[cycle];
+                    let what = format!("#const {}={}.", it.name, it.value.text());
+                    return Err(format!("{}: error: cyclic constant definition:\n  {what}", it.place.text()));
+                }
             }
+        }
+        // Expand in topological order with a node budget to prevent exponential DAG OOM.
+        let mut out = Constants { values: HashMap::new() };
+        fn resolve(
+            at: usize,
+            given: &[text::Constant],
+            by_name: &HashMap<&str, usize>,
+            out: &mut Constants,
+            nodes: &mut usize,
+        ) -> Result<(), String> {
+            if out.values.contains_key(&given[at].name) {
+                return Ok(());
+            }
+            fn expand(
+                term: &Term,
+                given: &[text::Constant],
+                by_name: &HashMap<&str, usize>,
+                out: &mut Constants,
+                nodes: &mut usize,
+            ) -> Result<Term, String> {
+                *nodes += 1;
+                if *nodes > 1_000_000 {
+                    return Err("constant definitions expand too deeply".to_string());
+                }
+                Ok(match term {
+                    Term::Sym(name) => {
+                        if let Some(&next) = by_name.get(name.as_str()) {
+                            resolve(next, given, by_name, out, nodes)?;
+                            let val = out.values[name].clone();
+                            val
+                        } else {
+                            term.clone()
+                        }
+                    }
+                    Term::Fun(name, all) => {
+                        let mut mapped = Vec::with_capacity(all.len());
+                        for it in all.iter() {
+                            mapped.push(expand(it, given, by_name, out, nodes)?);
+                        }
+                        Term::Fun(name.clone(), mapped)
+                    }
+                    Term::Pool(all) => {
+                        let mut mapped = Vec::with_capacity(all.len());
+                        for it in all.iter() {
+                            mapped.push(expand(it, given, by_name, out, nodes)?);
+                        }
+                        Term::Pool(mapped)
+                    }
+                    Term::Call(name, all, at) => {
+                        let mut mapped = Vec::with_capacity(all.len());
+                        for it in all.iter() {
+                            mapped.push(expand(it, given, by_name, out, nodes)?);
+                        }
+                        Term::Call(name.clone(), mapped, at.clone())
+                    }
+                    Term::Bin(op, a, b, at) => Term::Bin(
+                        *op,
+                        Box::new(expand(a, given, by_name, out, nodes)?),
+                        Box::new(expand(b, given, by_name, out, nodes)?),
+                        at.clone(),
+                    ),
+                    Term::Range(a, b) => Term::Range(
+                        Box::new(expand(a, given, by_name, out, nodes)?),
+                        Box::new(expand(b, given, by_name, out, nodes)?),
+                    ),
+                    Term::Neg(a, at) => Term::Neg(Box::new(expand(a, given, by_name, out, nodes)?), at.clone()),
+                    Term::Not(a, at) => Term::Not(Box::new(expand(a, given, by_name, out, nodes)?), at.clone()),
+                    Term::Abs(a, at) => Term::Abs(Box::new(expand(a, given, by_name, out, nodes)?), at.clone()),
+                    _ => term.clone(),
+                })
+            }
+            let value = expand(&given[at].value, given, by_name, out, nodes)?;
+            out.values.insert(given[at].name.clone(), value);
+            Ok(())
+        }
+        let mut nodes = 0;
+        for i in 0..given.len() {
+            resolve(i, &given, &by_name, &mut out, &mut nodes)?;
         }
         Ok(out)
     }
@@ -327,9 +441,15 @@ impl Constants {
 
 /// A constant's value as a theory's term, if it is simple enough.
 fn as_theory_term(term: &Term) -> Option<TheoryTerm> {
+    if let Some(it) = fixed(term) {
+        let it = it as i32 as i64;
+        return Some(if it >= 0 {
+            TheoryTerm::Num(it)
+        } else {
+            TheoryTerm::Fun("-".to_string(), vec![TheoryTerm::Num(-it)])
+        });
+    }
     Some(match term {
-        Term::Num(it) if *it >= 0 => TheoryTerm::Num(*it),
-        Term::Num(it) => TheoryTerm::Fun("-".to_string(), vec![TheoryTerm::Num(-*it)]),
         Term::Str(it) => TheoryTerm::Str(it.clone()),
         Term::Sym(it) => TheoryTerm::Sym(it.clone()),
         Term::Inf => TheoryTerm::Inf,
@@ -758,8 +878,8 @@ impl<'a> Compiler<'a> {
         Ok(parts)
     }
 
-    fn add(&mut self, target: Target, body: Vec<Cond>, totals: Vec<Total>, out: &mut Vec<Compiled>) -> Result<(), String> {
-        let theories = self.uses()?;
+    fn add(&mut self, target: Target, mut body: Vec<Cond>, totals: Vec<Total>, out: &mut Vec<Compiled>) -> Result<(), String> {
+        let theories = self.uses(&mut body)?;
         out.push(Compiled { line: self.line, place: self.place.clone(), target, body, totals, theories, vars: self.vars.clone() });
         Ok(())
     }
@@ -796,7 +916,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// The theory atoms that wait.
-    fn uses(&mut self) -> Result<Vec<TheoryUse>, String> {
+    fn uses(&mut self, body: &mut Vec<Cond>) -> Result<Vec<TheoryUse>, String> {
         let mut out = Vec::new();
         for (nots, it) in std::mem::take(&mut self.theory_atoms) {
             let (name, terms) = match &it.name {
@@ -829,10 +949,9 @@ impl<'a> Compiler<'a> {
                 Some(it) => Ok(it),
                 None => Err(format!("line {line}: missing definition for the theory term `{name}`")),
             };
-            // What these need is only known after the rule's body, so arithmetic stays in them.
             let mut args = Vec::new();
             for it in terms.iter() {
-                args.push(self.expr(it, &mut Vec::new())?);
+                args.push(self.expr(it, body)?);
             }
             let guard = match (&it.guard, &def.guard) {
                 (None, _) => None,

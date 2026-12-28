@@ -18,12 +18,17 @@ extern struct {
     size_t size;
 } g_clingo_ast_constructors;
 
+void clingo_set_error(int code, char const *message);
 void *glue_ast_new(int kind);
 void glue_ast_put(void *ast, int attribute, int type, uint64_t value, size_t size);
 
 enum { NUMBER, SYMBOL, LOCATION, STRING, AST, OPTIONAL_AST, STRING_ARRAY, AST_ARRAY };
 
 bool clingo_ast_build(int kind, void **ast, ...) {
+    if (!ast || kind < 0 || (size_t)kind >= g_clingo_ast_constructors.size) {
+        clingo_set_error(2, "invalid ast kind or null output pointer");
+        return false;
+    }
     va_list all;
     va_start(all, ast);
     Constructor const *it = &g_clingo_ast_constructors.constructors[kind];

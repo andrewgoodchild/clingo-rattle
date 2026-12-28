@@ -14,19 +14,22 @@ fn is_unnamed(it: &str) -> bool {
 fn has_hole(term: &Term) -> bool {
     match term {
         Term::Var(it) => is_unnamed(it),
-        Term::Fun(_, all) => all.iter().any(has_hole),
+        Term::Fun(_, all) | Term::Pool(all) => all.iter().any(has_hole),
         _ => false,
     }
 }
 
 /// The arguments of the new atom, and with variables instead of all that has no `_`, those of the rule's head and body.
-fn split(term: &Term, count: &mut usize) -> (Term, Term, Term) {
+fn split(term: &Term, count: &mut usize, holes: &mut usize) -> (Term, Term, Term) {
     match term {
-        Term::Var(it) if is_unnamed(it) => (Term::Sym(HOLE.to_string()), Term::Sym(HOLE.to_string()), term.clone()),
+        Term::Var(it) if is_unnamed(it) => {
+            *holes += 1;
+            (Term::Sym(HOLE.to_string()), Term::Sym(HOLE.to_string()), Term::Var(format!("_{holes}")))
+        }
         Term::Fun(name, all) if has_hole(term) => {
             let (mut used, mut head, mut body) = (Vec::new(), Vec::new(), Vec::new());
             for it in all.iter() {
-                let (a, b, c) = split(it, count);
+                let (a, b, c) = split(it, count, holes);
                 used.push(a);
                 head.push(b);
                 body.push(c);
@@ -62,7 +65,7 @@ impl<'a> Work<'a> {
         if !has_hole(term) || matches!(term, Term::Var(_)) {
             return;
         }
-        let (used, head, body) = split(term, &mut 0);
+        let (used, head, body) = split(term, &mut 0, &mut 0);
         *term = renamed(used);
         let rule = Rule {
             line: self.rule.line,

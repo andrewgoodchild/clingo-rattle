@@ -75,12 +75,15 @@ struct App {
     began: Instant,
     proof: Option<String>,
     is_quiet: bool,
+    silent: Vec<i32>,
+    calls: usize,
+    is_single_shot: bool,
 }
 
 /// Prints what the user should know about the program.
-fn warn(control: &mut Control, is_quiet: bool) {
-    for (_, text) in control.notes() {
-        if !is_quiet && may_tell() {
+fn warn(control: &mut Control, is_quiet: bool, silent: &[i32]) {
+    for (code, text) in control.notes() {
+        if !is_quiet && !silent.contains(&code) && may_tell() {
             eprintln!("{text}");
         }
     }
@@ -88,10 +91,11 @@ fn warn(control: &mut Control, is_quiet: bool) {
 
 impl App {
     fn solve(&mut self) -> Result<Outcome, String> {
-        warn(&mut self.control, self.is_quiet);
+        warn(&mut self.control, self.is_quiet, &self.silent);
         if self.control.ignores_costs() && !self.is_quiet {
             eprintln!("*** Warn : (clingo): {}", engine::IGNORED);
         }
+        self.calls += 1;
         self.printer.now = self.began.elapsed().as_secs_f64();
         self.out.push(&self.printer.begin(self.control.config.opt_mode()?.0))?;
         self.out.flush()?;
@@ -101,7 +105,7 @@ impl App {
         let prepared = self.control.prepare()?;
         let lemmas = self.control.lemma_writer(&prepared.shown)?;
         let names = prepared.names();
-        let is_alone = !self.control.is_incremental && !self.control.grounder.has_open_externals();
+        let is_alone = self.is_single_shot || (!self.control.is_incremental && !self.control.grounder.has_open_externals());
         let request = Request { stop: Some(self.stop.clone()), crew: Some(Arc::new(Threads { began: self.began })), is_proving: self.proof.is_some(), lemmas, is_alone, ..Request::default() };
         let mut solving = Solving::new(&prepared, &names, &self.control.config, request)?;
         self.control.write_inner(&mut solving.search)?;
@@ -128,8 +132,16 @@ impl App {
         if let Some(file) = &self.proof {
             match solving.search.proof() {
                 Some(proof) => std::fs::write(file, &proof).map_err(|error| format!("{file}: {error}"))?,
-                None if solving.outcome.is_exhausted => eprintln!("no proof is written, since there is none for consequences and projected answers yet"),
-                None => eprintln!("no proof is written, since there may be more answers; with 0, this finds all"),
+                None if solving.outcome.is_exhausted => {
+                    if !self.is_quiet {
+                        eprintln!("no proof is written, since there is none for consequences and projected answers yet");
+                    }
+                }
+                None => {
+                    if !self.is_quiet {
+                        eprintln!("no proof is written, since there may be more answers; with 0, this finds all");
+                    }
+                }
             }
         }
         Ok(solving.outcome)
@@ -140,13 +152,13 @@ impl App {
             return engine::incremental(self, |it| &mut it.control, |it| it.solve());
         }
         self.control.ground(&[("base".to_string(), Vec::new())]).map_err(ungrounded)?;
-        warn(&mut self.control, self.is_quiet);
+        warn(&mut self.control, self.is_quiet, &self.silent);
         self.solve().map(|_| ())
     }
 }
 
 fn version() -> &'static str {
-    "clingo version 5.8.0 (clingo-rattle)\nConfiguration: without Python, without Lua, WITH_THREADS=0\n\nLicense: Apache-2.0\n"
+    "clingo version 5.8.0 (clingo-rattle)\nConfiguration: without Python, without Lua, WITH_THREADS=1\n\nLicense: Apache-2.0\n"
 }
 
 fn run() -> Result<i32, String> {
@@ -188,7 +200,8 @@ fn run() -> Result<i32, String> {
     let ground = if options.is_ground { options.files.iter().try_for_each(|it| control.load(it).map_err(unread)) } else { Ok(()) };
     options.printer.variables = control.loader.variables;
     let mut out = Out { text: String::new(), is_silent: options.output == Output::Solve && options.printer.format == Format::Silent };
-    if options.output == Output::Solve {
+    let head_emitted = options.output == Output::Solve && options.printer.format != Format::Json;
+    if head_emitted {
         out.push(&options.printer.head("clingo version 5.8.0 (clingo-rattle)", &given))?;
         out.flush()?;
     }
@@ -208,7 +221,7 @@ fn run() -> Result<i32, String> {
     if options.output != Output::Solve {
         let base = [("base".to_string(), Vec::new())];
         control.ground(&base).map_err(ungrounded)?;
-        warn(&mut control, options.is_quiet_about_warnings);
+        warn(&mut control, options.is_quiet_about_warnings, &options.silent);
         let text = match options.output {
             Output::Text => {
                 control.write_text(|text| out.push(text))?;
@@ -231,6 +244,10 @@ fn run() -> Result<i32, String> {
         out.flush()?;
         return Ok(0);
     }
+    if !head_emitted {
+        out.push(&options.printer.head("clingo version 5.8.0 (clingo-rattle)", &given))?;
+        out.flush()?;
+    }
     let stop = Arc::new(AtomicBool::new(false));
     if options.time_limit > 0 {
         let (stop, limit) = (stop.clone(), options.time_limit);
@@ -239,10 +256,30 @@ fn run() -> Result<i32, String> {
             stop.store(true, Ordering::Relaxed);
         });
     }
-    let mut app = App { control, printer: options.printer, out, stop, began, proof: options.proof, is_quiet: options.is_quiet_about_warnings };
-    app.run()?;
+    let mut app = App {
+        control,
+        printer: options.printer,
+        out,
+        stop,
+        began,
+        proof: options.proof,
+        is_quiet: options.is_quiet_about_warnings,
+        silent: options.silent,
+        calls: 0,
+        is_single_shot: options.is_single_shot,
+    };
+    let run_result = app.run();
+    if let Err(error) = run_result {
+        if !head_emitted {
+            let has_stats = app.control.config.stats() > 0;
+            let text = app.printer.summary(app.calls > 0, app.began.elapsed().as_secs_f64(), has_stats);
+            let _ = app.out.push(&text);
+            let _ = app.out.flush();
+        }
+        return Err(error);
+    }
     let has_stats = app.control.config.stats() > 0;
-    let text = app.printer.summary(true, app.began.elapsed().as_secs_f64(), has_stats);
+    let text = app.printer.summary(app.calls > 0, app.began.elapsed().as_secs_f64(), has_stats);
     app.out.push(&text)?;
     app.out.flush()?;
     Ok(app.printer.code())

@@ -255,8 +255,10 @@ impl<'a> Text<'a> {
         if b.is_ascii_digit() {
             return Ok(TheoryTerm::Num(crate::lexer::number(self.bytes, &mut self.at, self.line)?));
         }
-        for (word, term) in [("#inf", TheoryTerm::Inf), ("#sup", TheoryTerm::Sup)] {
-            if self.bytes[self.at..].starts_with(word.as_bytes()) {
+        for (word, term) in [("#infimum", TheoryTerm::Inf), ("#supremum", TheoryTerm::Sup), ("#inf", TheoryTerm::Inf), ("#sup", TheoryTerm::Sup)] {
+            if self.bytes[self.at..].starts_with(word.as_bytes())
+                && !self.bytes.get(self.at + word.len()).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'\'')
+            {
                 self.at += word.len();
                 return Ok(term);
             }

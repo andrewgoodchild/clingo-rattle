@@ -187,6 +187,9 @@ fn incremental(ctl: &mut Ctl) -> Done {
     let mut step = 0;
     let mut bits = 0;
     loop {
+        if step > 0 && bits & 8 != 0 {
+            return Ok(());
+        }
         let is_reached = match goal.as_str() {
             "SAT" => bits & 1 != 0,
             "UNSAT" => bits & 2 != 0,
@@ -361,11 +364,16 @@ fn start(f: [u64; 8], args: &[String], data: u64) -> i32 {
         }
         _ => {}
     }
-    if options.time_limit > 0 {
-        let flag = Arc::into_raw(ctl.stop.clone());
-        unsafe { glue_alarm(flag as *const u8, options.time_limit as u32) };
-    }
+    let alarm = if options.time_limit > 0 {
+        let flag = Arc::as_ptr(&ctl.stop) as *const u8;
+        unsafe { glue_alarm_start(flag, options.time_limit as u32) }
+    } else {
+        std::ptr::null_mut()
+    };
     let result = loaded.and_then(|_| run(&mut app, it, &options));
+    if !alarm.is_null() {
+        unsafe { glue_alarm_cancel(alarm) };
+    }
     let mut code = 0;
     if let Err(it) = result {
         let mut text = text_of(it);
@@ -382,7 +390,12 @@ fn start(f: [u64; 8], args: &[String], data: u64) -> i32 {
         });
     }
     let has_stats = ctl.engine.config.stats() > 0;
-    unsafe { drop(Box::from_raw(it)) };
+    unsafe {
+        if !(*it).handle.is_null() {
+            crate::solve::clingo_solve_handle_close((*it).handle);
+        }
+        drop(Box::from_raw(it));
+    };
     let _ = cpu;
     let text = app.printer.summary(app.printer.call_count > 0, glue_time() - began, has_stats);
     app.write(&text);
@@ -394,7 +407,8 @@ fn start(f: [u64; 8], args: &[String], data: u64) -> i32 {
 pub unsafe extern "C" fn clingo_main(it: *const [u64; 8], args: *const *const u8, size: usize, data: u64) -> i32 {
     unsafe {
         let args: Vec<String> = slice(args, size).iter().map(|it| string(*it)).collect();
-        start(*it, &args, data)
+        let table = if it.is_null() { [0; 8] } else { *it };
+        start(table, &args, data)
     }
 }
 
@@ -403,7 +417,8 @@ pub unsafe extern "C" fn clingo_main(it: *const [u64; 8], args: *const *const u8
 #[inline(never)]
 pub unsafe extern "C" fn clingo_main_(size: i32, args: *const *const u8) -> i32 {
     unsafe {
-        let args: Vec<String> = slice(args, size as usize).iter().skip(1).map(|it| string(*it)).collect();
+        let count = if size > 0 { size as usize } else { 0 };
+        let args: Vec<String> = slice(args, count).iter().skip(1).map(|it| string(*it)).collect();
         start([0; 8], &args, 0)
     }
 }

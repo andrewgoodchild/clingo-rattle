@@ -25,10 +25,10 @@ pub trait Crew: Send + Sync {
 pub const IS_HASTY: bool = cfg!(feature = "hasty");
 
 /// How many clauses the first thread looks at before the others start.
-pub const ALONE: usize = if IS_HASTY { 3 } else { 3_000_000 };
+pub const ALONE: usize = if IS_HASTY { 3 } else { 1_000_000 };
 /// How many each looks at in the first round, and at most in any.
 const ROUND: usize = if IS_HASTY { 15 } else { 3_000_000 };
-const LONGEST: usize = 60_000_000;
+const LONGEST: usize = 120_000_000;
 
 /// How many conflicts there are before the first restart, for one thread after the other.
 const PACE: [usize; 4] = [100, 50, 200, 400];
@@ -103,7 +103,7 @@ impl<'a> Search<'a> {
     pub(crate) fn play(&mut self) -> Outcome {
         self.exchange();
         let round = self.round;
-        self.round = (round + round / 4).min(LONGEST);
+        self.round = (round + round / 2).min(LONGEST);
         if let Some(halt) = &self.ways[0].halt {
             halt.store(false, Ordering::Relaxed);
         }
@@ -123,6 +123,7 @@ impl<'a> Search<'a> {
         }
         crew.run(jobs);
         let mut answers: Vec<(usize, Answer)> = Vec::new();
+        let mut was_stopped = false;
         self.helped += events[1..].iter().map(|it| it.1).sum::<f64>();
         for (i, (event, _)) in events.into_iter().enumerate() {
             match event {
@@ -131,14 +132,17 @@ impl<'a> Search<'a> {
                     (self.now, self.winner) = (i, i);
                     return Outcome::Done;
                 }
-                Event::Stopped => return Outcome::Stopped,
+                Event::Stopped => was_stopped = true,
                 Event::Pause => {}
             }
         }
-        if answers.is_empty() {
-            return Outcome::Nothing;
+        if !answers.is_empty() {
+            return Outcome::Answer(self.settle_answers(answers));
         }
-        Outcome::Answer(self.settle_answers(answers))
+        if was_stopped {
+            return Outcome::Stopped;
+        }
+        Outcome::Nothing
     }
 
     /// Goes on with the way that has found an answer. If a cheaper one is wanted, then the others go on too, and otherwise
@@ -164,6 +168,7 @@ impl<'a> Search<'a> {
         self.spent = Effort { choices: spent.choices - own.choices, conflicts: spent.conflicts - own.conflicts, restarts: spent.restarts - own.restarts, ..spent };
         self.now = 0;
         self.is_team = false;
+        self.ways[0].solver.stop_sharing();
         self.ways[0].halt = None;
         self.ways[0].seat = None;
         self.ways[0].turn = ALONE;

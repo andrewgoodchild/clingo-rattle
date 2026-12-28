@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const ASYNC: u32 = 1;
 const YIELD: u32 = 2;
@@ -92,8 +92,8 @@ pub struct Handle {
     last: Option<Box<Found>>,
     core: Vec<i32>,
     bits: u32,
-    is_over: bool,
-    is_cancelled: bool,
+    is_over: AtomicBool,
+    is_cancelled: AtomicBool,
     /// The user wants no more models.
     is_enough: bool,
     error: Option<Fail>,
@@ -119,7 +119,11 @@ pub struct Handle {
 
 impl Handle {
     pub fn is_over(&self) -> bool {
-        self.is_over
+        self.is_over.load(Ordering::Acquire)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.is_cancelled.load(Ordering::Acquire)
     }
 
     fn ctl(&self) -> &'static mut Ctl {
@@ -141,10 +145,10 @@ impl Handle {
     /// Searches for the next model. Once there is none, the search is over.
     fn step(&mut self) {
         self.model = None;
-        if self.is_over {
+        if self.is_over() {
             return;
         }
-        let found = if self.is_cancelled { Ok(None) } else { self.run.solving().next() };
+        let found = if self.is_cancelled() { Ok(None) } else { self.run.solving().next() };
         let failed = self.failure.borrow_mut().take();
         if failed.is_some() {
             self.error = failed;
@@ -198,7 +202,7 @@ impl Handle {
         }
         if !goes_on {
             // It is shown still.
-            self.is_cancelled = true;
+            self.is_cancelled.store(true, Ordering::Release);
             self.is_enough = true;
         }
     }
@@ -218,7 +222,7 @@ impl Handle {
     }
 
     fn finish(&mut self) {
-        if self.is_over {
+        if self.is_over() {
             return;
         }
         let outcome = self.run.solving().outcome;
@@ -234,13 +238,13 @@ impl Handle {
                 self.ctl().is_conflicting = self.core.is_empty() && self.ctl().can_settle();
             }
         }
-        if outcome.is_interrupted || self.is_cancelled && !outcome.is_exhausted && !self.is_enough {
+        if outcome.is_interrupted || self.is_cancelled() && !outcome.is_exhausted && !self.is_enough {
             self.bits |= INTERRUPTED;
         }
         self.run.solving().search.finish();
         self.failure.borrow_mut().take();
         self.count();
-        self.is_over = true;
+        self.is_over.store(true, Ordering::Release);
         let ctl = self.ctl();
         // Only those who are told of statistics can add to them.
         if self.notify != 0 {
@@ -303,7 +307,7 @@ impl Handle {
     /// Without a thread, searches until there is a model to see or the search is over.
     fn wait(&mut self) {
         if self.monitor.is_null() {
-            if self.model.is_none() && !self.is_over {
+            if self.model.is_none() && !self.is_over() {
                 self.step();
             }
             return;
@@ -325,7 +329,7 @@ impl Handle {
         }
         unsafe {
             glue_lock(self.monitor);
-            if self.is_ready && self.is_seen && !self.is_over {
+            if self.is_ready && self.is_seen && !self.is_over() {
                 self.pass();
                 self.is_ready = false;
                 self.is_seen = false;
@@ -337,10 +341,10 @@ impl Handle {
     }
 
     fn cancel(&mut self) {
-        if self.is_over {
+        if self.is_over() {
             return;
         }
-        self.is_cancelled = true;
+        self.is_cancelled.store(true, Ordering::Release);
         self.ctl().stop.store(true, Ordering::Relaxed);
         if self.monitor.is_null() {
             self.pass();
@@ -354,7 +358,7 @@ impl Handle {
                     glue_wait(self.monitor, -1.0);
                 }
                 self.is_seen = true;
-                let is_over = self.is_over;
+                let is_over = self.is_over();
                 glue_unlock(self.monitor);
                 if is_over {
                     return;
@@ -386,7 +390,7 @@ unsafe extern "C" fn run(it: u64) {
             error.code = if error.code == LOGIC { LOGIC } else { RUNTIME };
         }
         unsafe {
-            if !it.is_over && it.mode & YIELD == 0 {
+            if !it.is_over() && it.mode & YIELD == 0 {
                 it.pass();
                 continue;
             }
@@ -394,7 +398,7 @@ unsafe extern "C" fn run(it: u64) {
             it.is_ready = true;
             it.may_go = false;
             glue_signal(it.monitor);
-            if it.is_over {
+            if it.is_over() {
                 glue_unlock(it.monitor);
                 return;
             }
@@ -481,8 +485,8 @@ impl Ctl {
             last: None,
             core: Vec::new(),
             bits: 0,
-            is_over: false,
-            is_cancelled: self.is_replaced || !app::is_solving(self.app),
+            is_over: AtomicBool::new(false),
+            is_cancelled: AtomicBool::new(self.is_replaced || !app::is_solving(self.app)),
             is_enough: self.is_replaced || !app::is_solving(self.app),
             error: None,
             excluded: None,
@@ -508,14 +512,14 @@ impl Ctl {
         if mode & ASYNC != 0 {
             handle.monitor = glue_monitor_new();
             let f: unsafe extern "C" fn(u64) = run_thread();
-            handle.has_thread = unsafe { glue_thread_start(handle.monitor, std::mem::transmute(f), it as u64) };
+            handle.has_thread = !handle.monitor.is_null() && unsafe { glue_thread_start(handle.monitor, std::mem::transmute(f), it as u64) };
             if !handle.has_thread {
-                handle.is_over = true;
+                handle.is_over.store(true, Ordering::Release);
                 handle.is_ready = true;
                 handle.error = Some(Fail { code: RUNTIME, text: "a thread could not be started".to_string() });
             }
         } else if mode & YIELD == 0 {
-            while !handle.is_over {
+            while !handle.is_over() {
                 handle.step();
                 handle.pass();
             }
@@ -602,12 +606,13 @@ pub unsafe extern "C" fn clingo_solve_handle_model(it: *mut Handle, out: *mut *c
 pub unsafe extern "C" fn clingo_solve_handle_last(it: *mut Handle, out: *mut *const Found) -> bool {
     let it = unsafe { &mut *it };
     it.wait();
-    let found = if it.is_over { it.last.as_mut() } else { None };
+    let is_over = it.is_over();
+    let found = if is_over { it.last.as_mut() } else { None };
     if let Some(last) = found {
         // Nothing is better.
         last.model.is_proven = it.bits & EXHAUSTED != 0 && !last.model.costs.is_empty();
     }
-    let found = if it.is_over { it.last.as_ref().map_or(std::ptr::null(), |it| &**it as *const Found) } else { std::ptr::null() };
+    let found = if is_over { it.last.as_ref().map_or(std::ptr::null(), |it| &**it as *const Found) } else { std::ptr::null() };
     unsafe { put(out, it.fault().map(|_| found)) }
 }
 
@@ -778,7 +783,7 @@ pub unsafe extern "C" fn clingo_model_is_consequence(it: *const Found, lit: i32,
             Some(_) if lit <= 0 => 0,
             Some(all) => {
                 let holds = all.iter().any(|it| it.0 + 1 == atom && it.1);
-                let is_last = (*it.handle).is_over;
+                let is_last = (*it.handle).is_over();
                 match (it.model.mode, holds) {
                     (Mode::Cautious, true) => {
                         // It may still turn out not to be one, unless propagation has settled it.

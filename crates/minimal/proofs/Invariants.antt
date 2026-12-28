@@ -5,7 +5,7 @@ from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.minimal.crate.given use
     add_all-given, atoms_of-given, count-given, follows-given, has_all-given, has_any-given, has_none-given,
     has_rest-given, is_minimal-given, lacks_rest-given, satisfies-given, satisfies_eithers-given
-from Rattle.minimal.specs use Between, Inside, Known, Outside, Rest, Smaller, Within, all_in, any_in, has, lacks
+from Rattle.minimal.specs use Below, Between, Inside, Known, Marked, Outside, Rest, Smaller, Within, all_in, any_in, has, lacks
 use Rattle.minimal.specs as specs
 from native.List use length
 from std.Bool use Bool, false, true
@@ -56,16 +56,18 @@ atoms_of = record {
 
 abbrev pub add_all {𝓁} : add_all-given {𝓁, _}
 add_all = record {
-  loop-atom = λ now. (X : ℕ → Bool)
-      → all_in X now.atoms.now ≡ true
-      → Within now.args.set.old X
-      → (all_in X now.atom-iterator ≡ true) × Within now.set.old X;
+  loop-atom = λ now.
+      (Below now.args.set.old (now.mark + 1) → Below now.set.old (now.mark + 1)) ×
+      ((X : ℕ → Bool)
+        → all_in X now.atoms.now ≡ true
+        → Marked now.args.set.old now.mark X
+        → (all_in X now.atom-iterator ≡ true) × Marked now.set.old now.mark X);
 }
 
 abbrev pub has_rest {𝓁} : has_rest-given {𝓁, _}
 has_rest = record {
   loop-atom = λ now. (X : ℕ → Bool)
-      → Within now.set.now X
+      → Marked now.set.now now.mark X
       → Rest now.is_skipping now.skipped X now.atom-iterator
       → Rest now.is_skipping now.skipped X now.atoms.now;
 }
@@ -74,7 +76,7 @@ abbrev pub lacks_rest {𝓁} : lacks_rest-given {𝓁, _}
 lacks_rest = record {
   loop-atom = λ now. (X : ℕ → Bool)
       → Inside X now.model.now
-      → Outside now.gone.now X
+      → Outside now.gone.now now.mark X
       → Rest now.is_skipping now.skipped (lacks X) now.atom-iterator
       → Rest now.is_skipping now.skipped (lacks X) now.atoms.now;
 }
@@ -83,18 +85,26 @@ lacks_rest = record {
 
 abbrev pub follows {𝓁} : follows-given {𝓁, _}
 follows = record {
-  loop-it = λ now. (X : ℕ → Bool)
-      → Smaller now.rules.now now.eithers.now now.model.now now.goal.now X
-      → Known now.steps.now now.index X
-      → all_in X now.step.now.clause.body ≡ true
-      → any_in X now.step.now.clause.heads ≡ false
-      → Between now.there now.gone X;
+  loop-it = λ now.
+      (Below now.args.there.old (now.index + 1) → Below now.there.old (now.index + 2)) ×
+      (Below now.args.gone.old (now.index + 1) → Below now.gone.old (now.index + 2)) ×
+      (Below now.args.there.old (now.index + 1) → Below now.args.gone.old (now.index + 1)
+        → (X : ℕ → Bool)
+        → Smaller now.rules.now now.eithers.now now.model.now now.goal.now X
+        → Known now.steps.now now.index X
+        → all_in X now.step.now.clause.body ≡ true
+        → any_in X now.step.now.clause.heads ≡ false
+        → Between now.there.old now.gone.old now.mark X);
 }
 
 abbrev pub is_minimal {𝓁} : is_minimal-given {𝓁, _}
 is_minimal = record {
-  loop-index = λ now. (now.index ≤ length now.steps.now) × ((X : ℕ → Bool)
-      → Smaller now.rules.now now.eithers.now now.model.now now.goal X
-      → Known now.steps.now now.index X);
+  loop-index = λ now.
+      (now.index ≤ length now.steps.now) ×
+      Below now.there (now.index + 1) ×
+      Below now.gone (now.index + 1) ×
+      ((X : ℕ → Bool)
+        → Smaller now.rules.now now.eithers.now now.model.now now.goal X
+        → Known now.steps.now now.index X);
   loop-index-measure = λ now. length now.steps - now.index;
 }

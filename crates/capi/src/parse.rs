@@ -1687,6 +1687,7 @@ fn output(f: u64, data: u64, logger: u64, logger_data: u64, limit: u32) -> Outpu
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn clingo_ast_parse_string(source: *const u8, f: u64, data: u64, _control: *mut Ctl, logger: u64, logger_data: u64, limit: u32) -> bool {
+    crate::control::take_folders();
     let mut out = output(f, data, logger, logger_data, limit);
     let source = unsafe { string(source) };
     let result = Parser::new(&mut out, "<string>", &source, base()).run();
@@ -1696,6 +1697,7 @@ pub unsafe extern "C" fn clingo_ast_parse_string(source: *const u8, f: u64, data
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn clingo_ast_parse_files(files: *const *const u8, size: usize, f: u64, data: u64, _control: *mut Ctl, logger: u64, logger_data: u64, limit: u32) -> bool {
+    crate::control::take_folders();
     let mut out = output(f, data, logger, logger_data, limit);
     let mut files: Vec<String> = unsafe { slice(files, size).iter().map(|it| string(*it)).collect() };
     if files.is_empty() {

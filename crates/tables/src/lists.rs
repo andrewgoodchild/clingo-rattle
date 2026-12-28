@@ -14,15 +14,17 @@ impl Lists {
 
     /// So many lists. `each` gives pairs of a list and an item, and the same ones each time that it is called.
     pub fn from(count: usize, each: impl Fn(&mut dyn FnMut(usize, usize))) -> Lists {
-        let mut starts = vec![0; count + 1];
-        each(&mut |list, _| starts[list + 1] += 1);
+        let mut starts = vec![0u32; count + 1];
+        each(&mut |list, _| {
+            starts[list + 1] = starts[list + 1].checked_add(1).expect("list count overflow");
+        });
         for i in 0..count {
-            starts[i + 1] += starts[i];
+            starts[i + 1] = starts[i + 1].checked_add(starts[i]).expect("list size overflow");
         }
-        let mut items = vec![0; starts[count] as usize];
+        let mut items = vec![0u32; starts[count] as usize];
         // This moves each start to its list's end, which is where the next one starts.
         each(&mut |list, item| {
-            items[starts[list] as usize] = item as u32;
+            items[starts[list] as usize] = u32::try_from(item).expect("list item overflow");
             starts[list] += 1;
         });
         for i in (0..count).rev() {
@@ -33,8 +35,8 @@ impl Lists {
     }
 
     pub fn push(&mut self, all: impl Iterator<Item = usize>) {
-        self.items.extend(all.map(|it| it as u32));
-        self.starts.push(self.items.len() as u32);
+        self.items.extend(all.map(|it| u32::try_from(it).expect("list item overflow")));
+        self.starts.push(u32::try_from(self.items.len()).expect("list size overflow"));
     }
 
     pub fn of(&self, list: usize) -> &[u32] {

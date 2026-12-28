@@ -25,7 +25,8 @@ unsafe extern "C" {
     pub unsafe fn glue_environment(name: *const u8) -> *const u8;
     pub safe fn glue_time() -> f64;
     pub safe fn glue_cpu_time() -> f64;
-    pub unsafe fn glue_alarm(flag: *const u8, seconds: u32);
+    pub unsafe fn glue_alarm_start(flag: *const u8, seconds: u32) -> *mut c_void;
+    pub unsafe fn glue_alarm_cancel(alarm: *mut c_void);
 }
 
 pub const RUNTIME: i32 = 1;

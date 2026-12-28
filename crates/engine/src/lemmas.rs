@@ -152,7 +152,19 @@ impl Control {
             let done = if is_standard(file, "stdin") { std::io::stdin().read_to_string(&mut text) } else { std::fs::File::open(file).and_then(|mut it| it.read_to_string(&mut text)) };
             let rest = text.strip_prefix("asp 1 0 0").and_then(|it| it.split_once('\n'));
             let (Ok(_), Some((_, rest))) = (done, rest) else { return Err("'lemma-in': invalid input file!".to_string()) };
-            let mut steps: Vec<String> = rest.replace('\r', "").split("\n0\n").map(|it| it.to_string()).collect();
+            let mut steps: Vec<String> = Vec::new();
+            let mut current = String::new();
+            for line in rest.replace('\r', "").lines() {
+                if line == "0" {
+                    steps.push(std::mem::take(&mut current));
+                } else {
+                    current.push_str(line);
+                    current.push('\n');
+                }
+            }
+            if !current.is_empty() {
+                steps.push(current);
+            }
             steps.reverse();
             self.progress.steps = Some(steps);
         }

@@ -164,7 +164,7 @@ impl Grounder {
         let mut items: Vec<(Item, bool)> = Vec::new();
         for i in 0..total.members.len() {
             let member = &total.members[i];
-            let mut join = Join::new(&self.tables, &mut self.values, binding.to_vec());
+            let mut join = Join::new(&self.tables, &self.atoms, &mut self.values, binding.to_vec());
             join.run(&plans[i].steps);
             let found = join.found;
             for local in found.chunks(binding.len().max(1)) {
@@ -237,7 +237,7 @@ impl Grounder {
 
     /// What is left of a member's condition for each binding, with its tuple but for the first term. Or only for the first.
     fn instances(&mut self, member: &Counted, plan: &Plan, binding: &[u32], is_first: bool) -> Vec<(Body, Vec<u32>)> {
-        let mut join = Join::new(&self.tables, &mut self.values, binding.to_vec());
+        let mut join = Join::new(&self.tables, &self.atoms, &mut self.values, binding.to_vec());
         join.is_first = is_first;
         join.run(&plan.steps);
         let found = join.found;
@@ -385,17 +385,20 @@ impl Grounder {
             Fold::Sum => 1,
             Fold::SumPlus => 2,
         };
-        let key = (fold, items);
-        if let Some(it) = self.sum_ids.get(&key) {
-            return *it;
+        let hash = sum_hash(fold, &items);
+        if let Some(bucket) = self.sum_ids.get(&hash) {
+            for &id in bucket.iter() {
+                if self.sums[id].fold == fold && self.sums[id].items == items {
+                    return id;
+                }
+            }
         }
         let id = self.sums.len();
-        self.sum_ids.insert(key.clone(), id);
-        let items = key.1;
-        let (mut low, mut high) = (vec![0], vec![0]);
+        self.sum_ids.entry(hash).or_default().push(id);
+        let (mut low, mut high) = (vec![0i64], vec![0i64]);
         for i in 0..items.len() {
-            low.push(low[i] + items[i].weight.min(0));
-            high.push(high[i] + items[i].weight.max(0));
+            low.push(low[i].saturating_add(items[i].weight.min(0)));
+            high.push(high[i].saturating_add(items[i].weight.max(0)));
         }
         self.sums.push(Sum {
             fold,
@@ -946,15 +949,42 @@ impl Grounder {
     }
 }
 
+/// Hashes `(fold, items)` so `sum_ids` can deduplicate sums without cloning every `Vec<Item>`.
+fn sum_hash(fold: u8, items: &[Item]) -> u64 {
+    let mut sum: u64 = 0x51_7C_C1_B7 ^ (fold as u64);
+    let mix = |s: u64, v: u64| (s.rotate_left(23) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    sum = mix(sum, items.len() as u64);
+    for item in items.iter() {
+        sum = mix(sum, item.weight as u64);
+        sum = mix(sum, item.tuple.len() as u64);
+        for &t in item.tuple.iter() {
+            sum = mix(sum, t as u64);
+        }
+        sum = mix(sum, item.conds.len() as u64);
+        for (pos, neg) in item.conds.iter() {
+            sum = mix(sum, pos.len() as u64);
+            for &p in pos.iter() {
+                sum = mix(sum, p as u64);
+            }
+            sum = mix(sum, neg.len() as u64);
+            for &n in neg.iter() {
+                sum = mix(sum, n as u64);
+            }
+        }
+    }
+    sum ^ (sum >> 32)
+}
+
 /// What each of these asks for besides the condition, without those that ask for all that a shorter one does.
 fn besides(cond: &Body, met: &[Body]) -> Vec<Body> {
+    let mut seen: std::collections::HashSet<Body> = std::collections::HashSet::new();
     let mut all: Vec<Body> = Vec::new();
     for (pos, neg) in met.iter() {
         let left = (
             pos.iter().copied().filter(|it| !cond.0.contains(it)).collect(),
             neg.iter().copied().filter(|it| !cond.1.contains(it)).collect(),
         );
-        if !all.contains(&left) {
+        if seen.insert(left.clone()) {
             all.push(left);
         }
     }

@@ -79,6 +79,7 @@ impl Rules {
     }
 
     pub fn push(&mut self, rule: Rule) {
+        assert!(rule.pos.len() < (1 << 30), "rule has too many positive literals");
         let count = rule.pos.len() as u32;
         match &rule.head {
             Head::Constraint => self.words.push(count << 2 | CONSTRAINT),

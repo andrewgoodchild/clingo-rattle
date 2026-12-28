@@ -608,8 +608,8 @@ impl<'a> Parser<'a> {
             "minimize" | "minimise" => self.optimize(false, program),
             "maximize" | "maximise" => self.optimize(true, program),
             "show" => {
-                let before = program.shown.clone();
-                if program.shown.is_none() {
+                let was_none = program.shown.is_none();
+                if was_none {
                     program.shown = Some(Vec::new());
                 }
                 if self.takes(".") {
@@ -625,7 +625,9 @@ impl<'a> Parser<'a> {
                     }
                     return Ok(());
                 }
-                program.shown = before;
+                if was_none {
+                    program.shown = None;
+                }
                 let line = self.line();
                 let head = Head::Atom(Term::Fun(SHOW.to_string(), vec![self.term()?]));
                 let is_bare = self.sees(".");
@@ -727,10 +729,12 @@ impl<'a> Parser<'a> {
                 let name = self.name()?;
                 let mut parameters = Vec::new();
                 if self.takes("(") {
-                    while !self.sees(")") {
-                        parameters.push(self.name()?);
-                        if !self.takes(",") {
-                            break;
+                    if !self.sees(")") {
+                        loop {
+                            parameters.push(self.name()?);
+                            if !self.takes(",") {
+                                break;
+                            }
                         }
                     }
                     self.expect(")")?;
@@ -949,8 +953,19 @@ impl<'a> Parser<'a> {
         }
         let mut tuple = Vec::new();
         for it in all.iter() {
-            if let Literal::Compare(a, rel, b) = it {
-                tuple.extend([Term::Num(3 + *rel as i64), a.clone(), b.clone()]);
+            match it {
+                Literal::Compare(a, rel, b) => tuple.extend([Term::Num(3 + *rel as i64), a.clone(), b.clone()]),
+                Literal::Aggregate(agg) => {
+                    tuple.push(Term::Num(9 + agg.nots as i64));
+                    for member in agg.members.iter() {
+                        for lit in member.condition.iter() {
+                            if let Literal::Compare(a, rel, b) = lit {
+                                tuple.extend([Term::Num(3 + *rel as i64), a.clone(), b.clone()]);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         vec![(tuple, all)]
@@ -1327,6 +1342,12 @@ impl<'a> Parser<'a> {
         }
         let start = self.at;
         self.step();
+        if is_minus {
+            if let Token::Num(it) = *self.peek() {
+                self.step();
+                return Ok(Term::Num(-it));
+            }
+        }
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return Err(format!("line {}: this term nests too deeply", self.line()));
@@ -1334,7 +1355,7 @@ impl<'a> Parser<'a> {
         let of = self.unary()?;
         self.depth -= 1;
         Ok(match of {
-            Term::Num(it) if is_minus => Term::Num(-it),
+            Term::Num(it) if is_minus => Term::Num((-it) as i32 as i64),
             _ if is_minus => Term::Neg(Box::new(of), self.since(start)),
             _ => Term::Not(Box::new(of), self.since(start)),
         })
@@ -1376,6 +1397,9 @@ impl<'a> Parser<'a> {
         let (token, start) = (self.peek().clone(), self.at);
         match token {
             Token::Num(it) => {
+                if it > i32::MAX as i64 {
+                    return Err(format!("line {}: this number doesn't fit in 32 bits", self.line()));
+                }
                 self.step();
                 Ok(Term::Num(it))
             }

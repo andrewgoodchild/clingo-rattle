@@ -3,7 +3,6 @@
 
     toolchain/states.py CLINGO/libgringo/gen/src/input/nongroundgrammar/grammar.cc
 """
-import ast
 import pathlib
 import re
 import sys
@@ -30,13 +29,51 @@ NOTICE = '''//! The states of clingo's parser, for `wording`. `toolchain/states.
 '''
 
 
+def require(pattern, source, label, flags=0):
+    match = re.search(pattern, source, flags)
+    if not match:
+        sys.exit(f"could not find {label} in Bison output")
+    return match[1]
+
+
 def table(source, name):
-    inside = re.search(rf"parser::{name}_\[\] = \{{(.*?)\}};", source, re.S)[1]
+    inside = require(rf"parser::{name}_\[\] = \{{(.*?)\}};", source, f"table {name}", re.S)
     return [int(it) for it in inside.split(",") if it.strip()]
 
 
 def number(source, name):
-    return int(re.search(rf"parser::{name}_ = (-?\d+);", source)[1])
+    return int(require(rf"parser::{name}_ = (-?\d+);", source, f"constant {name}"))
+
+
+def unescape_c_string(literal):
+    """Unescapes a C string literal from Bison's yytname_ table without relying on Python's ast.literal_eval."""
+    out = []
+    i, n = 1, len(literal) - 1
+    simple = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'", "?": "?", "a": "\a", "b": "\b", "f": "\f", "v": "\v"}
+    while i < n:
+        ch = literal[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        nxt = literal[i + 1]
+        if nxt in simple:
+            out.append(simple[nxt])
+            i += 2
+        elif nxt == "x":
+            m = re.match(r"[0-9a-fA-F]+", literal[i + 2 : n])
+            if not m:
+                sys.exit(f"bad hex escape in {literal!r}")
+            out.append(chr(int(m[0], 16)))
+            i += 2 + len(m[0])
+        elif "0" <= nxt <= "7":
+            m = re.match(r"[0-7]{1,3}", literal[i + 1 : n])
+            out.append(chr(int(m[0], 8)))
+            i += 1 + len(m[0])
+        else:
+            out.append(nxt)
+            i += 2
+    return "".join(out)
 
 
 def shown(name):
@@ -49,7 +86,7 @@ def shown(name):
 
 def rule(source, text):
     """The number of the rule that Bison describes like this."""
-    return int(re.search(rf"case (\d+): // {re.escape(text)}\n", source)[1])
+    return int(require(rf"case (\d+): // {re.escape(text)}\n", source, f"rule {text!r}"))
 
 
 def written(about, name, kind, values):
@@ -63,15 +100,23 @@ def written(about, name, kind, values):
 
 
 def main():
-    source = pathlib.Path(sys.argv[1]).read_text()
-    names = re.search(r"parser::yytname_\[\] = \{(.*?)\};", source, re.S)[1]
-    names = [ast.literal_eval(it) for it in re.findall(r'"(?:[^"\\]|\\.)*"', names)]
+    if len(sys.argv) != 2:
+        sys.exit("usage: toolchain/states.py CLINGO/libgringo/gen/src/input/nongroundgrammar/grammar.cc")
+    grammar_cc = pathlib.Path(sys.argv[1])
+    if not grammar_cc.is_file():
+        sys.exit(f"file not found: {grammar_cc}")
+    source = grammar_cc.read_text()
+    names = require(r"parser::yytname_\[\] = \{(.*?)\};", source, "yytname_", re.S)
+    names = [unescape_c_string(it) for it in re.findall(r'"(?:[^"\\]|\\.)*"', names)]
     tokens = names[: names.index("$accept")]
     parts = [NOTICE]
+    grammar_hh = grammar_cc.parent / "grammar.hh"
+    if not grammar_hh.is_file():
+        sys.exit(f"file not found: {grammar_hh}")
     for about, name, value in [
         ("In `ACTIONS`, for a state that needs no next token.", "NO_ACTIONS", number(source, "yypact_ninf")),
         ("In `TABLE`, for an error.", "WRONG", number(source, "yytable_ninf")),
-        ("The state in which all is read.", "DONE", int(re.search(r"\byyfinal_ = (\d+)", (pathlib.Path(sys.argv[1]).parent / "grammar.hh").read_text())[1])),
+        ("The state in which all is read.", "DONE", int(require(r"\byyfinal_ = (\d+)", grammar_hh.read_text(), "yyfinal_"))),
         ("The rule for a lone `.`, which is an error.", "LONE", rule(source, 'statement: "."')),
         ("The rules that change how theories are read.", "TO_THEORY", rule(source, "enable_theory_lexing: %empty")),
         ("", "TO_DEFINITION", rule(source, "enable_theory_definition_lexing: %empty")),

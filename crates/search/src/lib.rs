@@ -1336,21 +1336,34 @@ impl<'a> Way<'a> {
 
     fn decide(&mut self) -> bool {
         let hints = &self.setup.hints;
-        let mut wanted = None;
-        if !hints.is_empty() {
-            wanted = helpers::choose(hints, &self.solver);
-        }
+        let hinted = if !hints.is_empty() { helpers::choose(hints, &self.solver) } else { None };
+        let mut wanted = match hinted {
+            Some((level, _, lit)) if level > 0 => Some(lit),
+            _ => None,
+        };
         if wanted.is_none() {
             while let Some(lit) = self.solver.pick() {
                 if !hints.is_empty() && helpers::is_last(hints, &self.solver, lit / 2) {
                     self.late.push(lit / 2);
                     continue;
                 }
+                if let Some((0, score, hlit)) = hinted {
+                    if score > self.solver.activity(lit / 2) {
+                        self.solver.put_back(lit / 2);
+                        wanted = Some(hlit);
+                        break;
+                    }
+                }
                 wanted = Some(match helpers::sign(hints, &self.solver, lit / 2) {
                     Some(it) => 2 * (lit / 2) + !it as usize,
                     None => lit,
                 });
                 break;
+            }
+            if wanted.is_none() {
+                if let Some((_, _, hlit)) = hinted {
+                    wanted = Some(hlit);
+                }
             }
             for var in std::mem::take(&mut self.late) {
                 if wanted.is_none() {
@@ -1476,9 +1489,10 @@ impl<'a> Way<'a> {
             }
             let mut steps = Vec::new();
             if !self.eithers.is_empty() {
-                match smaller::find(self.rules, self.eithers, &model) {
-                    Ok(it) => steps = it,
-                    Err(inside) => {
+                match smaller::find(self.rules, self.eithers, &model, &|| self.is_stopped() || self.is_halted()) {
+                    None => return if self.is_stopped() { Event::Stopped } else { Event::Pause },
+                    Some(Ok(it)) => steps = it,
+                    Some(Err(inside)) => {
                         let lost: Vec<usize> = (0..self.atoms).filter(|it| model[*it] && !inside[*it]).collect();
                         self.learn_lost(&lost);
                         continue;

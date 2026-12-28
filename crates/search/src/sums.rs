@@ -51,6 +51,9 @@ impl Sums {
             let mut low = 0;
             let mut items: Vec<(Lit, i64)> = Vec::new();
             for (weight, atom, is_true) in all.iter() {
+                if *weight == 0 {
+                    continue;
+                }
                 // What a negative number takes away is there without the item.
                 low += (*weight).min(0);
                 items.push((if *is_true == (*weight > 0) { 2 * *atom } else { 2 * *atom + 1 }, weight.abs()));

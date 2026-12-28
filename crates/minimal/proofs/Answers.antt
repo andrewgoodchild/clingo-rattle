@@ -7,9 +7,9 @@ from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 use Rattle.minimal.crate.needs {𝓁} as goal
 from Rattle.core.specs.Lemmas.Auto use with_elements
 from Rattle.minimal.crate.proofs.Sets use
-    adds_head, all_append, any_out, chosen_one, count_most, drops_atom, has_inside, next_of, none_within, one_holds,
-    set_within
-from Rattle.minimal.specs use Between, Outside, Rest, Within, all_in, has, lacks
+    adds_head, all_append, any_out, below_marked, below_step, chosen_one, count_most, drops_atom, has_inside,
+    next_of, one_holds, set_below, set_marked, zero_below
+from Rattle.minimal.specs use Below, Between, Marked, Outside, Rest, Within, all_in, has, lacks
 use Rattle.minimal.specs as specs
 from Rattle.stable.specs use Has_head
 from native.List use get_elem?
@@ -25,14 +25,28 @@ count-overflow_add-total known =
     let most = count_most known.args.set.now known.args.atoms.now in
     omega (most, known.loop-atom.invariant, known.ranges.atoms-length, known.wide_words.address_space)
 
-pub add-returns : goal.add-returns-goal
-add-returns known X has_atom within = elim known.if-atom-len.branch [
-  | inl way ↦
-      let is_inside = subst (λ it. known.args.atom < it) known.len.ensures.value way.if-atom-len.is in
-      subst (λ it. Within it X) (sym (known.end-set ∙ way.set-is))
-        (set_within known.args.set.old known.args.atom X is_inside has_atom within)
-  | inr way ↦ subst (λ it. Within it X) (sym (known.end-set ∙ way.set-is)) within
+pub has_mark-returns : goal.has_mark-returns-goal
+has_mark-returns known is = elim known.if-atom-len.branch [
+  | inl way ↦ grind with_elements
+  | inr way ↦ absurd (grind_qf)
 ]
+
+pub add-returns : goal.add-returns-goal
+add-returns known =
+    (λ below. elim known.if-atom-len.branch [
+      | inl way ↦
+          let is_inside = subst (λ it. known.args.atom < it) known.len.ensures.value way.if-atom-len.is in
+          subst (λ it. Below it (known.args.mark + 1)) (sym (known.end-set ∙ way.set-is))
+            (set_below known.args.set.old known.args.mark known.args.atom is_inside below)
+      | inr way ↦ subst (λ it. Below it (known.args.mark + 1)) (sym (known.end-set ∙ way.set-is)) below
+    ],
+    λ X has_atom marked. elim known.if-atom-len.branch [
+      | inl way ↦
+          let is_inside = subst (λ it. known.args.atom < it) known.len.ensures.value way.if-atom-len.is in
+          subst (λ it. Marked it known.args.mark X) (sym (known.end-set ∙ way.set-is))
+            (set_marked known.args.set.old known.args.mark known.args.atom X is_inside has_atom marked)
+      | inr way ↦ subst (λ it. Marked it known.args.mark X) (sym (known.end-set ∙ way.set-is)) marked
+    ])
 
 pub atoms_of-loop-atom-preserved : goal.atoms_of-loop-atom-preserved-goal
 atoms_of-loop-atom-preserved known X is =
@@ -55,60 +69,89 @@ atoms_of-returns known X is atom is_in =
       (omega (has_inside known.args.model.now atom is_in, known.loop-atom-test.is, known.len.ensures.value)) is_in
 
 pub conclude-returns : goal.conclude-returns-goal
-conclude-returns known _ X holds inside (within, outside) =
+conclude-returns known =
     let body = known.args.body.now in
     let heads = known.args.heads.now in
     let atom = known.args.atom in
-    let has_body = known.has_rest.ensures.value known.if-not-has_rest.is X within in
-    let lacks_heads = known.lacks_rest.ensures.value known.if-not-lacks_rest.is X inside outside in
-    elim known.if-is_head.branch [
+    let mark = known.args.mark in
+    let has_body = known.has_rest.ensures.value known.if-not-has_rest.is in
+    let lacks_heads = known.lacks_rest.ensures.value known.if-not-lacks_rest.is in
+    (λ below. elim known.if-is_head.branch [
+      | inl way ↦
+          subst (λ it. Below it (mark + 1)) (sym (known.end-there ∙ way.there-is)) (way.add.ensures.value.0 below)
+      | inr way ↦
+          subst (λ it. Below it (mark + 1)) (sym (known.end-there ∙ way.there-is)) below
+    ],
+    λ below. elim known.if-is_head.branch [
+      | inl way ↦
+          subst (λ it. Below it (mark + 1)) (sym (known.end-gone ∙ way.gone-is)) below
+      | inr way ↦
+          subst (λ it. Below it (mark + 1)) (sym (known.end-gone ∙ way.gone-is)) (way.add-else-is_head.ensures.value.0 below)
+    ],
+    λ _ X holds inside (within, outside). elim known.if-is_head.branch [
       | inl way ↦
           let is_in = adds_head X body heads atom holds
-                (subst (λ it. Rest (not it) atom X body) way.if-is_head.is has_body)
-                (subst (λ it. Rest it atom (lacks X) heads) way.if-is_head.is lacks_heads) in
-          (subst (λ it. Within it X) (sym (known.end-there ∙ way.there-is)) (way.add.ensures.value X is_in within),
-           subst (λ it. Outside it X) (sym (known.end-gone ∙ way.gone-is)) outside)
+                (subst (λ it. Rest (not it) atom X body) way.if-is_head.is (has_body X within))
+                (subst (λ it. Rest it atom (lacks X) heads) way.if-is_head.is (lacks_heads X inside outside)) in
+          (subst (λ it. Marked it mark X) (sym (known.end-there ∙ way.there-is)) (way.add.ensures.value.1 X is_in within),
+           subst (λ it. Outside it mark X) (sym (known.end-gone ∙ way.gone-is)) outside)
       | inr way ↦
           let is_out = drops_atom X body heads atom holds
-                (subst (λ it. Rest (not it) atom X body) way.if-is_head.is has_body)
-                (subst (λ it. Rest it atom (lacks X) heads) way.if-is_head.is lacks_heads) in
-          (subst (λ it. Within it X) (sym (known.end-there ∙ way.there-is)) within,
-           subst (λ it. Outside it X) (sym (known.end-gone ∙ way.gone-is))
-             (way.add-else-is_head.ensures.value (lacks X) is_out outside))
-    ]
+                (subst (λ it. Rest (not it) atom X body) way.if-is_head.is (has_body X within))
+                (subst (λ it. Rest it atom (lacks X) heads) way.if-is_head.is (lacks_heads X inside outside)) in
+          (subst (λ it. Marked it mark X) (sym (known.end-there ∙ way.there-is)) within,
+           subst (λ it. Outside it mark X) (sym (known.end-gone ∙ way.gone-is))
+             (way.add-else-is_head.ensures.value.1 (lacks X) is_out outside))
+    ])
 
 pub by_choice-returns : goal.by_choice-returns-goal
-by_choice-returns known is X closed inside between =
+by_choice-returns known =
     let rule = known.element-rules.value in
     let model = known.args.model.now in
+    let mark = known.args.mark in
     let neg = subst (λ it. specs.has_none model it ≡ true) known.deref.ensures.value
                 (sym known.has_none.ensures.value ∙ known.if-not-has_none.is) in
     let picked = sym known.has.ensures.value ∙ known.if-not-has.is in
     let place = subst (λ it. get_elem? it known.args.place ≡ some known.element-value.value)
                   known.deref-head.ensures.value known.element-value.is in
-    let gives : all_in X rule.pos ≡ true → X known.element-value.value ≡ true =
-          λ has_body.
-            chosen_one model X known.in-Among.field-0.atoms known.args.place known.element-value.value
-              (subst (Has_head model X) known.in-Among.is (closed known.args.at rule known.element-rules.is has_body neg))
-              place picked in
-    let holds = one_holds X rule.pos known.element-value.value gives in
-    let new = known.conclude.ensures.value is X
-                (subst (λ it. specs.clause_holds X it (known.element-value.value ∷ []) ≡ true)
-                  (sym known.deref-2.ensures.value) holds)
-                inside between in
-    (subst (λ it. Within it X) (sym known.end-there) new.0, subst (λ it. Outside it X) (sym known.end-gone) new.1)
+    (λ below. subst (λ it. Below it (mark + 1)) (sym known.end-there) (known.conclude.ensures.value.0 below),
+     λ below. subst (λ it. Below it (mark + 1)) (sym known.end-gone) (known.conclude.ensures.value.1 below),
+     λ is X closed inside between.
+       let gives : all_in X rule.pos ≡ true → X known.element-value.value ≡ true =
+             λ has_body.
+               chosen_one model X known.in-Among.field-0.atoms known.args.place known.element-value.value
+                 (subst (Has_head model X) known.in-Among.is (closed known.args.at rule known.element-rules.is has_body neg))
+                 place picked in
+       let holds = one_holds X rule.pos known.element-value.value gives in
+       let new = known.conclude.ensures.value.2 is X
+                   (subst (λ it. specs.clause_holds X it (known.element-value.value ∷ []) ≡ true)
+                     (sym known.deref-2.ensures.value) holds)
+                   inside between in
+       (subst (λ it. Marked it mark X) (sym known.end-there) new.0,
+        subst (λ it. Outside it mark X) (sym known.end-gone) new.1))
 
 pub follows-loop-it-init : goal.follows-loop-it-init-goal
-follows-loop-it-init known X _ _ has_body lacks_heads =
-    let start = subst (λ it. Within it X) (sym known.deref_mut.ensures.before)
-                  (subst (λ it. Within it X) (sym known.vec!from_zero-there.ensures.elements) (none_within known.vec!len.result X)) in
-    let start-2 = subst (λ it. Within it (lacks X)) (sym known.deref_mut-2.ensures.before)
-                    (subst (λ it. Within it (lacks X)) (sym known.vec!from_zero-gone.ensures.elements)
-                      (none_within known.vec!len-2.result (lacks X))) in
-    (subst (λ it. Within it X) known.deref_mut.ensures.after
-       (known.add_all.ensures.value X
-         (subst (λ it. all_in X it ≡ true) (sym known.deref.ensures.value) has_body) start),
-     subst (λ it. Within it (lacks X)) known.deref_mut-2.ensures.after
-       (known.add_all-2.ensures.value (lacks X)
-         (subst (λ it. all_in (lacks X) it ≡ true) (sym known.deref-2.ensures.value)
-           (any_out X known.element-steps.value.clause.heads lacks_heads)) start-2))
+follows-loop-it-init known =
+    let idx = known.args.index in
+    let mk = known.mark.is in
+    (λ below atom.
+       let h = known.add_all.ensures.value.0 (subst (λ it. Below known.args.there.old (it + 1)) (sym mk) (below_step known.args.there.old (idx + 1) below)) atom in
+       omega (h, mk),
+     λ below atom.
+       let h = known.add_all-2.ensures.value.0 (subst (λ it. Below known.args.gone.old (it + 1)) (sym mk) (below_step known.args.gone.old (idx + 1) below)) atom in
+       omega (h, mk),
+     λ below_there below_gone X _ _ has_body lacks_heads.
+       let start = subst (λ it. Marked known.args.there.old it X) (sym mk) (below_marked known.args.there.old (idx + 1) X below_there) in
+       let start-2 = subst (λ it. Marked known.args.gone.old it (lacks X)) (sym mk) (below_marked known.args.gone.old (idx + 1) (lacks X) below_gone) in
+       (known.add_all.ensures.value.1 X
+          (subst (λ it. all_in X it ≡ true) (sym known.deref.ensures.value) has_body) start,
+        known.add_all-2.ensures.value.1 (lacks X)
+          (subst (λ it. all_in (lacks X) it ≡ true) (sym known.deref-2.ensures.value)
+            (any_out X known.element-steps.value.clause.heads lacks_heads)) start-2))
+
+pub is_minimal-loop-index-init : goal.is_minimal-loop-index-init-goal
+is_minimal-loop-index-init known =
+    (omega,
+     subst (λ it. Below it 1) (sym known.vec!from_zero-there.ensures.elements) (zero_below known.vec!len.result),
+     subst (λ it. Below it 1) (sym known.vec!from_zero-gone.ensures.elements) (zero_below known.vec!len-2.result),
+     λ _ _ i _ is _. absurd (omega is))
