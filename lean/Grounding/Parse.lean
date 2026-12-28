@@ -438,7 +438,12 @@ def comparison (env : Env) (n : Nat) (sign : Sign) (left : Term) (toks : List To
   match out with
   | [] => if isAtom left then return ([.atom sign (env.atom left)], rest) else fail "expected a comparison" rest
   | [_] => return (out, rest)
-  | _ => if sign = .neg then fail "`not` of a chain of comparisons isn't supported" rest else return (out.reverse, rest)
+  | _ =>
+    if sign = .neg then fail "`not` of a chain of comparisons isn't supported" rest
+    -- Both comparisons of such a term are about the same one of its values.
+    else if out.dropLast.any fun | .cmp a _ _ => !a.isSingle | _ => false then
+      fail "an interval or a pool inside a chain of comparisons isn't supported" rest
+    else return (out.reverse, rest)
 
 def zero : Term := .val (.num 0)
 
@@ -563,7 +568,11 @@ def widePart (env : Env) (n : Nat) (toks : List Token) : Read (List Lit × List 
     | (.neg, toks) => do
       let (left, rest) ← term n toks
       let (out, rest) ← chain env .pos n (env.term left) [] rest
-      if out.length < 2 then .error e else return (([], [notAll out.reverse]), rest)
+      if out.length < 2 then .error e
+      -- Clingo takes one rule for each of a pool's terms, and not one for all.
+      else if out.any fun | .cmp a _ b => !(a.isSingle && b.isSingle) | _ => false then
+        fail "an interval or a pool in `not` of a chain of comparisons isn't supported" rest
+      else return (([], [notAll out.reverse]), rest)
     | _ => .error e
 
 structure Body where
@@ -1012,7 +1021,8 @@ def freshName (toks : List Token) : String :=
 def constants (n : Nat) (out : List (String × Term)) : List Token → Except (String × Nat) (List (String × Term))
   | .directive .const :: toks => do
     let (it, _) ← constant n toks
-    constants n (if out.any (·.1 = it.1) then out else it :: out) toks
+    if out.any (·.1 = it.1) then fail s!"the constant `{it.1}` is defined twice" toks
+    constants n (it :: out) toks
   | _ :: toks => constants n out toks
   | [] => .ok out
 

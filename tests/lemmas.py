@@ -108,7 +108,8 @@ def main():
             if found:
                 print("---", text, *found, sep="\n", flush=True)
     print(f"{args.random} programs, {read} lemmas: {wrong} wrong, {slow} took too long")
-    sys.exit(1 if wrong else 0)
+    # On a busy machine a few may take too long, but not many.
+    sys.exit(1 if wrong or 20 * slow > args.random else 0)
 
 
 if __name__ == "__main__":

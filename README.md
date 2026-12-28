@@ -213,7 +213,7 @@ build/clingo [NUMBER] [-q] [--text] [--proof FILE] [--opt-mode=optN] [-c NAME=TE
 
 `--text` prints the ground program instead of answers. `--proof` writes a proof to the file that there are no more answers, or that none is better.
 
-`NUMBER` is how many models to print, 1 by default, and 0 for all. If models have costs, each one printed is better than the last, and the default is 0. The exit status is 10 if there is a model, 20 if there is none, 30 if there are some and all or the best were found, and 65 after an error.
+`NUMBER` is how many models to print, 1 by default, and 0 for all. If models have costs, each one printed is better than the last, and the default is 0. The exit status is 10 if there is a model, 20 if there is none, 30 if there are some and all or the best were found, and 65 after an error. After Ctrl-C, SIGTERM or the end of `--time-limit`, it ends its output as usual, and 1 is added to the status. A second signal ends it at once.
 
 ## The library
 
@@ -234,6 +234,7 @@ As with the command, every answer that the library gives has passed the proved c
 - **Some wording.** Syntax errors are told as clingo tells them, but for an unsafe variable, clingo prints the rule in its internal form, and this as it was written. A few notes are missing, such as `tuple ignored` for a `#sum` in a head.
 - **Negative weights in a head's `#sum+`.** Clingo says that it ignores such a tuple, and then counts it. Here its atom can't be chosen if there is a guard.
 - **Consequences of programs with costs.** With `-e brave` or `-e cautious`, these are about all cheapest answers here. In clingo they depend on the order in which it finds answers, and it warns about that.
+- **Dropping settled atoms while an external one is open.** Between two calls, clingo drops atoms that it has found to be false. Here that waits until all external atoms are released, since what is settled may depend on them. So a statement such as `#external e : s.` may still find `s` here.
 - **The form of `--text`.** Choices are printed one atom at a time, and aggregates where they are used, not as `#delayed`.
 - **Clingo's C++ classes** behind the C interface, such as `libgringo` and `libclasp`. Programs that link with these directly need the original.
 - **Platforms** other than macOS on Apple silicon.
@@ -301,7 +302,7 @@ This gives random programs, and those in `tests/programs`, to both solvers, and 
 
 `venv/bin/python tests/show.py` has official clingo solve programs as they are and as `groundcheck --show` prints them, and fails if any answer or cost differs. It tries each pair of operators, and damaged programs.
 
-`venv/bin/python tests/proof.py build/clingo` has the Lean checker read our proofs for random programs, and compares the answers that it confirms with official clingo's. It also adds constraints until no answer is left. It tries damaged and forged proofs too, and fails if one is accepted with other answers than clingo's.
+`venv/bin/python tests/proof.py build/clingo` has the Lean checker read our proofs for random programs, and compares the answers that it confirms with official clingo's. It also adds constraints until no answer is left. Some programs are hard enough that the solver forgets and shortens clauses. It tries damaged and forged proofs too, and fails if one is accepted with other answers than clingo's.
 
 `tests/upstream.py CLINGO_SOURCE --lua LUA_SOURCE` builds clingo's own program, Python module and C++ tests on our library, and runs clingo's own tests: 114 programs for the command, the 10 modules of Python tests, and the C++ tests of the library. All pass. The slowest, `lua/conformant3`, takes about 25 seconds. Clingo's examples were compared by hand, and give the same results, except that one was too slow for both after four minutes. Those that need a window or a network weren't tried.
 
@@ -317,6 +318,7 @@ These also compare with clingo's command, on random input:
 - `tests/lemmas.py`: that lemmas hold, with clingo reading them too.
 - `tests/formats.py`: DIMACS, OPB and `smodels`.
 - `tests/terms.py`: what `#show` shows, in answers, consequences and projection. It reads `--text` and `aspif` back, with both solvers.
+- `tests/signals.py`: that Ctrl-C, SIGTERM and `--time-limit` end each phase of a run as they should. It needs no clingo.
 - `tests/options.py`: which values each option takes, what is said about wrong ones, and how a search ends.
 
 `tests/codegen.py` checks the patched compiler, by comparing what random programs print with the same programs from `rustc`. A mistake there could make any program wrong, and no proof covers it.

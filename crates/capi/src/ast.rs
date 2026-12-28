@@ -47,13 +47,8 @@ impl Drop for Ast {
         if self.0.is_null() {
             return;
         }
-        let prev = self.node().owners.fetch_sub(1, AtomicOrdering::AcqRel);
-        if prev == 1 {
-            std::sync::atomic::fence(AtomicOrdering::Acquire);
+        if self.node().owners.fetch_sub(1, AtomicOrdering::AcqRel) == 1 {
             drop(unsafe { Box::from_raw(self.0) });
-        } else if prev == 0 {
-            // Defensive guard against double-release underflow.
-            self.node().owners.store(0, AtomicOrdering::Relaxed);
         }
     }
 }

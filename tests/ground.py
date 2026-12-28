@@ -327,7 +327,7 @@ def main():
             for kind, result, name, text, ground, why in found:
                 totals[kind, result] += 1
                 # These programs are small, so a check that takes 20 seconds is a fault, too.
-                wrong = (kind, result) in {("broken, other answers", "accepted"), ("ours", "timeout"), ("ours", "refused")}
+                wrong = (kind, result) in {("broken, other answers", "accepted"), ("ours", "timeout"), ("ours", "refused"), ("ours", "failed"), ("ours", "not grounded")}
                 unsound += wrong
                 surprising = kind in ("ours", "clingo") and result not in ("accepted", "not grounded")
                 if wrong or result in ("failed", "timeout") or surprising:

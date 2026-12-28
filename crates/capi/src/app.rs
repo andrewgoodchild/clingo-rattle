@@ -46,6 +46,8 @@ pub struct App {
     is_loud: bool,
     output: Output,
     began: f64,
+    /// When the time is up.
+    end: f64,
 }
 
 pub fn given(p: *const u8) -> Option<String> {
@@ -165,6 +167,11 @@ pub fn print(it: u64, found: &mut Found) -> Done {
     }
 }
 
+/// Whether the application's time is up. The alarm may ring a little earlier than this clock says.
+pub fn is_late(it: u64) -> bool {
+    it != 0 && glue_time() > unsafe { &*(it as *const App) }.end - 0.01
+}
+
 pub fn finish(it: u64, outcome: Outcome, effort: Effort, solving: f64, first: f64) {
     let it = unsafe { &mut *(it as *mut App) };
     it.printer.now = glue_time() - it.began;
@@ -187,6 +194,11 @@ fn incremental(ctl: &mut Ctl) -> Done {
     let mut step = 0;
     let mut bits = 0;
     loop {
+        // A search that ends at once doesn't look at the time.
+        if is_late(ctl.app) {
+            unsafe { &mut *(ctl.app as *mut App) }.printer.outcome.is_interrupted = true;
+            return Ok(());
+        }
         if step > 0 && bits & 8 != 0 {
             return Ok(());
         }
@@ -276,7 +288,7 @@ fn start(f: [u64; 8], args: &[String], data: u64) -> i32 {
     };
     let (name, version) = (text(NAME, "clingo"), text(VERSION, "5.8.0"));
     let limit = if f[LIMIT] == 0 { 20 } else { glue_call(f[LIMIT], data, 0, 0, 0, 0, 0, 0) as u32 };
-    let mut app = App { f, data, name, printer: Printer::new(), is_loud: true, output: Output::Solve, began };
+    let mut app = App { f, data, name, printer: Printer::new(), is_loud: true, output: Output::Solve, began, end: f64::INFINITY };
     let mut list = List { extras: Vec::new(), actions: Vec::new() };
     if app.has(REGISTER) {
         if let Err(it) = call(f[REGISTER], &[&mut list as *mut List as u64, data]) {
@@ -365,6 +377,7 @@ fn start(f: [u64; 8], args: &[String], data: u64) -> i32 {
         _ => {}
     }
     let alarm = if options.time_limit > 0 {
+        app.end = glue_time() + options.time_limit as f64;
         let flag = Arc::as_ptr(&ctl.stop) as *const u8;
         unsafe { glue_alarm_start(flag, options.time_limit as u32) }
     } else {

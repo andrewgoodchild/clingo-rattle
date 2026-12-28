@@ -2,14 +2,17 @@
 //! With `--text`, it prints the ground program instead. With `--proof FILE`, it writes why there are no more answers.
 //! If answers have costs, it looks for a cheapest one, or for all of these with `--opt-mode=optN`.
 
+mod watch;
+
 use engine::aspif::{Cursor, Reifier};
 use engine::options::{Options, Output};
 use engine::printer::{Format, Printer};
 use engine::{Control, Crew, Job, Outcome, Request, Solving};
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+use watch::Watch;
 
 const FAILED: i32 = 65;
 
@@ -71,7 +74,7 @@ struct App {
     control: Control,
     printer: Printer,
     out: Out,
-    stop: Arc<AtomicBool>,
+    watch: Arc<Watch>,
     began: Instant,
     proof: Option<String>,
     is_quiet: bool,
@@ -99,6 +102,7 @@ impl App {
         self.printer.now = self.began.elapsed().as_secs_f64();
         self.out.push(&self.printer.begin(self.control.config.opt_mode()?.0))?;
         self.out.flush()?;
+        self.watch.search();
         let began = Instant::now();
         self.control.is_proving = self.proof.is_some();
         self.control.take_lemmas()?;
@@ -106,7 +110,7 @@ impl App {
         let lemmas = self.control.lemma_writer(&prepared.shown)?;
         let names = prepared.names();
         let is_alone = self.is_single_shot || (!self.control.is_incremental && !self.control.grounder.has_open_externals());
-        let request = Request { stop: Some(self.stop.clone()), crew: Some(Arc::new(Threads { began: self.began })), is_proving: self.proof.is_some(), lemmas, is_alone, ..Request::default() };
+        let request = Request { stop: Some(self.watch.stop.clone()), crew: Some(Arc::new(Threads { began: self.began })), is_proving: self.proof.is_some(), lemmas, is_alone, ..Request::default() };
         let mut solving = Solving::new(&prepared, &names, &self.control.config, request)?;
         self.control.write_inner(&mut solving.search)?;
         for it in solving.doubts.iter().filter(|_| !self.is_quiet) {
@@ -127,8 +131,10 @@ impl App {
         self.printer.solving += began.elapsed().as_secs_f64();
         self.printer.worked(solving.search.effort());
         self.printer.now = self.began.elapsed().as_secs_f64();
+        self.printer.has_limit &= !self.watch.is_signal.load(Ordering::Relaxed);
         self.out.push(&self.printer.end(solving.outcome))?;
         self.out.flush()?;
+        self.watch.rest(Some(self.printer.clone()));
         if let Some(file) = &self.proof {
             match solving.search.proof() {
                 Some(proof) => std::fs::write(file, &proof).map_err(|error| format!("{file}: {error}"))?,
@@ -149,7 +155,15 @@ impl App {
 
     fn run(&mut self) -> Result<(), String> {
         if self.control.is_incremental {
-            return engine::incremental(self, |it| &mut it.control, |it| it.solve());
+            return engine::incremental(self, |it| &mut it.control, |it| {
+                let mut out = it.solve()?;
+                // A search that ends at once doesn't look at this.
+                if it.watch.stop.load(Ordering::Relaxed) {
+                    out.is_interrupted = true;
+                    it.printer.outcome.is_interrupted = true;
+                }
+                Ok(out)
+            });
         }
         self.control.ground(&[("base".to_string(), Vec::new())]).map_err(ungrounded)?;
         warn(&mut self.control, self.is_quiet, &self.silent);
@@ -187,6 +201,7 @@ fn run() -> Result<i32, String> {
         print!("{}", version());
         return Ok(0);
     }
+    let watch = Watch::new(began);
     let given = options.files.clone();
     if options.files.is_empty() {
         options.files.push("-".to_string());
@@ -206,6 +221,12 @@ fn run() -> Result<i32, String> {
         out.flush()?;
     }
 
+    if options.time_limit > 0 {
+        watch.limit(options.time_limit);
+    }
+    if head_emitted {
+        watch.rest(Some(options.printer.clone()));
+    }
     ground?;
     for it in options.shows.iter() {
         control.add("base", &[], it).map_err(unread)?;
@@ -248,19 +269,12 @@ fn run() -> Result<i32, String> {
         out.push(&options.printer.head("clingo version 5.8.0 (clingo-rattle)", &given))?;
         out.flush()?;
     }
-    let stop = Arc::new(AtomicBool::new(false));
-    if options.time_limit > 0 {
-        let (stop, limit) = (stop.clone(), options.time_limit);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(limit));
-            stop.store(true, Ordering::Relaxed);
-        });
-    }
+    watch.rest(Some(options.printer.clone()));
     let mut app = App {
         control,
         printer: options.printer,
         out,
-        stop,
+        watch,
         began,
         proof: options.proof,
         is_quiet: options.is_quiet_about_warnings,
@@ -269,6 +283,8 @@ fn run() -> Result<i32, String> {
         is_single_shot: options.is_single_shot,
     };
     let run_result = app.run();
+    // From here on, this writes the end, and not the watch.
+    app.watch.search();
     if let Err(error) = run_result {
         if !head_emitted {
             let has_stats = app.control.config.stats() > 0;

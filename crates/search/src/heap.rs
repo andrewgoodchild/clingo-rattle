@@ -31,12 +31,11 @@ impl Heap {
     /// Makes the order differ from that of others with other numbers.
     pub fn vary(&mut self, number: usize) {
         self.keep = KEEP[number % KEEP.len()];
-        let scale = self.activity.iter().copied().fold(self.step, f64::max);
-        let mut random = (number as u64).wrapping_add(1);
+        let mut random = number as u64;
         for it in self.activity.iter_mut() {
             // (Knuth's generator)
             random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            *it += scale * (random >> 44) as f64 / (1u64 << 20) as f64;
+            *it += self.step * (random >> 44) as f64 / (1u64 << 20) as f64;
         }
         for i in (0..self.heap.len() / 2).rev() {
             self.sink(i);

@@ -504,7 +504,7 @@ impl<'a> Parser<'a> {
             let mut body = vec![Literal::Atom(0, whole.clone())];
             body.extend(more.iter().cloned());
             rule(&atom, body);
-            needs.push(if more.is_empty() { Literal::Atom(0, atom) } else { conditional(Literal::Atom(0, atom), more) });
+            needs.push(if more.is_empty() { Literal::Atom(0, atom) } else { conditional(vec![Literal::Atom(0, atom)], more) });
         }
         rule(&whole, needs);
         Element { atom: whole, condition: it.condition.clone() }
@@ -542,6 +542,27 @@ impl<'a> Parser<'a> {
             Term::Abs(a, at) => Term::Abs(Box::new(self.single(a, more)), at.clone()),
             _ => term.clone(),
         }
+    }
+
+    /// These comparisons, which are a chain, with a variable for each pool or interval. So that has one value at a time, on
+    /// both of its sides. `needs` gets what these variables are.
+    fn shared(&mut self, chain: Vec<Literal>, needs: &mut Vec<Literal>) -> Vec<Literal> {
+        let (mut out, mut last) = (Vec::new(), None);
+        for it in chain {
+            out.push(match it {
+                Literal::Compare(a, rel, b) => {
+                    let a = match last.take() {
+                        Some(it) => it,
+                        None => self.single(&a, needs),
+                    };
+                    let b = self.single(&b, needs);
+                    last = Some(b.clone());
+                    Literal::Compare(a, rel, b)
+                }
+                _ => it,
+            });
+        }
+        out
     }
 
     /// A weight, perhaps a priority, and the rest of a tuple.
@@ -789,7 +810,7 @@ impl<'a> Parser<'a> {
                     }
                     text = self.theory_text();
                 }
-                elements.push(TheoryElement { tuple, condition });
+                elements.extend(apart(condition).into_iter().map(|condition| TheoryElement { tuple: tuple.clone(), condition }));
                 if !text.has_more(b';', b'}')? {
                     break;
                 }
@@ -890,7 +911,7 @@ impl<'a> Parser<'a> {
             match all.pop() {
                 Some(Literal::Atom(0, atom)) => {
                     let element = self.element(atom)?;
-                    out.elements.push(element);
+                    out.elements.extend(ways(element));
                 }
                 Some(last) => {
                     if self.sees(":") && !matches!(last, Literal::Aggregate(_) | Literal::Theory(_, _)) {
@@ -939,8 +960,9 @@ impl<'a> Parser<'a> {
         Ok(Element { atom, condition })
     }
 
-    /// The tuple by which a literal counts in `{..}`, and its conditions, once for each part of a pool.
-    fn counted(&mut self, all: Vec<Literal>) -> Vec<(Vec<Term>, Vec<Literal>)> {
+    /// The tuple by which a literal counts in `{..}`, and its conditions, once for each part of a pool. `which` is a number
+    /// that no other one there has.
+    fn counted(&mut self, all: Vec<Literal>, which: usize) -> Vec<(Vec<Term>, Vec<Literal>)> {
         if let [Literal::Atom(nots, atom)] = &all[..] {
             let nots = *nots;
             let mut out = Vec::new();
@@ -951,24 +973,19 @@ impl<'a> Parser<'a> {
             }
             return out;
         }
-        let mut tuple = Vec::new();
-        for it in all.iter() {
-            match it {
-                Literal::Compare(a, rel, b) => tuple.extend([Term::Num(3 + *rel as i64), a.clone(), b.clone()]),
-                Literal::Aggregate(agg) => {
-                    tuple.push(Term::Num(9 + agg.nots as i64));
-                    for member in agg.members.iter() {
-                        for lit in member.condition.iter() {
-                            if let Literal::Compare(a, rel, b) = lit {
-                                tuple.extend([Term::Num(3 + *rel as i64), a.clone(), b.clone()]);
-                            }
-                        }
-                    }
+        // Each comparison counts on its own, and once for each value of a pool or an interval.
+        let mut needs = Vec::new();
+        let own = if all.len() == 1 { self.shared(all, &mut needs) } else { all };
+        let mut tuple = vec![Term::Num(3 + which as i64)];
+        for it in own.iter().flat_map(|it| if let Literal::Aggregate(it) = it { &it.members[0].condition[..] } else { std::slice::from_ref(it) }) {
+            if let Literal::Compare(a, _, b) = it {
+                if !has_many(b) {
+                    tuple.extend([a.clone(), b.clone()]);
                 }
-                _ => {}
             }
         }
-        vec![(tuple, all)]
+        needs.extend(own);
+        vec![(tuple, needs)]
     }
 
     /// `{a : c; b} >= 1`, or `#sum{1 : a : c; 2 : b} >= 1`, after a guard on its left.
@@ -1002,9 +1019,10 @@ impl<'a> Parser<'a> {
                     // This can't be chosen, but it counts.
                     has_others = true;
                     let condition = self.element(Term::Num(0))?.condition;
-                    for (own, mut all) in self.counted(literals) {
+                    for (own, mut all) in self.counted(literals, members.len()) {
                         all.extend(condition.iter().cloned());
-                        members.push(Member { place: Place::default(), tuple: if is_set { own } else { tuple.clone() }, is_atom: false, condition: all });
+                        let tuple = if is_set { own } else { tuple.clone() };
+                        members.extend(apart(all).into_iter().map(|condition| Member { place: Place::default(), tuple: tuple.clone(), is_atom: false, condition }));
                     }
                     if !self.has_more()? {
                         break;
@@ -1039,7 +1057,7 @@ impl<'a> Parser<'a> {
                 condition.push(Literal::Atom(0, atom.clone()));
                 condition.extend(element.condition.iter().cloned());
                 let tuple = if is_set { vec![Term::Num(0), atom] } else { tuple.clone() };
-                members.push(Member { place: place.clone(), tuple, is_atom: is_set, condition });
+                members.extend(apart(condition).into_iter().map(|condition| Member { place: place.clone(), tuple: tuple.clone(), is_atom: is_set, condition }));
             }
             if let (Fold::Sum | Fold::SumPlus, Some(it), true) = (fold, tuple.first(), is_single || !is_plain) {
                 if !matches!(it, Term::Num(_)) {
@@ -1053,7 +1071,7 @@ impl<'a> Parser<'a> {
                 }
             }
             if has_weight && !is_ignored {
-                elements.push(element);
+                elements.extend(ways(element));
             }
         }
         self.place_empty(&mut members, whole);
@@ -1090,13 +1108,21 @@ impl<'a> Parser<'a> {
             let count = all.len();
             self.literal(in_body, &mut all)?;
             if in_body && self.takes(":") {
-                let literal = match all.pop() {
-                    Some(it) if all.len() == count && !matches!(it, Literal::Aggregate(_) | Literal::Theory(_, _)) => it,
-                    _ => return self.fail("one literal before a condition, and"),
+                let own = all.split_off(count);
+                let is_plain = |it: &Literal| match it {
+                    Literal::Aggregate(it) => is_chain(it),
+                    Literal::Theory(_, _) => false,
+                    _ => true,
                 };
+                if own.is_empty() || !own.iter().all(is_plain) {
+                    return self.fail("one literal before a condition, and");
+                }
+                if own.len() > 1 && own.iter().any(|it| matches!(it, Literal::Compare(_, _, b) if has_many(b))) {
+                    return self.unsupported("an interval or a pool in a chain of comparisons before a condition");
+                }
                 let is_bare = self.sees(";") || self.sees(".");
                 let condition = if is_bare { Vec::new() } else { self.literals(false)? };
-                all.push(conditional(literal, condition));
+                all.push(conditional(own, condition));
                 if !self.takes(";") {
                     return Ok(all);
                 }
@@ -1173,7 +1199,7 @@ impl<'a> Parser<'a> {
                 let mut literals = Vec::new();
                 self.literal(false, &mut literals)?;
                 is_atom = matches!(literals[..], [Literal::Atom(_, _)]);
-                heads = self.counted(literals);
+                heads = self.counted(literals, members.len());
             } else {
                 let mut tuple = Vec::new();
                 if !self.sees(":") {
@@ -1189,7 +1215,7 @@ impl<'a> Parser<'a> {
             let more = if has_condition { self.literals(false)? } else { Vec::new() };
             for (tuple, mut condition) in heads {
                 condition.extend(more.iter().cloned());
-                members.push(Member { place: place.clone(), tuple, is_atom, condition });
+                members.extend(apart(condition).into_iter().map(|condition| Member { place: place.clone(), tuple: tuple.clone(), is_atom, condition }));
             }
             if !self.has_more()? {
                 break;
@@ -1272,15 +1298,16 @@ impl<'a> Parser<'a> {
             all.push(Literal::Compare(left, rel, right.clone()));
             left = right;
         }
-        if nots == 1 && all.len() > start {
-            let mut own = all.split_off(start);
-            all.push(match own.pop() {
-                Some(Literal::Compare(a, rel, b)) if own.is_empty() => Literal::Compare(a, negated(rel), b),
-                last => {
-                    own.extend(last);
-                    not_all(own)
-                }
-            });
+        let mut own = all.split_off(start);
+        if own.len() > 1 {
+            own = self.shared(own, all);
+        }
+        if nots == 1 && own.len() > 1 {
+            all.push(not_all(own));
+        } else if nots == 1 {
+            all.extend(own.into_iter().map(opposite));
+        } else {
+            all.append(&mut own);
         }
         if all.len() == start {
             let left = as_atom(left);
@@ -1480,8 +1507,43 @@ impl<'a> Parser<'a> {
 
 /// `not` of these comparisons together, as a count of one that holds if they do.
 fn not_all(all: Vec<Literal>) -> Literal {
-    let members = vec![Member { place: Place::default(), tuple: vec![Term::Num(1)], is_atom: false, condition: all }];
+    let members = vec![Member { place: Place::default(), tuple: vec![Term::Sym(CHAIN.to_string())], is_atom: false, condition: all }];
     Literal::Aggregate(Aggregate { nots: 1, fold: Fold::Count, members, guards: vec![(Rel::Ge, Term::Num(1))], split: Vec::new() })
+}
+
+/// The tuple by which `is_chain` knows what `not_all` gives. No program can write it.
+const CHAIN: &str = "#chain";
+
+fn is_chain(it: &Aggregate) -> bool {
+    matches!(&it.members[..], [it] if matches!(&it.tuple[..], [Term::Sym(it)] if it == CHAIN))
+}
+
+/// The opposite of a comparison.
+fn opposite(it: Literal) -> Literal {
+    match it {
+        Literal::Compare(a, rel, b) => Literal::Compare(a, negated(rel), b),
+        _ => it,
+    }
+}
+
+/// Conditions of which one has to hold for this one to hold. They have no `not` of a chain, which holds if one of its
+/// comparisons doesn't.
+fn apart(condition: Vec<Literal>) -> Vec<Vec<Literal>> {
+    let mut out = vec![Vec::new()];
+    for it in condition {
+        let options = match it {
+            Literal::Aggregate(it) if is_chain(&it) => it.members.into_iter().flat_map(|it| it.condition).map(opposite).collect(),
+            _ => vec![it],
+        };
+        out = out.iter().flat_map(|old: &Vec<Literal>| options.iter().map(move |it| old.iter().chain([it]).cloned().collect())).collect();
+    }
+    out
+}
+
+/// The same for the condition of an element.
+fn ways(it: Element) -> Vec<Element> {
+    let atom = it.atom;
+    apart(it.condition).into_iter().map(|condition| Element { atom: atom.clone(), condition }).collect()
 }
 
 /// Whether this stands for several terms.
@@ -1506,30 +1568,22 @@ fn has_many(term: &Term) -> bool {
     }
 }
 
-/// `literal : condition` in a body.
-fn conditional(literal: Literal, condition: Vec<Literal>) -> Literal {
+/// `literal : condition` in a body. A chain of comparisons is several literals.
+fn conditional(literal: Vec<Literal>, condition: Vec<Literal>) -> Literal {
     let mut names = Vec::new();
-    for it in condition.iter().chain([&literal]) {
+    for it in condition.iter().chain(&literal) {
         match it {
             Literal::Atom(_, atom) => variables(atom, &mut names),
-            Literal::Compare(a, _, b) => {
-                variables(a, &mut names);
-                variables(b, &mut names);
-            }
-            Literal::Aggregate(_) | Literal::Theory(_, _) => {}
+            _ => comparison_variables(std::slice::from_ref(it)).into_iter().for_each(|it| variables(&Term::Var(it), &mut names)),
         }
     }
-    let tuple = |first: i64| {
-        let mut out = vec![Term::Num(first)];
-        out.extend(names.iter().map(|it| Term::Var(it.clone())));
-        out
-    };
-    let mut both = condition.clone();
-    both.push(literal);
-    let members = vec![
-        Member { place: Place::default(), tuple: tuple(1), is_atom: false, condition },
-        Member { place: Place::default(), tuple: tuple(0), is_atom: false, condition: both },
-    ];
+    let mut members = Vec::new();
+    let both = condition.iter().cloned().chain(literal).collect();
+    for (first, all) in [(1, condition), (0, both)] {
+        let mut tuple = vec![Term::Num(first)];
+        tuple.extend(names.iter().map(|it| Term::Var(it.clone())));
+        members.extend(apart(all).into_iter().map(|condition| Member { place: Place::default(), tuple: tuple.clone(), is_atom: false, condition }));
+    }
     Literal::Aggregate(Aggregate { nots: 0, fold: Fold::All, members, guards: Vec::new(), split: Vec::new() })
 }
 

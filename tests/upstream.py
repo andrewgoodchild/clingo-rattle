@@ -149,7 +149,7 @@ def main():
             print(f"{kind}: {name} {seconds:.1f}s")
     counts = collections.Counter(it[0] for it in found)
     print("app: " + ", ".join(f"{count} {kind}" for kind, count in counts.items()))
-    sys.exit(0 if is_good and not counts["wrong"] else 1)
+    sys.exit(0 if is_good and not counts["wrong"] and not counts["too slow"] else 1)
 
 
 if __name__ == "__main__":

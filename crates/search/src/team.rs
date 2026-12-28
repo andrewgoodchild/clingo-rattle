@@ -25,10 +25,10 @@ pub trait Crew: Send + Sync {
 pub const IS_HASTY: bool = cfg!(feature = "hasty");
 
 /// How many clauses the first thread looks at before the others start.
-pub const ALONE: usize = if IS_HASTY { 3 } else { 1_000_000 };
+pub const ALONE: usize = if IS_HASTY { 3 } else { 3_000_000 };
 /// How many each looks at in the first round, and at most in any.
 const ROUND: usize = if IS_HASTY { 15 } else { 3_000_000 };
-const LONGEST: usize = 120_000_000;
+const LONGEST: usize = 60_000_000;
 
 /// How many conflicts there are before the first restart, for one thread after the other.
 const PACE: [usize; 4] = [100, 50, 200, 400];
@@ -103,7 +103,7 @@ impl<'a> Search<'a> {
     pub(crate) fn play(&mut self) -> Outcome {
         self.exchange();
         let round = self.round;
-        self.round = (round + round / 2).min(LONGEST);
+        self.round = (round + round / 4).min(LONGEST);
         if let Some(halt) = &self.ways[0].halt {
             halt.store(false, Ordering::Relaxed);
         }

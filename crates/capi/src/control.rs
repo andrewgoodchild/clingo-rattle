@@ -59,7 +59,8 @@ pub struct Ctl {
     pub numbers: Numbers,
     /// The time that grounding took since the last solve call.
     pub grounding: f64,
-    pub whole_stats: Vec<Box<Stats>>,
+    /// What users have a pointer to, so it stays in its place.
+    pub whole_stats: Option<Box<Stats>>,
     /// The program part that trees are added to.
     pub part: (String, Vec<String>),
 }
@@ -243,7 +244,7 @@ impl Ctl {
             blocked: Vec::new(),
             numbers: Numbers::default(),
             grounding: 0.0,
-            whole_stats: Vec::new(),
+            whole_stats: None,
             part: ("base".to_string(), Vec::new()),
         }
     }
@@ -779,7 +780,7 @@ impl Ctl {
         let all = self.engine.grounder.signatures();
         loop {
             while let Some(it) = self.engine.grounder.atom_in(pred, at) {
-                if self.engine.grounder.is_possible(it) && all.iter().any(|it| it.0 == pred) {
+                if self.engine.grounder.is_place(it, at) && all.iter().any(|it| it.0 == pred) {
                     return place(pred, is_only, at);
                 }
                 at += 1;
@@ -820,7 +821,7 @@ impl Ctl {
 pub unsafe extern "C" fn clingo_symbolic_atoms_size(it: *const Ctl, size: *mut usize) -> bool {
     unsafe {
         let grounder = &ctl(it).engine.grounder;
-        *size = grounder.signatures().iter().map(|it| grounder.atoms_in(it.0).filter(|it| grounder.is_possible(*it)).count()).sum();
+        *size = grounder.signatures().iter().map(|it| grounder.atoms_in(it.0).enumerate().filter(|it| grounder.is_place(it.1, it.0)).count()).sum();
     }
     true
 }

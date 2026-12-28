@@ -137,6 +137,8 @@ pub struct Grounder {
     sum_ids: HashMap<u64, Vec<usize>>,
     /// While this looks which atoms are still possible, those that are.
     kept: Option<HashSet<usize>>,
+    /// The atoms that were dropped at some time, and where each is in its table since it came back. It is there twice then.
+    again: HashMap<usize, usize>,
     /// Where each external atom is in `externals`.
     external_at: HashMap<usize, usize>,
     /// The external atoms that this step had a statement about.
@@ -191,6 +193,9 @@ impl Grounder {
         }
         self.atoms[id].is_possible = true;
         let pred = self.atoms[id].pred();
+        if let Some(place) = self.again.get_mut(&id) {
+            *place = self.tables[pred].len();
+        }
         self.tables[pred].derive(self.atoms[id].row);
     }
 
@@ -883,6 +888,7 @@ impl Grounder {
             has_false: false,
             sum_ids: HashMap::new(),
             kept: None,
+            again: HashMap::new(),
             external_at: HashMap::new(),
             stated: HashSet::new(),
             last_use: Vec::new(),
@@ -1289,9 +1295,17 @@ impl Grounder {
         self.tables.get(pred).filter(|it| at < it.len()).map(|it| it.atom(at))
     }
 
+    /// Whether this is the place of an atom that is possible, and not one that it had before it was dropped.
+    pub fn is_place(&self, id: usize, at: usize) -> bool {
+        self.atoms[id].is_possible && self.again.get(&id).is_none_or(|it| *it == at)
+    }
+
     /// The place of an atom among those of its predicate.
     pub fn place_of(&self, id: usize) -> (usize, usize) {
         let pred = self.atoms[id].pred();
+        if let Some(it) = self.again.get(&id) {
+            return (pred, *it);
+        }
         let table = &self.tables[pred];
         // They come in the order of their numbers, most of the time.
         let (mut low, mut high) = (0, table.len());
@@ -1413,14 +1427,25 @@ impl Grounder {
 
     /// Settles an atom for good, as the search has found it. A later step may leave it out of rules then.
     pub fn fix(&mut self, id: usize, is_true: bool) {
-        if self.external_at.contains_key(&id) || self.atoms[id].pred() >= THEORY {
+        if self.atoms[id].pred() >= THEORY {
             return;
+        }
+        if let Some(at) = self.external_at.get(&id).copied() {
+            if is_true || self.externals[at].1 != External::Released {
+                return;
+            }
+            // Once it is released and false, it is like any other atom, and may be external again.
+            self.external_at.remove(&id);
+            self.externals.remove(at);
+            self.external_at.values_mut().filter(|it| **it > at).for_each(|it| *it -= 1);
+            self.atoms[id].is_external = false;
         }
         if is_true {
             self.atoms[id].is_fact = self.atoms[id].is_possible;
         } else {
             self.atoms[id].is_possible = false;
             self.atoms[id].is_old = false;
+            self.again.insert(id, 0);
         }
     }
 

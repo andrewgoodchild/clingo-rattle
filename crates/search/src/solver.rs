@@ -34,13 +34,13 @@ const NO_ID: u32 = u32::MAX;
 /// The rank of a clause that is never forgotten. For others it is how many levels it spans, at least 1.
 const KEPT: u32 = 0;
 /// The rank that a clause of another solver starts with, so that it is forgotten unless it is of use.
-const FOREIGN: u32 = 5;
+const FOREIGN: u32 = 3;
 /// Learned clauses are shared if they have at most this rank, and no more literals than that.
-const SHARED_RANK: u32 = 4;
+const SHARED_RANK: u32 = 6;
 
 /// How many conflicts there are before it forgets for the first time.
 const GAP: usize = 2000;
-const SHARED_SIZE: usize = 32;
+const SHARED_SIZE: usize = 100;
 /// Maximum foreign clauses imported per solver before the next forget.
 const FOREIGN_BUDGET: usize = 2048;
 /// The ranks of clauses that are only reasons, and that aren't watched. The first is of `Costs`, the others
@@ -459,7 +459,7 @@ impl Solver {
         }
     }
 
-    /// Looks at this clause again with the next propagation, since it may be false.
+    /// Looks at this clause again with the next propagation, since it may be false. Only level 0 may be open.
     pub fn remind(&mut self, clause: usize) {
         let size = self.size(clause);
         if size == 0 {
@@ -1026,12 +1026,11 @@ impl Solver {
         self.cut = self.cut.min(start);
     }
 
-    /// Whether the other literals of a learned clause imply this one. If so, then `used` gets the variables whose reasons
-    /// that takes, and they count as seen. `known` gets all that it marks. Nothing at a level that the clause doesn't have,
+    /// Whether the other literals of a learned clause imply this one. `used` gets the variables whose reasons that takes, and
+    /// they count as seen. If it fails, those that it found by then stay in both, since a later literal may rest on them. `known` gets all that it marks. Nothing at a level that the clause doesn't have,
     /// which are those with this stamp, can follow from it.
     fn is_implied(&mut self, lit: Lit, stamp: usize, used: &mut Vec<usize>, known: &mut Vec<usize>, counters: &Counters) -> bool {
         // Variables with their reasons, and how much of those was looked at.
-        let used_start = used.len();
         let mut path = std::mem::take(&mut self.path);
         path.clear();
         path.push((lit / 2, self.reason(lit / 2, counters), 0));
@@ -1054,9 +1053,6 @@ impl Solver {
             path.push((other, self.reason(other, counters), 0));
         }
         self.work += 1;
-        if !path.is_empty() {
-            used.truncate(used_start);
-        }
         for (var, _, _) in path.iter() {
             if !read(&self.is_needed, *var) {
                 put(&mut self.is_needed, *var, true);

@@ -44,7 +44,7 @@ impl Ids {
     /// Adds a number that isn't there yet. `hash_of` gives the hashes of the others.
     pub fn add(&mut self, hash: u64, id: u32, hash_of: impl Fn(u32) -> u64) {
         assert!(id != EMPTY, "table id overflow");
-        if 3 * (self.count + 1) > 2 * self.slots.len() {
+        if 4 * (self.count + 1) > 3 * self.slots.len() {
             let size = (2 * self.slots.len()).max(8);
             let old = std::mem::replace(&mut self.slots, vec![EMPTY; size]);
             for it in old {

@@ -32,6 +32,7 @@ pub enum Format {
 const ROW: &str = "------------------------------------------------------------------------------------------|";
 const LAST_ROW: &str = "====================================== Accumulation ======================================|";
 
+#[derive(Clone)]
 pub struct Printer {
     pub format: Format,
     /// If the problem has variables and no atoms, what they are. Then `Plain` and `Competition` are both as the format of
@@ -75,6 +76,7 @@ pub struct Printer {
 }
 
 /// Writes JSON as clingo does, with one key on each line.
+#[derive(Clone)]
 struct Json {
     comma: &'static str,
     open: Vec<char>,
@@ -498,7 +500,8 @@ impl Printer {
     /// What comes after all solve calls. Without any, `is_solved` is false.
     pub fn summary(&mut self, is_solved: bool, total: f64, has_stats: bool) -> String {
         if !is_solved {
-            self.outcome = Outcome::default();
+            // An interruption may come before the first call.
+            self.outcome = Outcome { is_interrupted: self.outcome.is_interrupted, ..Outcome::default() };
         }
         self.now = total;
         let it = &self.effort;

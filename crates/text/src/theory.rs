@@ -253,7 +253,11 @@ impl<'a> Text<'a> {
             return Ok(TheoryTerm::Str(crate::lexer::string(self.bytes, &mut self.at, self.line)?));
         }
         if b.is_ascii_digit() {
-            return Ok(TheoryTerm::Num(crate::lexer::number(self.bytes, &mut self.at, self.line)?));
+            let it = crate::lexer::number(self.bytes, &mut self.at, self.line)?;
+            if it > i32::MAX as i64 {
+                return Err(format!("line {}: this number doesn't fit in 32 bits", self.line));
+            }
+            return Ok(TheoryTerm::Num(it));
         }
         for (word, term) in [("#infimum", TheoryTerm::Inf), ("#supremum", TheoryTerm::Sup), ("#inf", TheoryTerm::Inf), ("#sup", TheoryTerm::Sup)] {
             if self.bytes[self.at..].starts_with(word.as_bytes())

@@ -64,8 +64,10 @@ class Callbacks(unittest.TestCase):
         control.add("base", [], "1 {a; b; c} 1.")
         control.ground([("base", [])])
         with control.solve(yield_=True, async_=True) as handle:
-            time.sleep(0.05)
-            self.assertTrue(handle.wait(0))
+            end = time.monotonic() + 10
+            while not handle.wait(0):
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.005)
             handle.resume()
             found = []
             while handle.model() is not None:
@@ -80,6 +82,67 @@ class Callbacks(unittest.TestCase):
         control.ground([("base", [])])
         with control.solve(yield_=True, async_=True):
             time.sleep(0.05)
+
+    def test_cancel_waits(self):
+        """Once `cancel` is back, the search's thread has told of its end and is done with the control."""
+        for threads in ("1", "3"):
+            for _ in range(20):
+                control = clingo.Control(["0", "-t", threads])
+                control.add("base", [], "1 {p(X,1..9)} 1 :- X = 1..10. :- p(X,H), p(Y,H), X < Y.")
+                control.ground([("base", [])])
+                seen = []
+
+                def on_finish(result):
+                    time.sleep(0.002)
+                    seen.append(result.interrupted)
+
+                with control.solve(async_=True, on_finish=on_finish) as handle:
+                    handle.cancel()
+                    self.assertEqual(len(seen), 1)
+
+    def test_interrupt_before(self):
+        """An interruption between two calls ends the next one, and only that."""
+        control = clingo.Control(["0"])
+        control.add("base", [], "{a}.")
+        control.ground([("base", [])])
+        control.interrupt()
+        self.assertTrue(control.solve().interrupted)
+        self.assertTrue(control.solve().exhausted)
+        with control.solve(yield_=True) as handle:
+            handle.model()
+            control.interrupt()
+        self.assertTrue(control.solve().exhausted)
+
+
+class Externals(unittest.TestCase):
+    def after_release(self, text):
+        """Grounds this once an external atom `s` is released, and settled by a call."""
+        control = clingo.Control(["0"])
+        control.add("base", [], "#external s. {k}.")
+        control.add("more", [], text)
+        control.ground([("base", [])])
+        control.release_external(clingo.Function("s"))
+        control.solve()
+        control.ground([("more", [])])
+        self.assertEqual(len(control.symbolic_atoms), len(list(control.symbolic_atoms)))
+        return control, sorted(str(it.symbol) for it in control.symbolic_atoms)
+
+    def test_dropped(self):
+        self.assertEqual(self.after_release("#external e : s. {y} :- s. z :- not s.")[1], ["k", "z"])
+
+    def test_defined_again(self):
+        control, atoms = self.after_release("s.")
+        self.assertEqual(atoms, ["k", "s"])
+        self.assertTrue(control.solve(assumptions=[(clingo.Function("s"), False)]).unsatisfiable)
+
+    def test_external_again(self):
+        control, atoms = self.after_release("#external s.")
+        self.assertEqual(atoms, ["k", "s"])
+        self.assertTrue(control.symbolic_atoms[clingo.Function("s")].is_external)
+        control.assign_external(clingo.Function("s"), True)
+        found = []
+        control.solve(on_model=lambda it: found.append(str(it)))
+        self.assertEqual(sorted(sorted(it.split()) for it in found), [["k", "s"], ["s"]])
 
 
 if __name__ == "__main__":

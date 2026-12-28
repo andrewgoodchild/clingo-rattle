@@ -816,7 +816,6 @@ impl Control {
     }
 }
 
-/// Runs a program that includes `<incmode>`: `base` and `check(0)`, then `step(t)` and `check(t)` for each `t` from 1.
 /// Whether `source` starts with an ASPIF header (`asp <digits> ...`) rather than an ASP predicate named `asp`.
 pub(crate) fn is_aspif_header(source: &str) -> bool {
     source
@@ -824,6 +823,7 @@ pub(crate) fn is_aspif_header(source: &str) -> bool {
         .is_some_and(|rest| rest.trim_start_matches(' ').starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// Runs a program that includes `<incmode>`: `base` and `check(0)`, then `step(t)` and `check(t)` for each `t` from 1.
 /// The constants `imin`, `imax` and `istop` say when it ends. `query(t)` holds only in the last step.
 pub fn incremental<T>(it: &mut T, control: impl Fn(&mut T) -> &mut Control, mut solve: impl FnMut(&mut T) -> Result<Outcome, String>) -> Result<(), String> {
     use grounder::values::Value;

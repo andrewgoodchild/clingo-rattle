@@ -19,6 +19,22 @@ fn has_hole(term: &Term) -> bool {
     }
 }
 
+/// The atoms that this one stands for, if there is a `_` in a pool of it. Other pools stay.
+fn without_pools(term: &Term) -> Vec<Term> {
+    match term {
+        Term::Pool(all) if has_hole(term) => all.iter().flat_map(without_pools).collect(),
+        Term::Fun(name, all) if has_hole(term) => {
+            let mut lists: Vec<Vec<Term>> = vec![Vec::new()];
+            for it in all.iter() {
+                let options = without_pools(it);
+                lists = lists.iter().flat_map(|old| options.iter().map(move |it| old.iter().chain([it]).cloned().collect())).collect();
+            }
+            lists.into_iter().map(|it| Term::Fun(name.clone(), it)).collect()
+        }
+        _ => vec![term.clone()],
+    }
+}
+
 /// The arguments of the new atom, and with variables instead of all that has no `_`, those of the rule's head and body.
 fn split(term: &Term, count: &mut usize, holes: &mut usize) -> (Term, Term, Term) {
     match term {
@@ -63,6 +79,12 @@ impl<'a> Work<'a> {
             return;
         }
         if !has_hole(term) || matches!(term, Term::Var(_)) {
+            return;
+        }
+        let mut all = without_pools(term);
+        if all.len() > 1 {
+            all.iter_mut().for_each(|it| self.term(it));
+            *term = Term::Pool(all);
             return;
         }
         let (used, head, body) = split(term, &mut 0, &mut 0);

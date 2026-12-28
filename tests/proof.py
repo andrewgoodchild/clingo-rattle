@@ -11,7 +11,7 @@ program that clingo finds an answer of, not even if the proof gives other reason
 If answers have costs, then the proofs are that one answer is optimal, or that some are all of the optimal ones. Whatever
 else the checker accepts after a change has to be true by official clingo.
 """
-import argparse, concurrent.futures as cf, random, subprocess, sys, tempfile, time
+import argparse, concurrent.futures as cf, itertools, random, subprocess, sys, tempfile, time
 from collections import Counter
 from pathlib import Path
 
@@ -196,6 +196,39 @@ def graph(r):
     return "\n".join([f"n(0..{n - 1})."] + [f"e({i},{j})." for i, j in sorted(edges)] + [
         "1 {in(X,Y) : e(X,Y)} 1 :- n(X).", "1 {in(X,Y) : e(X,Y)} 1 :- n(Y).",
         "r(Y) :- in(0,Y).", "r(Y) :- r(X), in(X,Y).", ":- n(X), not r(X)."])
+
+
+def hard(r):
+    """A program that takes many conflicts, after which the solver forgets and shortens clauses. Small ones don't get there."""
+    kind = r.randrange(4)
+    if kind == 0:
+        n = r.randint(5, 7)
+        return f"1 {{in(P,1..{n})}} 1 :- P = 1..{n + 1}.\n:- in(P,H), in(Q,H), P < Q."
+    if kind == 1:
+        n = r.randint(25, 45)
+        some = lambda: ", ".join(r.choice(["", "not "]) + f"x({i})" for i in r.sample(range(1, n + 1), 3))
+        return "\n".join([f"{{x(1..{n})}}."] + [f":- {some()}." for _ in range(int(n * r.uniform(4.6, 5.2)))])
+    if kind == 2:
+        return graph(r) + "\n:- in(X,Y), X+1 < Y."
+    weights = [r.randint(3, 30) for _ in range(r.randint(8, 12))]
+    return "\n".join([f"{{t(1..{len(weights)})}}."] + [f"w({i},{it})." for i, it in enumerate(weights, 1)] + [
+        f":- #sum{{W,I : t(I), w(I,W)}} < {sum(weights) // 2}.", "#minimize{W+I@1,I : t(I), w(I,W)}."])
+
+
+def check_hard(job):
+    """Whether the checker accepts our proof."""
+    binary, checker, name, text, _ = job
+    with tempfile.TemporaryDirectory() as folder:
+        Path(folder, "p").write_text(text)
+        try:
+            code, out, error = run([binary, "0", "-q", "--proof", f"{folder}/c", f"{folder}/p"])
+            if not Path(folder, "c").exists():
+                return [("ours, hard", f"exit {code}", name, text, "", out + error)]
+            Path(folder, "g").write_text(run([binary, "--text", f"{folder}/p"])[1])
+            code, out, error = run([checker, f"{folder}/p", f"{folder}/g", f"{folder}/c"])
+        except subprocess.TimeoutExpired:
+            return [("ours, hard", "timeout", name, text, "", "")]
+        return [("ours, hard", "accepted" if code == 0 else "refused", name, text, "", out + error)]
 
 
 def emptied(r, text):
@@ -469,6 +502,7 @@ def main():
     for i in range(args.random):
         seed = args.seed * 1_000_003 + i
         jobs.append((binary, checker, f"random {i}", kinds[i % len(kinds)](random.Random(seed)), seed))
+    harder = [(binary, checker, f"hard {i}", hard(random.Random(args.seed * 1_000_003 + i)), 0) for i in range(args.random)]
     totals, wrong = Counter(), 0
     cases = CASES.strip().split("\n")
     for case in cases:
@@ -485,10 +519,10 @@ def main():
             print(f"--- case {text}: exit {code}: {error}")
     print(f"{len(cases)} cases tried")
     with cf.ProcessPoolExecutor(args.j) as pool:
-        for found in pool.map(check, jobs, chunksize=4):
+        for found in itertools.chain(pool.map(check, jobs, chunksize=4), pool.map(check_hard, harder)):
             for kind, result, name, text, proof, why in found:
                 totals[kind, result] += 1
-                is_wrong = (kind in ("ours", "list", "optimum", "optima") and result != "accepted" or kind in ("another program", "forged proof", "another list", "list, another program") and result == "accepted"
+                is_wrong = (kind in ("ours", "ours, hard", "list", "optimum", "optima") and result != "accepted" or kind in ("another program", "forged proof", "another list", "list, another program") and result == "accepted"
                             or result in ("failed", "timeout", "accepted with other answers", "accepted, and it is wrong"))
                 wrong += is_wrong
                 if is_wrong and totals[kind, result] <= args.show:

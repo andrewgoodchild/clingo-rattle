@@ -341,11 +341,14 @@ impl Handle {
     }
 
     fn cancel(&mut self) {
-        if self.is_over() {
+        // A thread still tells the user of the end once this is over, so its caller has to wait for that below.
+        if self.is_over() && self.monitor.is_null() {
             return;
         }
         self.is_cancelled.store(true, Ordering::Release);
-        self.ctl().stop.store(true, Ordering::Relaxed);
+        if !self.is_over() {
+            self.ctl().stop.store(true, Ordering::Relaxed);
+        }
         if self.monitor.is_null() {
             self.pass();
             self.finish();
@@ -443,7 +446,6 @@ impl Ctl {
         self.engine.take_lemmas()?;
         let prepared = self.prepare()?;
         request.lemmas = self.engine.lemma_writer(&prepared.shown)?;
-        self.stop.store(false, Ordering::Relaxed);
         let failure = Rc::new(RefCell::new(None));
         let place: *mut Ctl = self;
         for it in self.propagators.iter() {
@@ -654,6 +656,8 @@ pub unsafe extern "C" fn clingo_solve_handle_close(it: *mut Handle) -> bool {
             glue_monitor_free((*it).monitor);
         }
         ctl((*it).ctl).handle = std::ptr::null_mut();
+        // What interrupted this call isn't about the next one, unless the time is up. An interruption between two is.
+        ctl((*it).ctl).stop.store(app::is_late(ctl((*it).ctl).app), Ordering::Relaxed);
         ctl((*it).ctl).next_step();
         drop(Box::from_raw(it));
     }
