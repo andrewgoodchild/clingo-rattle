@@ -1,14 +1,16 @@
 //! Reads the text of a logic program into rules. Nothing here is trusted by the proof of `stable`.
 
 pub mod lexer;
-mod parser;
+mod lower;
+pub mod parser;
 mod show;
 mod states;
 mod theory;
+pub mod tree;
 mod unnamed;
 mod wording;
 
-pub use parser::{Reader, parse, parse_part, parse_placed, parse_term, place_of};
+pub use lower::{Reader, parse, parse_part, parse_placed, parse_term, place_of};
 use std::sync::Arc;
 pub use unnamed::without_unnamed;
 pub use theory::{variables as theory_variables, AtomDef, Kind, Operator, TermDef, TheoryAtom, TheoryDef, TheoryElement, TheoryTerm};
