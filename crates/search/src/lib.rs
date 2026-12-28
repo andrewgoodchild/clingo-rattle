@@ -14,6 +14,7 @@ mod cards;
 mod costs;
 mod encode;
 mod fast;
+mod fill;
 mod heap;
 pub mod helpers;
 mod inner;
@@ -38,6 +39,7 @@ pub use proof::{Hidden, Kinds, Names, Parts};
 pub use team::{Crew, Job, manner};
 pub use solver::{Lit, Solver, Value, negate};
 use solver::NONE;
+pub use order::{Deriver, Follower};
 use stable::{Head, Rule};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -65,9 +67,9 @@ pub fn components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
 pub struct Answer {
     /// For each atom, whether it is true.
     pub model: Vec<bool>,
-    /// Rules that derive each true atom from those before it, if there are no disjunctions.
-    pub order: Vec<usize>,
-    /// Otherwise, why no smaller set would do.
+    /// The same, with 64 atoms to a word.
+    pub bits: Vec<u64>,
+    /// If there are disjunctions, why no smaller set would do.
     pub steps: Vec<Step>,
     /// What it costs, by priority, with the highest one first.
     pub costs: Vec<i64>,

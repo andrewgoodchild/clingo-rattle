@@ -2,9 +2,13 @@
 
 use crate::Prepared;
 use crate::config::Config;
-use search::{Lit, Mode, Names, Search, Setup};
+use search::{Answer, Deriver, Follower, Lit, Mode, Names, Search, Setup};
+use stable::Follow;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+
+/// So many answers are checked as a whole. After that, only what differs from the one before is.
+const FEW: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OptMode {
@@ -72,6 +76,8 @@ pub struct Solving<'a> {
     pub(crate) enough: Option<Vec<i64>>,
     pub outcome: Outcome,
     pub has_costs: bool,
+    /// The last answer, once there were a few, along with why it is one.
+    pub(crate) last: Option<(Follower, Follow<'a>)>,
     /// What clingo warns of here, since answers may not be what one expects of them.
     pub doubts: Vec<&'static str>,
 }
@@ -216,6 +222,7 @@ impl<'a> Solving<'a> {
             enough: if choice.0 == OptMode::Enum { None } else { config.enough() },
             outcome: Outcome::default(),
             has_costs,
+            last: None,
             doubts,
         })
     }
@@ -226,6 +233,26 @@ impl<'a> Solving<'a> {
             (Some(best), Some(enough)) if !self.is_second || !self.is_two_step => best[..enough.len().min(best.len())] <= enough[..enough.len().min(best.len())],
             _ => false,
         }
+    }
+
+    /// Whether this is an answer. Only these checks are proved, so nothing gets out without one.
+    fn is_answer(&mut self, answer: &mut Answer) -> bool {
+        let (rules, eithers) = (&self.prepared.rules[..], &self.prepared.eithers);
+        if !eithers.is_empty() {
+            return minimal::check(rules, eithers, &answer.model, &answer.steps);
+        }
+        let atoms = answer.model.len();
+        if self.count < FEW {
+            let order = Deriver::new(rules, atoms).order(&answer.model);
+            return stable::check(rules, &answer.model, &order);
+        }
+        let (follower, checked) = self.last.get_or_insert_with(|| (Follower::new(rules, atoms), Follow::new(rules, atoms)));
+        if !(follower.follow(&answer.bits).iter().all(|it| checked.change(it)) && checked.settle()) {
+            return false;
+        }
+        // This is the one that was checked.
+        answer.model.copy_from_slice(checked.model());
+        true
     }
 
     /// The next answer, or `None` if there are no more, enough were found, or something stopped it. `outcome` tells which.
@@ -239,7 +266,7 @@ impl<'a> Solving<'a> {
             return Ok(None);
         }
         loop {
-            let answer = match self.search.next() {
+            let mut answer = match self.search.next() {
                 Some(it) => it,
                 None if self.search.is_stopped => {
                     self.outcome.is_interrupted = true;
@@ -256,14 +283,7 @@ impl<'a> Solving<'a> {
                     return Ok(None);
                 }
             };
-            // Only these checks are proved, so nothing gets out without one.
-            let (rules, eithers) = (&self.prepared.rules, &self.prepared.eithers);
-            let is_answer = if eithers.is_empty() {
-                stable::check(rules, &answer.model, &answer.order)
-            } else {
-                minimal::check(rules, eithers, &answer.model, &answer.steps)
-            };
-            if !is_answer {
+            if !self.is_answer(&mut answer) {
                 return Err("internal error: the search proposed a model that isn't stable".to_string());
             }
             self.count += 1;

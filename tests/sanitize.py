@@ -24,7 +24,7 @@ OUT = HERE / "build" / "sanitize"
 def plain(source):
     """Rust from a crate with contracts."""
     out, at = [], 0
-    for found in re.finditer(r"\b(ensures|requires|invariant|decreases)\s*\{", source):
+    for found in re.finditer(r"\b(ensures|requires|invariant|decreases)(\s+\w+)?\s*\{|\bghost\s+\w+:\s*\{", source):
         if found.start() < at:
             continue
         depth, end = 1, found.end()
@@ -32,7 +32,7 @@ def plain(source):
             depth += {"{": 1, "}": -1}.get(source[end], 0)
             end += 1
         out.append(source[at:found.start()])
-        at = end
+        at = end + (found[0].startswith("ghost") and source[end] == ",")
     text = "".join(out) + source[at:]
     text = re.sub(r"(?m)^#!\[(targets|total|partial|never_panics).*\n", "", text)
     return re.sub(r"(?m)^\s*#\[(derive\(Drop\)|partial|total)\]\n", "", text)

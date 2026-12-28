@@ -9,7 +9,7 @@ use crate::encode::{Bodies, Builder, Support, defined, grouped, hidden, is_nativ
 use crate::helpers::{Acyclic, Helped};
 use crate::inner::{Found, Inner};
 use crate::loops::Loops;
-use crate::order::Deriver;
+use crate::fill::Filler;
 use crate::proof::{Goal, Hidden, Log, Meaning, Names, Why};
 use crate::solver::{Lit, NONE, Solver, Value, negate};
 use crate::sums::Sums;
@@ -90,7 +90,7 @@ pub(crate) struct Way<'a> {
     /// What is learned from that tells so, and once it is dropped, the search can go on with the same solver.
     pub(crate) tag: Lit,
     /// Once an answer was found.
-    pub(crate) deriver: Option<Deriver>,
+    pub(crate) filler: Option<Filler>,
 }
 
 /// How many conflicts there are before this restart, if each takes half as many again as the one before.
@@ -340,7 +340,7 @@ impl<'a> Way<'a> {
             excluded: Vec::new(),
             moves: 0,
             was_forced: false,
-            deriver: None,
+            filler: None,
             restarts: 0,
             until_restart: 100,
             until_trade: team::TRADE,
@@ -682,11 +682,8 @@ impl<'a> Way<'a> {
                 }
             }
 
-            let mut model = Vec::new();
-            for atom in 0..self.atoms {
-                model.push(self.solver.value(2 * atom) == Value::True);
-            }
-            self.fill(&mut model);
+            let names = self.names;
+            let (model, bits) = self.filler.get_or_insert_with(|| Filler::new(names)).fill(names, &self.solver);
             let solver = &self.solver;
             let costs = self.counters.costs.of(&|it| if it < model.len() { model[it] } else { solver.value(2 * it) == Value::True });
             if self.counters.costs.is_too_much(&costs) {
@@ -726,13 +723,7 @@ impl<'a> Way<'a> {
                 // The new bound is only looked at there.
                 self.solver.undo(0);
             }
-            let order = if self.eithers.is_empty() {
-                let (rules, atoms) = (self.rules, model.len());
-                self.deriver.get_or_insert_with(|| Deriver::new(rules, atoms)).order(&model)
-            } else {
-                Vec::new()
-            };
-            return Event::Answer(Answer { model, order, steps, costs, known: self.known.clone() });
+            return Event::Answer(Answer { model, bits, steps, costs, known: self.known.clone() });
         }
     }
 
@@ -816,32 +807,6 @@ impl<'a> Way<'a> {
         let first = group.iter().find(|it| is_true(2 * **it)).unwrap_or(&group[0]);
         clause.insert(0, 2 * *first + 1);
         (clause, group)
-    }
-
-    /// Works out the atoms that say what the first items of a sum come to. The search has done without them, but the rules
-    /// that an answer is checked with have them.
-    pub(crate) fn fill(&self, model: &mut [bool]) {
-        let mut totals: Vec<Vec<i64>> = Vec::new();
-        for items in self.names.weights.iter() {
-            let mut all = vec![0];
-            let mut total = 0;
-            for (weight, atom, is_true) in items.iter() {
-                if model[*atom] == *is_true {
-                    total += *weight;
-                }
-                all.push(total);
-            }
-            totals.push(all);
-        }
-        for (atom, it) in self.names.hidden.iter() {
-            // What depends on itself has rules in the search, and these may be true with less, until that is found out.
-            if let Hidden::Sum(sum, count, least) = it {
-                if self.names.recursive[sum] {
-                    continue;
-                }
-                model[atom] = totals[sum][count] >= least;
-            }
-        }
     }
 
     /// Rules out this answer. All else follows from what was decided, so it is enough to change that.

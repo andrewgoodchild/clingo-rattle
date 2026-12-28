@@ -3,12 +3,14 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.stable.crate.given use
-    add_chosen-given, count-given, has_all-given, has_none-given, is_founded-given, is_within-given,
-    satisfies-given
-from Rattle.stable.specs use Chosen, Closed, Within, has
+    add_chosen-given, all_below-given, are_below-given, are_fine-given, backs_all-given, count-given, has_all-given,
+    has_none-given, is_among-given, is_founded-given, is_within-given, note-given, queue-given, satisfies-given,
+    uses_in-given
+from Rattle.stable.specs use Chosen, Closed, Grows, In, Is_fine, Marked, Noted, Within, has, uses_of
 use Rattle.stable.specs as specs
 from native.List use length
 from std.Bool use Bool, true
+from std.Logic use ◌⊎◌
 from std.Path use ◌≡◌
 
 -- What is left gives the same answer as the whole, since a loop goes on only while that is so.
@@ -55,4 +57,70 @@ is_within = record {
   loop-atom = λ now.
       (atom : ℕ) → atom < now.atom → has now.a.now atom ≡ true → has now.b.now atom ≡ true;
   loop-atom-measure = λ now. length now.a - now.atom;
+}
+
+-- The same for how changes are followed.
+
+abbrev pub are_below {𝓁} : are_below-given {𝓁, _}
+are_below = record {
+  loop-atom = λ now.
+      specs.are_below now.ranks.now now.rank now.atom-iterator ≡ specs.are_below now.ranks.now now.rank now.atoms.now;
+}
+
+abbrev pub backs_all {𝓁} : backs_all-given {𝓁, _}
+backs_all = record {
+  loop-atom = λ now.
+      specs.backs_all now.model.now now.supports.now now.ranks.now now.index now.rule.now now.atom-iterator
+      ≡ specs.backs_all now.model.now now.supports.now now.ranks.now now.index now.rule.now now.atoms.now;
+}
+
+-- What isn't left to look at is fine.
+abbrev pub are_fine {𝓁} : are_fine-given {𝓁, _}
+are_fine = record {
+  loop-index = λ now. (index : ℕ)
+      → In index now.indices.now
+      → In index now.index-iterator ⊎ Is_fine now.rules.now now.model.now now.supports.now now.ranks.now index;
+}
+
+abbrev pub is_among {𝓁} : is_among-given {𝓁, _}
+is_among = record {
+  loop-it = λ now. In now.atom now.it-iterator → In now.atom now.atoms.now;
+}
+
+abbrev pub note {𝓁} : note-given {𝓁, _}
+note = record {
+  loop-atom = λ now.
+      Grows now.args.uses.old now.uses.old ×
+      ((atom : ℕ)
+        → In atom now.atoms.now
+        → atom < length now.args.uses.old
+        → In atom now.atom-iterator ⊎ In now.index (uses_of now.uses.old atom));
+}
+
+abbrev pub uses_in {𝓁} : uses_in-given {𝓁, _}
+uses_in = record {
+  loop-atom = λ now. (length now.uses ≡ now.atom) × (now.atom ≤ now.atoms);
+  loop-atom-measure = λ now. now.atoms - now.atom;
+  loop-index = λ now.
+      (length now.uses ≡ now.atoms) × (now.index ≤ length now.rules.now) × Noted now.rules.now now.uses now.index;
+  loop-index-measure = λ now. length now.rules - now.index;
+}
+
+abbrev pub all_below {𝓁} : all_below-given {𝓁, _}
+all_below = record {
+  loop-index = λ now. (now.index ≤ now.count) × ((index : ℕ) → index < now.index → In index now.out);
+  loop-index-measure = λ now. now.count - now.index;
+}
+
+abbrev pub queue {𝓁} : queue-given {𝓁, _}
+queue = record {
+  loop-index = λ now.
+      (length now.marks.old ≡ length now.args.marks.old) ×
+      (Marked now.args.marks.old now.round now.args.pending.old
+        → Marked now.marks.old now.round now.pending.old ×
+          ((index : ℕ) → In index now.args.pending.old → In index now.pending.old) ×
+          ((index : ℕ)
+            → In index now.indices.now
+            → index < length now.args.marks.old
+            → In index now.index-iterator ⊎ In index now.pending.old));
 }

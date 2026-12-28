@@ -1,15 +1,17 @@
 -- What it means for a set of atoms to be a stable model of a ground program.
 --
--- This file and the contract of `check` are all that a reader has to trust about an answer.
+-- This file down to `Stable`, and the contracts of `check` and of `Follow`'s `settle`, are all that a reader has to trust
+-- about an answer.
 -- An atom is a number, and a model is the list that says for each whether it is true.
 
-from Prim.Native.Nat use suc, ℕ
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
 from Rattle.stable.types use Among, Atom, Constraint, Head, Rule
-from native.Bool use leb
-from native.List use get_elem?, get_or
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
 from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use some
+from std.Logic use ◌⊎◌
 from std.Path use ◌≡◌
 
 abbrev pub has : List Bool → ℕ → Bool
@@ -78,3 +80,82 @@ Founded rules model = (X : ℕ → Bool) → Closed rules model X → Within mod
 
 abbrev pub Stable : (rules : List Rule) (model : List Bool) → Type 0
 Stable rules model = (satisfies model rules ≡ true) × Founded rules model
+
+-- The rest says how `Follow` knows that a model is stable. Nobody has to trust it, since `Stable` doesn't rest on it.
+
+abbrev pub In : ℕ → List ℕ → Type 0
+In it [] = ⊥
+In it (x ∷ rest) = (x ≡ it) ⊎ In it rest
+
+abbrev pub number : List ℕ → ℕ → ℕ
+number numbers atom = get_or numbers atom 0
+
+abbrev pub uses_of : List (List ℕ) → ℕ → List ℕ
+uses_of uses atom = get_or uses atom []
+
+abbrev pub heads_of : Head → List ℕ
+heads_of Constraint = []
+heads_of (Atom atom) = atom ∷ []
+heads_of (Among choice) = choice.atoms
+
+abbrev pub Mentions : ℕ → Rule → Type 0
+Mentions atom rule = In atom rule.pos ⊎ (In atom rule.neg ⊎ In atom (heads_of rule.head))
+
+-- Each true atom has a rule that derives it, from atoms of lower ranks. So none of them only support each other.
+
+abbrev pub are_below : (ranks : List ℕ) (rank : ℕ) → List ℕ → Bool
+are_below ranks rank [] = true
+are_below ranks rank (atom ∷ rest) = ltb (number ranks atom) rank && are_below ranks rank rest
+
+abbrev pub backs : (model : List Bool) (supports ranks : List ℕ) (index : ℕ) → Rule → ℕ → Bool
+backs model supports ranks index rule atom =
+    not (has model atom && eqb (number supports atom) index)
+      || (applies model rule && are_below ranks (number ranks atom) rule.pos)
+
+abbrev pub backs_all : (model : List Bool) (supports ranks : List ℕ) (index : ℕ) → Rule → List ℕ → Bool
+backs_all model supports ranks index rule [] = true
+backs_all model supports ranks index rule (atom ∷ rest) =
+    backs model supports ranks index rule atom && backs_all model supports ranks index rule rest
+
+abbrev pub is_fine : (model : List Bool) (supports ranks : List ℕ) (index : ℕ) → Rule → Bool
+is_fine model supports ranks index rule =
+    (not (applies model rule) || head_holds model rule.head)
+      && backs_all model supports ranks index rule (heads_of rule.head)
+
+abbrev pub Is_fine : (rules : List Rule) (model : List Bool) (supports ranks : List ℕ) → ℕ → Type 0
+Is_fine rules model supports ranks index =
+    (rule : Rule) → get_elem? rules index ≡ some rule → is_fine model supports ranks index rule ≡ true
+
+abbrev pub Grows : (old new : List (List ℕ)) → Type 0
+Grows old new =
+    (length new ≡ length old) × ((atom index : ℕ) → In index (uses_of old atom) → In index (uses_of new atom))
+
+-- The first `count` rules are noted with all atoms that they mention.
+abbrev pub Noted : (rules : List Rule) (uses : List (List ℕ)) (count : ℕ) → Type 0
+Noted rules uses count = (index : ℕ) (rule : Rule)
+    → index < count
+    → get_elem? rules index ≡ some rule
+    → (atom : ℕ) → Mentions atom rule → atom < length uses → In index (uses_of uses atom)
+
+abbrev pub Marked : (marks : List ℕ) (round : ℕ) (pending : List ℕ) → Type 0
+Marked marks round pending =
+    (index : ℕ) → index < length marks
+    → (number marks index ≤ round) × (number marks index ≡ round → In index pending)
+
+abbrev pub Supported : (rules : List Rule) (model : List Bool) (supports : List ℕ) → Type 0
+Supported rules model supports = (atom : ℕ)
+    → has model atom ≡ true
+    → (rule : Rule) × (get_elem? rules (number supports atom) ≡ some rule) × In atom (heads_of rule.head)
+
+pub record Kept
+    (rules : List Rule) (uses : List (List ℕ)) (model : List Bool) (supports ranks pending marks : List ℕ)
+    (round : ℕ) : Type 0 where
+  pub uses_length : length uses ≡ length model
+  pub supports_length : length supports ≡ length model
+  pub ranks_length : length ranks ≡ length model
+  pub marks_length : length marks ≡ length rules
+  pub noted : Noted rules uses (length rules)
+  pub marked : Marked marks round pending
+  pub supported : Supported rules model supports
+  -- What isn't fine is pending.
+  pub fine : (index : ℕ) → index < length rules → Is_fine rules model supports ranks index ⊎ In index pending

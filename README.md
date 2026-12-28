@@ -32,6 +32,8 @@ The proof is in `crates/stable/proofs`. It also shows that the checker always en
 
 The search passes the checker a list of rules that derive the model's atoms in order. If a bug in the search gives a wrong model or list, the program stops with an error, and prints nothing wrong.
 
+With many answers, going through all rules for each takes too long. So after the first eight, `stable::Follow` is told only what has changed since the last answer: which atoms, and for each new one, a rule that derives it and a rank. It looks again at the rules that mention these atoms. If its `settle` returns `true`, then its model is stable in the same sense as above, whatever it was told, and that is proved too. The program prints that model.
+
 A program with disjunctions such as `a ; b :- c.` goes to `minimal::check(rules, eithers, model, steps)` in [`crates/minimal`](crates/minimal/src/lib.rt) instead, which is proved too. If it returns `true`, then `model` satisfies each rule, and no proper subset of it is closed under the rules, with `not` read in the model. A list of derivations can't show that, since `a ; b.`, `a :- b.` and `b :- a.` have the answer `{a, b}` though neither atom can be derived first. So the search looks for a smaller set, and if there is none, it passes on the clauses that show it. Each follows from the rules and from earlier clauses, and the last one is empty.
 
 ## What isn't proved
@@ -264,7 +266,7 @@ Clingo's default isn't its best for each problem. On 16 random problems with thr
 
 With `-t 4`, four of these random problems take 0.13 to 1.8 seconds by the clock instead of 0.22 to 3.2, which is 1.7 to 2.5 times faster, and 10 pigeons in 9 holes take 0.35 instead of 0.46. Clingo gains more, since it starts from more: 0.10 to 1.8 seconds instead of 0.8 to 41, and 0.29 instead of 0.62 for the pigeons. On 13 problems with costs, four threads are 3.4 times faster than one here, and clingo's four take about 70% of that time.
 
-Listing a great many answers takes about as long as in clingo: 7.4 seconds instead of 7.9 for 426,880 answers of about 110 atoms. If they are only counted, with `-q`, clingo is faster: 1.6 seconds instead of 3.2 for these, and more than that for the small ones in the table. Each answer goes through the proved checker, so it is worst if there are many answers and large sums: 380,663 answers of a program with three `#sum`s took 59 seconds instead of 0.15. The memory hardly grows with their number, unless `--proof` is given.
+Listing a great many answers takes about as long as in clingo: 7.4 seconds instead of 7.9 for 426,880 answers of about 110 atoms. If they are only counted, with `-q`, clingo is faster: 1.6 seconds instead of 3.2 for these, and more than that for the small ones in the table. Each answer goes through the proved checker, so it is worst if there are many answers and large sums: 380,663 answers of a program with three `#sum`s take 2.2 seconds instead of 0.15. The memory hardly grows with their number, unless `--proof` is given.
 
 Nothing larger, such as the problems of the ASP competitions, was tried.
 

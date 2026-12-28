@@ -72,6 +72,12 @@ def main():
     texts = [it for it in texts if "\0" not in it]
     data = json.dumps(texts)
     away = {name: value for name, value in os.environ.items() if name != "PYTHONPATH"}
+
+    def alone(text):
+        """What official clingo makes of this program if it has read no other before."""
+        done = subprocess.run([args.python, __file__, "--read"], input=json.dumps([text]), capture_output=True, text=True, env=away)
+        return json.loads(done.stdout)[0]
+
     sides = [subprocess.Popen([python, __file__, "--read"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
              for python, env in ((sys.executable, None), (args.python, away))]
     import threading
@@ -81,7 +87,9 @@ def main():
     [it.start() for it in threads]
     [it.join() for it in threads]
     ours, real = map(json.loads, found)
-    wrong = [i for i in range(len(texts)) if ours[i] != real[i]]
+    differ = [i for i in range(len(texts)) if ours[i] != real[i]]
+    # What clingo says of a syntax error can depend on the programs that it read before. Then its first answer counts.
+    wrong = [i for i in differ if ours[i] != alone(texts[i])]
     for i in wrong[: args.show]:
         print(f"--- {texts[i][:1500]}")
         for a, b in zip(ours[i], real[i]):
@@ -91,7 +99,8 @@ def main():
             if a != b:
                 print(f" ours {str(a)[:1200]}\n real {str(b)[:1200]}")
                 break
-    print(f"{len(texts)} programs, {sum(1 for it in real if it[0])} with errors: {len(wrong)} differ")
+    print(f"{len(texts)} programs, {sum(1 for it in real if it[0])} with errors: {len(wrong)} differ"
+          + (f", and {len(differ) - len(wrong)} only after others" if len(differ) > len(wrong) else ""))
     sys.exit(1 if wrong else 0)
 
 
