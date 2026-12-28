@@ -83,6 +83,7 @@ PROBLEMS = [
     ("10 pigeons in 9 holes", "1 {p(X,1..9)} 1 :- X = 1..10. :- p(X,H), p(Y,H), X < Y.", []),
     ("All 14,200 ways to place 12 queens", "n(1..12). 1 {q(X,Y) : n(Y)} 1 :- n(X). 1 {q(X,Y) : n(X)} 1 :- n(Y).\n"
      ":- q(X,Y), q(A,B), X < A, |Y-B| = A-X.", ["0"]),
+    ("All 262,144 ways to choose from 18 atoms", "{a(1..18)}.", ["0"]),
     ("Reachability among 400 nodes, only grounding", "v(0..399). " + edges(6, 400, 900) +
      "\nd(X,Y) :- e(X,Y). d(X,Y) :- e(Y,X). {f(X,Y)} :- d(X,Y). r(X,Y) :- f(X,Y). r(X,Z) :- r(X,Y), f(Y,Z).", ["--mode=gringo"]),
     ("400,000 pairs, only grounding", "a(1..400). {b(1..1000)}. p(X,Y) :- a(X), b(Y).", ["--mode=gringo"]),

@@ -154,6 +154,8 @@ fn rewatch(clause: &mut [u32], values: &[u8], lit: u32, is_noted: bool) -> u64 {
 pub struct Solver {
     clauses: Vec<u32>,
     /// How many numbers in `clauses` are of no more use.
+    /// How often the clauses have changed their places.
+    pub moves: usize,
     wasted: usize,
     /// For each literal, the clauses to look at when it becomes false.
     watches: Vec<Vec<Watch>>,
@@ -231,6 +233,7 @@ impl Solver {
     pub fn new() -> Solver {
         Solver {
             clauses: Vec::new(),
+            moves: 0,
             wasted: 0,
             watches: Vec::new(),
             values: Vec::new(),
@@ -1295,6 +1298,7 @@ impl Solver {
         for it in self.watches.iter_mut() {
             it.clear();
         }
+        self.moves += 1;
         // Compact clauses in place to keep arena capacity and avoid repeated large allocations.
         self.wasted = 0;
         self.foreign_taken = 0;
@@ -1333,6 +1337,24 @@ impl Solver {
             out.push(Vec::new());
         }
         out
+    }
+
+    /// Forgets a clause that others cover. Nothing may be set because of it. It should be one of the last, since it is
+    /// looked for from the end.
+    pub fn drop(&mut self, clause: usize) {
+        for k in 0..2 {
+            let watches = &mut self.watches[self.clauses[clause + HEAD + k] as usize];
+            if let Some(at) = watches.iter().rposition(|it| (it.clause >> 1) as usize == clause) {
+                watches.remove(at);
+            }
+        }
+        let size = HEAD + self.size(clause);
+        if clause + size == self.clauses.len() {
+            self.clauses.truncate(clause);
+        } else {
+            self.clauses[clause + 1] = PASSING;
+            self.wasted += size;
+        }
     }
 
     /// Never forgets this clause, for example since no answer may come twice.

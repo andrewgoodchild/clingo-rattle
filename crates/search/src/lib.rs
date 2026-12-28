@@ -232,6 +232,9 @@ struct Way<'a> {
     lists: Vec<Vec<usize>>,
     /// How many answers it has found.
     answers: usize,
+    /// The clauses that rule out the last answers, each with what was decided for it, and how often clauses had moved.
+    excluded: Vec<(usize, Vec<Lit>)>,
+    moves: usize,
     /// Whether nothing had to be decided for the last one, so that there is no other.
     was_forced: bool,
     restarts: usize,
@@ -1143,6 +1146,8 @@ impl<'a> Way<'a> {
             meanings: builder.meanings,
             lists: builder.lists,
             answers: 0,
+            excluded: Vec::new(),
+            moves: 0,
             was_forced: false,
             needed_by: None,
             restarts: 0,
@@ -1826,9 +1831,23 @@ impl<'a> Way<'a> {
             return;
         }
         self.solver.undo(clause.len() - 1);
+        if self.moves != self.solver.moves {
+            self.moves = self.solver.moves;
+            self.excluded.clear();
+        }
+        // Whatever else began with the same decisions is ruled out by this, too.
+        while let Some(last) = self.excluded.last() {
+            if !last.1.ends_with(&clause) {
+                break;
+            }
+            self.solver.drop(last.0);
+            self.excluded.pop();
+        }
+        let decided = clause.clone();
         let clause = self.solver.learn(&mut clause, id);
         if clause != NONE {
             self.solver.keep(clause);
+            self.excluded.push((clause, decided));
         }
     }
 

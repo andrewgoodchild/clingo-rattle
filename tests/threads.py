@@ -105,6 +105,19 @@ def check_memory(binary):
     return is_fine
 
 
+def check_answers(binary):
+    """Ruling out answers that were given must not take memory for each of them."""
+    child = subprocess.Popen([binary, "-", "0", "-q"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    child.stdin.write("{a(1..17)}.\n")
+    child.stdin.close()
+    out = child.stdout.read()
+    _, _, used = os.wait4(child.pid, 0)
+    peak = used.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1 << 10)
+    is_fine = peak < 15 and re.search(r"^Models\s*: 131072$", out, re.M) is not None
+    print(f"many answers took {peak:.0f} MB" + ("" if is_fine else ", which is too much, or some are missing"))
+    return is_fine
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("clingo")
@@ -114,7 +127,7 @@ def main():
     parser.add_argument("--threads", type=int, default=3)
     parser.add_argument("-j", "--jobs", type=int, default=4)
     args = parser.parse_args()
-    wrong, slow = int(not check_memory(args.ours)), []
+    wrong, slow = int(not check_memory(args.ours)) + int(not check_answers(args.ours)), []
     with ThreadPoolExecutor(args.jobs) as pool:
         for text, found, late in pool.map(lambda it: check(args, it), range(args.random)):
             wrong, slow = wrong + bool(found), slow + late
