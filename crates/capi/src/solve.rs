@@ -3,6 +3,7 @@
 
 use crate::app;
 use crate::control::{Ctl, ctl};
+use crate::crew::Threads;
 use crate::glue::*;
 use crate::propagate::{Adapter, taken};
 use crate::stats::Numbers;
@@ -14,6 +15,7 @@ use search::Names;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 const ASYNC: u32 = 1;
@@ -278,6 +280,8 @@ impl Handle {
             choices: effort.choices as f64,
             conflicts: effort.conflicts as f64,
             restarts: effort.restarts as f64,
+            threads: effort.threads as f64,
+            winner: effort.winner as f64,
             models: solving.count as f64,
             optimal: solving.optimal as f64,
             call: (ctl.calls - 1) as f64,
@@ -427,7 +431,9 @@ impl Ctl {
             self.publish()?;
             self.send(&[Statement::Assume(assumptions.to_vec())])?;
         }
+        self.engine.take_lemmas()?;
         let prepared = self.prepare()?;
+        request.lemmas = self.engine.lemma_writer(&prepared.shown)?;
         self.stop.store(false, Ordering::Relaxed);
         let failure = Rc::new(RefCell::new(None));
         let place: *mut Ctl = self;
@@ -435,6 +441,7 @@ impl Ctl {
             request.helpers.push(Box::new(Adapter::new(it.clone(), place, failure.clone())));
         }
         request.stop = Some(self.stop.clone());
+        request.crew = Some(Arc::new(Threads));
         request.clauses = self.blocked.clone();
         if !self.propagators.is_empty() {
             self.numbers.start(prepared.count);
@@ -443,6 +450,7 @@ impl Ctl {
             request.extra = self.numbers.extra();
         }
         request.is_settling = self.can_settle();
+        request.is_alone = self.is_once && !self.engine.grounder.has_open_externals();
         self.calls += 1;
         self.fixed.clear();
         self.is_conflicting = false;
@@ -453,12 +461,17 @@ impl Ctl {
         if let Some(it) = failed {
             return Err(it);
         }
+        let run = run?;
+        self.engine.write_inner(&mut run.solving().search)?;
+        if self.app != 0 && !self.is_replaced && app::is_solving(self.app) {
+            app::warn(self.app, &run.solving().doubts);
+        }
         let it = Box::into_raw(Box::new(Handle {
             ctl: self,
             mode,
             notify,
             data,
-            run: run?,
+            run,
             model: None,
             last: None,
             core: Vec::new(),
@@ -664,8 +677,8 @@ impl Found {
         }
         if (shown || terms) && !complement {
             let mut all: Vec<u32> = ctl.engine.shown_terms(&self.model);
-            for (_, value, lits) in ctl.engine.outputs.iter() {
-                if let (Some(it), true) = (value, lits.iter().all(|it| self.model.holds(*it))) {
+            for (text, value, lits) in ctl.engine.outputs.iter() {
+                if let (Some(it), true) = (value, ctl.engine.has_term(&self.model, text, lits)) {
                     all.push(*it);
                 }
             }

@@ -1,6 +1,7 @@
 #!/bin/bash
-# Builds a second compiler, in ./libraries, that optimizes libraries too: the usual one leaves `-O3` out for these. It is
-# the usual one with libraries.patch, and only `rattle.py capi` uses it. Run bootstrap.sh first.
+# Builds a second compiler, in ./libraries, which is the usual one with libraries.patch. It optimizes libraries too, where
+# the usual one leaves `-O3` out. On a Mac, its programs also free the stacks of threads that have ended. `rattle.py build`
+# and `rattle.py capi` use it if it is there. Proofs are always checked with the usual one. Run bootstrap.sh first.
 set -euo pipefail
 cd "$(dirname "$0")"
 jobs=${JOBS:-4}
@@ -14,7 +15,7 @@ for it in logic-cache macos-facade-dylib cargo-macos-facade libantt_facade.dylib
 done
 cd libraries
 patch -p1 < ../libraries.patch
-# All but the last crate stays as it was compiled for the usual one.
-rm -f build/stage5/rattle build/stage5/rattle.{interface,mir,rtc}
+# All that the patch doesn't change stays as it was compiled for the usual one.
+rm -f build/stage5/rattle build/stage5/{rattle,cli,arm64_macos}.{interface,mir,rtc}
 cd rattle
 python3 -B bootstrap/macos/build_rattle.py build-rattle ../build/rattle ../build/stage5 -j "$jobs" --skip-existing --dylib ../build/libantt_facade.dylib

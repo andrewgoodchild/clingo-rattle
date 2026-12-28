@@ -14,7 +14,9 @@ mod write;
 
 pub use compile::Topic;
 use compile::{Compiled, Compiler, Cond, Constants, Expr, Pattern, Preds, Target};
-use rules::Rules;
+use rules::Fate;
+pub use rules::{Line, Rules, Top};
+pub use write::after_colon;
 use join::{Join, Part, Plan, Step, Table, UNBOUND, eval, plan, plan_left};
 pub use heads::{Disjunction, Given};
 use heads::whole_rules;
@@ -137,6 +139,12 @@ pub struct Grounder {
     kept: Option<HashSet<usize>>,
     /// Where each external atom is in `externals`.
     external_at: HashMap<usize, usize>,
+    /// The external atoms that this step had a statement about.
+    stated: HashSet<usize>,
+    /// For each predicate, the number of the last rule of this step that needs it, or 0.
+    last_use: Vec<usize>,
+    /// The number of the rule that is grounded now.
+    current: usize,
     /// Atoms that were added by hand since the last solve call.
     by_hand: Vec<usize>,
     /// The heads of so many rules and disjunctions.
@@ -351,6 +359,7 @@ impl Grounder {
                     "true" => External::True,
                     "false" => External::False,
                     "free" => External::Free,
+                    "release" => External::Released,
                     // Clingo leaves it out too.
                     _ => return Ok(()),
                 };
@@ -386,7 +395,7 @@ impl Grounder {
                         text.push(',');
                         self.values.show(*it, &mut text);
                     });
-                    self.values.note(values::UNDEFINED, format!("{}: info: tuple ignored:\n  {text}\n", rule.place.text()));
+                    self.values.note(values::UNDEFINED, format!("{}: info: tuple ignored:\n  {text}\n", rule.place.weight().text()));
                     return Ok(());
                 }
                 let id = self.atom(atom.pred, &at);
@@ -461,15 +470,11 @@ impl Grounder {
                     kept.extend(it.heads.iter().filter(|it| can_hold(&it.cond.0, &it.cond.1)).map(|it| it.atom));
                 }
             }
-            for rule in self.rules[start.0..].iter() {
-                if can_hold(&rule.pos, &rule.neg) {
-                    match &rule.head {
-                        Head::Atom(it) => {
-                            kept.insert(*it);
-                        }
-                        Head::Among(choice) => kept.extend(choice.atoms.iter().copied()),
-                        Head::Constraint => {}
-                    }
+            for rule in self.rules.from(start.0) {
+                if self.may_hold(&rule) {
+                    rule.each_head(|it| {
+                        kept.insert(it);
+                    });
                 }
             }
             self.kept = Some(kept);
@@ -510,12 +515,8 @@ impl Grounder {
             }
             // Only hidden atoms are new.
             self.eithers.truncate(eithers);
-            let own = self.rules.change(|it| it.split_off(rules));
-            for rule in own {
-                if rule.pos.is_empty() && rule.neg.is_empty() && matches!(&rule.head, Head::Atom(it) if *it < atoms) {
-                    self.rules.push(rule);
-                }
-            }
+            let is_fact = |it: &Line| it.pos.is_empty() && it.neg.is_empty() && matches!(it.head, Top::Atom(it) if it < atoms);
+            self.rules.sift(rules, |it| if is_fact(it) { Fate::Stays } else { Fate::Goes }, |_| true, |_| true);
             self.atoms.truncate(atoms);
             self.theory.forget(theory);
             self.kinds.truncate(kinds);
@@ -607,8 +608,19 @@ impl Grounder {
         }
     }
 
+    /// Of several statements about the same atom, clingo takes the last one before the last rule that needs the atom, or
+    /// the first one if there is no such rule. A later step may give another value. One that is released stays so.
     fn add_external(&mut self, id: usize, value: External) {
-        if self.atoms[id].is_external || self.atoms[id].is_fact {
+        if self.atoms[id].is_fact {
+            return;
+        }
+        let is_first = self.stated.insert(id);
+        if let Some(it) = self.external_at.get(&id) {
+            let is_needed = self.last_use.get(self.atoms[id].pred()).is_some_and(|it| *it > self.current);
+            let old = &mut self.externals[*it].1;
+            if *old != External::Released && (is_first || is_needed || value == External::Released) {
+                *old = value;
+            }
             return;
         }
         self.atoms[id].is_external = true;
@@ -711,7 +723,7 @@ fn check_safety(rule: &Compiled, grounder: &mut Grounder) -> Result<(), String> 
     }
     missing.sort();
     missing.dedup();
-    Err(format!("line {}: unsafe variables: {}", rule.line, missing.join(", ")))
+    Err(rule.place.unsafe_text(&missing))
 }
 
 /// How a rule uses its aggregates, if these predicates are those that its head may depend on.
@@ -750,15 +762,6 @@ fn body_preds(conds: &[Cond], out: &mut Vec<usize>) {
             out.push(atom.pred);
         }
     }
-}
-
-pub fn copied(rule: &Rule) -> Rule {
-    let head = match &rule.head {
-        Head::Constraint => Head::Constraint,
-        Head::Atom(it) => Head::Atom(*it),
-        Head::Among(it) => Head::Among(Choice { atoms: it.atoms.clone(), lower: it.lower, upper: it.upper }),
-    };
-    Rule { head, pos: rule.pos.clone(), neg: rule.neg.clone() }
 }
 
 /// The predicates that a rule's head gives.
@@ -849,6 +852,9 @@ impl Grounder {
             sum_ids: HashMap::new(),
             kept: None,
             external_at: HashMap::new(),
+            stated: HashSet::new(),
+            last_use: Vec::new(),
+            current: 0,
             by_hand: Vec::new(),
             defined: RefCell::default(),
         }
@@ -937,7 +943,9 @@ impl Grounder {
         let mut needed: Vec<Vec<usize>> = vec![Vec::new(); count];
         // A predicate of the rule's head. The heads of one choice or disjunction are in one component.
         let mut home: Vec<Option<usize>> = Vec::new();
-        for rule in compiled.iter() {
+        self.stated.clear();
+        self.last_use = vec![0; count];
+        for (i, rule) in compiled.iter().enumerate() {
             let heads = heads_of(rule);
             let mut negative = Vec::new();
             let mut needs = Vec::new();
@@ -956,6 +964,9 @@ impl Grounder {
                     body_preds(&part.conds, &mut needs);
                 }
             }
+            for it in needs.iter().chain(negative.iter()) {
+                self.last_use[*it] = i;
+            }
             for i in 0..heads.len() {
                 let next = heads[(i + 1) % heads.len()];
                 needed[heads[i]].extend_from_slice(&needs);
@@ -970,12 +981,15 @@ impl Grounder {
         let mut tables: Vec<Table> = Vec::new();
         tables.resize_with(count, || Table::new(0));
         std::mem::swap(&mut self.tables, &mut tables);
-        let mut is_safe = Ok(());
+        // One rule of the text may be several here.
+        let mut wrong: Vec<String> = Vec::new();
         for rule in compiled.iter() {
-            is_safe = is_safe.and_then(|_| check_safety(rule, self));
+            wrong.extend(check_safety(rule, self).err().filter(|it| !wrong.contains(it)));
         }
         self.tables = tables;
-        is_safe?;
+        if !wrong.is_empty() {
+            return Err(wrong.join("\n"));
+        }
 
         // Within a loop through `not`, some predicates can still come before others.
         let mut components = Vec::new();
@@ -1081,6 +1095,7 @@ impl Grounder {
             if recursive.iter().any(|it| *it) {
                 again.push((*r, recursive));
             } else {
+                self.current = *r;
                 self.run(rule, &[], &modes)?;
             }
         }
@@ -1140,20 +1155,16 @@ impl Grounder {
         let atoms = &self.atoms;
         let first = self.done.0;
         // The sums' texts still have such conditions, and a proof compares these rules with them.
-        let is_kept = |rule: &Rule| matches!(&rule.head, Head::Atom(it) if atoms[*it].pred() == HIDDEN);
-        self.rules.change(|all| {
-            let mut new = all.split_off(first);
-            new.retain_mut(|rule| {
-                if is_kept(rule) {
-                    return true;
-                }
-                rule.pos.retain(|it| !atoms[*it].is_fact);
-                let can_hold = !rule.neg.iter().any(|it| atoms[*it].is_fact);
-                rule.neg.retain(|it| atoms[*it].is_possible);
-                can_hold
-            });
-            all.append(&mut new);
-        });
+        let fate = |rule: &Line| {
+            if matches!(rule.head, Top::Atom(it) if atoms[it].pred() == HIDDEN) {
+                Fate::Stays
+            } else if rule.neg.iter().any(|it| atoms[*it as usize].is_fact) {
+                Fate::Goes
+            } else {
+                Fate::IsTrimmed
+            }
+        };
+        self.rules.sift(first, fate, |it| !atoms[it].is_fact, |it| atoms[it].is_possible);
         let mut at = 0;
         let first = self.done.1;
         self.eithers.retain_mut(|it| {
@@ -1289,7 +1300,12 @@ impl Grounder {
         self.has_false || self.preds.names.iter().any(|it| it.0 == text::ALL)
     }
 
-    pub fn rules(&self) -> &[Rule] {
+    /// Whether nothing that is settled makes this rule's body false.
+    fn may_hold(&self, rule: &Line) -> bool {
+        rule.pos.iter().all(|it| self.atoms[*it as usize].is_possible) && !rule.neg.iter().any(|it| self.atoms[*it as usize].is_fact)
+    }
+
+    pub fn rules(&self) -> &Rules {
         &self.rules
     }
 
@@ -1326,14 +1342,10 @@ impl Grounder {
     fn is_defined(&self, id: usize) -> bool {
         let mut it = self.defined.borrow_mut();
         let (rules, eithers, found) = &mut *it;
-        for it in self.rules[(*rules).min(self.rules.len())..].iter() {
-            match &it.head {
-                Head::Constraint => {}
-                Head::Atom(it) => {
-                    found.insert(*it);
-                }
-                Head::Among(it) => found.extend(it.atoms.iter().copied()),
-            }
+        for it in self.rules.from((*rules).min(self.rules.len())) {
+            it.each_head(|it| {
+                found.insert(it);
+            });
         }
         for it in self.eithers[(*eithers).min(self.eithers.len())..].iter() {
             found.extend(it.heads.iter().map(|it| it.atom));
@@ -1344,7 +1356,7 @@ impl Grounder {
 
     /// Whether some constraint has nothing left that could be false.
     pub fn is_conflicting(&self) -> bool {
-        self.rules.iter().any(|it| matches!(it.head, Head::Constraint) && it.pos.is_empty() && it.neg.is_empty())
+        self.rules.iter().any(|it| matches!(it.head, Top::Constraint) && it.pos.is_empty() && it.neg.is_empty())
     }
 
     pub fn atom_count(&self) -> usize {
@@ -1534,14 +1546,14 @@ impl Grounder {
     }
 
     /// All rules, and `more` after them.
-    pub fn lend_rules(&mut self, more: Vec<Rule>) -> std::rc::Rc<Vec<Rule>> {
+    pub fn lend_rules(&self, more: Vec<Rule>) -> std::rc::Rc<Vec<Rule>> {
         self.rules.lend(more)
     }
 
     /// All that was grounded so far.
     pub fn ground(&self, program: &Program) -> Ground {
         let atoms = &self.atoms;
-        let mut rules: Vec<Rule> = self.rules.iter().map(copied).collect();
+        let mut rules: Vec<Rule> = self.rules.iter().map(|it| it.rule()).collect();
         let mut eithers = Vec::new();
         for it in self.eithers.iter() {
             eithers.push(Either { heads: it.whole.clone(), pos: it.pos.clone(), neg: it.neg.clone() });

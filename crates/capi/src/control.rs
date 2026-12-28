@@ -93,7 +93,9 @@ impl Logger {
 
     /// Tells of an error in a program, and gives what the interface says then.
     pub fn error(&mut self, text: &str, summary: &str) -> Fail {
-        self.say(1, &if text.ends_with('\n') { text.to_string() } else { format!("{text}\n") });
+        for it in text.trim_end().split("\n\n") {
+            self.say(1, &format!("{it}\n"));
+        }
         Fail { code: RUNTIME, text: summary.to_string() }
     }
 }
@@ -136,7 +138,7 @@ impl Location {
     pub fn new(at: &text::Place) -> Location {
         let at = match &at.0 {
             Some(it) => (**it).clone(),
-            None => text::Span { file: "<internal>".to_string(), from: (1, 1), to: (1, 1) },
+            None => text::Span { file: "<internal>".to_string(), from: (1, 1), to: (1, 1), inside: None },
         };
         let file = stored(&at.file);
         Location {
@@ -346,7 +348,7 @@ impl Ctl {
         }
         let place = it.place().map(|it| unsafe {
             let (from, to) = ((it.begin_line, it.begin_column), (it.end_line, it.end_column));
-            Arc::new(text::Span { file: string(it.begin_file), from, to })
+            Arc::new(text::Span { file: string(it.begin_file), from, to, inside: None })
         });
         let (name, parameters) = self.part.clone();
         match self.engine.add_placed(&name, &parameters, &it.exact(), text::Place(place)) {
@@ -479,6 +481,9 @@ pub unsafe extern "C" fn clingo_control_new(args: *const *const u8, size: usize,
         it.is_single_shot = options.is_single_shot;
         it.engine.program.constants = options.constants;
         it.engine.config = options.config;
+        for text in options.shows.iter() {
+            let _ = it.engine.add("base", &[], text);
+        }
         *out = Box::into_raw(Box::new(it));
     }
     true

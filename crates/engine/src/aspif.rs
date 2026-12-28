@@ -3,9 +3,9 @@
 
 use crate::backend::outer;
 use crate::{Control, literals};
-use grounder::{External, GroundTheoryAtom, TheoryValue, Topic};
+use grounder::{External, GroundTheoryAtom, TheoryValue, Top, Topic};
 use search::{Lit, Modifier};
-use stable::Head;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
@@ -87,36 +87,37 @@ impl Control {
         let mut bounds = Vec::new();
         // How many of the new rules each cost has.
         let mut paid: HashMap<usize, usize> = HashMap::new();
-        for rule in self.grounder.rules()[cursor.rules..].iter() {
-            if let Head::Atom(it) = &rule.head {
-                if self.grounder.cost_of(*it).is_some() {
-                    *paid.entry(*it).or_insert(0) += 1;
+        for rule in self.grounder.rules().from(cursor.rules) {
+            if let Top::Atom(it) = rule.head {
+                if self.grounder.cost_of(it).is_some() {
+                    *paid.entry(it).or_insert(0) += 1;
                 }
             }
         }
         let mut again = Vec::new();
-        for rule in self.grounder.rules()[cursor.rules..].iter() {
-            let mut body = outers(&literals(&rule.pos, &rule.neg));
-            let (is_choice, heads) = match &rule.head {
-                Head::Constraint => (false, Vec::new()),
-                Head::Atom(it) => {
-                    if let Some(lit) = cursor.direct.get(it) {
+        for rule in self.grounder.rules().from(cursor.rules) {
+            let mut body: Vec<i32> = rule.pos.iter().map(|it| number(*it as usize) as i32).collect();
+            body.extend(rule.neg.iter().map(|it| -(number(*it as usize) as i32)));
+            let (is_choice, heads) = match rule.head {
+                Top::Constraint => (false, Vec::new()),
+                Top::Atom(it) => {
+                    if let Some(lit) = cursor.direct.get(&it) {
                         // It is paid already if that literal holds.
                         body.push(-lit.0);
-                        if !again.contains(it) {
-                            again.push(*it);
+                        if !again.contains(&it) {
+                            again.push(it);
                         }
-                    } else if body.len() == 1 && paid.get(it) == Some(&1) && !cursor.shown.get(*it).is_some_and(|it| *it) {
-                        cursor.direct.insert(*it, (body[0], false));
+                    } else if body.len() == 1 && paid.get(&it) == Some(&1) && !cursor.shown.get(it).is_some_and(|it| *it) {
+                        cursor.direct.insert(it, (body[0], false));
                         continue;
                     }
-                    (false, vec![number(*it)])
+                    (false, vec![number(it)])
                 }
-                Head::Among(it) => {
-                    if it.lower > 0 || it.upper < it.atoms.len() {
-                        bounds.push((out.len(), it.atoms.clone(), it.lower, it.upper));
+                Top::Among(atoms, lower, upper) => {
+                    if lower > 0 || upper < atoms.len() {
+                        bounds.push((out.len(), atoms.to_vec(), lower, upper));
                     }
-                    (true, it.atoms.iter().map(|it| number(*it)).collect())
+                    (true, atoms.iter().map(|it| number(*it as usize)).collect())
                 }
             };
             out.push(Statement::Rule { is_choice, heads, body });
@@ -130,7 +131,7 @@ impl Control {
                 let body = std::mem::replace(body, vec![whole as i32]);
                 out.push(rule(whole, body));
             }
-            let all: Vec<(i32, i32)> = atoms.iter().map(|it| (number(*it) as i32, 1)).collect();
+            let all: Vec<(i32, i32)> = atoms.iter().map(|it| (number(*it as usize) as i32, 1)).collect();
             let mut needs = Vec::new();
             for (bound, sign, is_wanted) in [(lower, 1, lower > 0), (upper.saturating_add(1), -1, upper < atoms.len())] {
                 if is_wanted {
@@ -280,7 +281,9 @@ impl Control {
                     atoms.extend(self.grounder.atoms_in(pred).map(|it| number(it)));
                 }
             }
-            out.push(Statement::Project(atoms));
+            if !atoms.is_empty() {
+                out.push(Statement::Project(atoms));
+            }
         }
         cursor.signatures = signatures.len();
         self.theory_statements(cursor, &mut out);
@@ -649,6 +652,7 @@ impl Control {
                 Err(it) => return fault(i + 1, &it),
             }
         }
+        self.reader = reader;
         if is_over { Ok(()) } else { fault(1, "the end of the step is missing") }
     }
 
@@ -717,6 +721,16 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// For a program in the clingo language, where atoms keep the numbers that they have here.
+    pub fn plain(count: usize) -> Reader {
+        Reader { atoms: (0..count).map(|it| (it as i64 + 1, it)).collect(), ..Reader::default() }
+    }
+
+    /// Each atom's number in the text, and what it is here.
+    pub fn numbers(&self) -> impl Iterator<Item = (i64, usize)> + '_ {
+        self.atoms.iter().map(|it| (*it.0, *it.1))
+    }
+
     fn atom(&mut self, it: i64, control: &mut Control) -> Result<usize, String> {
         if it <= 0 {
             return Err("an atom has to be above 0".to_string());

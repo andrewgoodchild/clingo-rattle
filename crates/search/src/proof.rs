@@ -6,6 +6,7 @@
 
 use crate::solver::{Lit, NONE};
 
+#[derive(Clone)]
 pub enum Why {
     /// What its variables mean is enough.
     Meaning,
@@ -34,6 +35,7 @@ pub enum Why {
     Follows(Vec<usize>),
 }
 
+#[derive(Clone)]
 pub enum Meaning {
     Atom(usize),
     /// Each of these atoms is true, or is false where it says so.
@@ -152,11 +154,13 @@ pub struct Names<'a> {
     pub costs: &'a [(usize, i64, i64)],
 }
 
+#[derive(Clone)]
 pub struct Step {
     pub lits: Vec<Lit>,
     pub why: Why,
 }
 
+#[derive(Clone)]
 pub struct Log {
     pub steps: Vec<Step>,
     /// For each variable that is set for good, the clause that has just its literal.
@@ -177,12 +181,15 @@ impl Log {
         self.steps.len() - 1
     }
 
-    /// Which steps the last one needs.
-    pub fn used(&self) -> Vec<bool> {
+    /// The first empty clause that follows from others, if there is one. Some clauses may come after it, which are of no use.
+    pub fn end(&self) -> Option<usize> {
+        self.steps.iter().position(|it| it.lits.is_empty() && matches!(it.why, Why::Follows(_)))
+    }
+
+    /// Which steps this one needs.
+    pub fn used(&self, end: usize) -> Vec<bool> {
         let mut is_used = vec![false; self.steps.len()];
-        if let Some(it) = is_used.last_mut() {
-            *it = true;
-        }
+        is_used[end] = true;
         for i in (0..self.steps.len()).rev() {
             if let (true, Why::Follows(from)) = (is_used[i], &self.steps[i].why) {
                 for it in from.iter() {
@@ -193,12 +200,9 @@ impl Log {
         is_used
     }
 
-    /// The proof as text, if the last step is the empty clause.
+    /// The proof as text, if there is one.
     pub fn text(&self, meanings: &[Meaning], lists: &[Vec<usize>], names: &Names, goal: &Goal) -> Option<String> {
-        if self.steps.is_empty() || !self.steps[self.steps.len() - 1].lits.is_empty() {
-            return None;
-        }
-        let is_used = self.used();
+        let is_used = self.used(self.end()?);
 
         // The clauses with other reasons come first, so that the rest is as LRAT has it.
         let mut place = vec![NONE; self.steps.len()];

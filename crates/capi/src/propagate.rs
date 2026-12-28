@@ -82,6 +82,10 @@ pub fn taken() -> Fail {
     Fail { code: if code == 0 { RUNTIME } else { code }, text: unsafe { string(clingo_error_message()) } }
 }
 
+// A search that has one of these never shares its work among threads, and it has no `copy`. So all of its calls come from
+// the thread that solves.
+unsafe impl Send for Adapter {}
+
 impl Helper for Adapter {
     fn init(&mut self, view: &mut View) {
         self.call(INIT, view, &[self.it.data], true);

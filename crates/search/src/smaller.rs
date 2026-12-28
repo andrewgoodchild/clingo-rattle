@@ -3,10 +3,9 @@
 //! An answer has no proper subset that is closed under the rules, where `not` is read in the answer. This asks a solver for
 //! one, and if there is none, turns what that has learned into the steps that `minimal` checks.
 
-use crate::costs::Costs;
-use crate::proof::{Kinds, Log, Why};
+use crate::Counters;
+use crate::proof::{Log, Why};
 use crate::solver::{Lit, NONE, Solver, Value, negate};
-use crate::sums::Sums;
 use minimal::{Clause, Either, Inference, Source, Step};
 use stable::{Head, Rule};
 
@@ -148,11 +147,11 @@ pub fn find(rules: &[Rule], eithers: &[Either], model: &[bool]) -> Result<Vec<St
     }
     add(&mut solver, (Kind::Goal, 0, 0), &named, &[]);
 
-    let (costs, sums) = (Costs::new(Vec::new()), Sums::new(&[], &Kinds::new([].into_iter()), &[]));
+    let counters = Counters::none();
     let (mut restarts, mut until_restart) = (0, 100);
     while !solver.is_closed {
         if let Some(conflict) = solver.propagate() {
-            solver.resolve(conflict, &costs, &sums);
+            solver.resolve(conflict, &counters);
             until_restart -= 1;
             if until_restart == 0 && !solver.is_closed {
                 restarts += 1;
@@ -178,7 +177,8 @@ pub fn find(rules: &[Rule], eithers: &[Either], model: &[bool]) -> Result<Vec<St
 
 /// What the log's last clause, which is empty, needs.
 fn steps(log: &Log, sources: &[(usize, (Kind, usize, usize))], named: &[usize]) -> Vec<Step> {
-    let is_used = log.used();
+    // The last clause is the one that this wants to know about.
+    let is_used = log.used(log.end().unwrap_or(log.steps.len() - 1));
     let mut from: Vec<Option<(Kind, usize, usize)>> = vec![None; log.steps.len()];
     for (at, source) in sources.iter() {
         // (a demand that holds anyway left no trace, so the next one has its place)

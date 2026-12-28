@@ -6,11 +6,9 @@
 //! left, so this takes a search of its own. One solver does that for all answers: what differs between these is only what
 //! it assumes, so what it learns stays of use.
 
-use crate::costs::Costs;
-use crate::proof::{Kinds, Why};
+use crate::proof::Why;
 use crate::solver::{Lit, Solver, Value, negate};
-use crate::sums::Sums;
-use crate::{NONE, Support};
+use crate::{Counters, NONE, Support};
 use std::collections::HashMap;
 
 /// The program, as this needs it.
@@ -32,14 +30,15 @@ pub enum Found {
     Stopped,
 }
 
+#[derive(Clone)]
 pub struct Inner {
     solver: Solver,
     /// Atoms, and for each its variable, which says that it is one of those without support.
     atoms: Vec<usize>,
     /// Literals of the outer solver, each with the variable that has its value here.
     outer: Vec<(Lit, usize)>,
-    costs: Costs,
-    sums: Sums,
+    /// These count nothing.
+    counters: Counters,
     restarts: usize,
     until_restart: usize,
 }
@@ -119,11 +118,23 @@ impl Inner {
             solver: it.solver,
             atoms,
             outer: it.outer,
-            costs: Costs::new(Vec::new()),
-            sums: Sums::new(&[], &Kinds::new([].into_iter()), &[]),
+            counters: Counters::none(),
             restarts: 0,
             until_restart: 100,
         }
+    }
+
+    /// Its clauses in the DIMACS format.
+    pub fn text(&self) -> String {
+        let all = self.solver.all();
+        let mut out = format!("p cnf {} {}\n", self.solver.var_count(), all.len());
+        for clause in all.iter() {
+            for lit in clause.iter() {
+                out.push_str(&format!("{}{} ", if lit % 2 == 1 { "-" } else { "" }, lit / 2 + 1));
+            }
+            out.push_str("0\n");
+        }
+        out
     }
 
     /// Takes the values of the outer solver, all at one level. It gives `false` if what was learned rules these out.
@@ -153,7 +164,7 @@ impl Inner {
                 if self.solver.depth() < 2 {
                     return Found::Nothing;
                 }
-                self.solver.resolve(conflict, &self.costs, &self.sums);
+                self.solver.resolve(conflict, &self.counters);
                 self.until_restart -= 1;
                 if self.until_restart == 0 {
                     self.restarts += 1;

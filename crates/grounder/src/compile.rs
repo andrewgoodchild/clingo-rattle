@@ -7,7 +7,7 @@ use crate::values::{Value, Values};
 use std::collections::HashMap;
 use std::sync::Arc;
 use text::{
-    Aggregate, EDGE, EXTERNAL, Element, Fold, HEURISTIC, Head, Kind, Literal, Member, Op, PROJECT, Place, Rel, Rule, SHOW, Term, TheoryAtom, TheoryDef,
+    Aggregate, EDGE, EXTERNAL, Element, Fold, HEURISTIC, Head, Kind, Literal, Member, Op, PROJECT, Place, Rel, Rule, SHOW, Span, Term, TheoryAtom, TheoryDef,
     TheoryElement, TheoryTerm,
 };
 
@@ -115,6 +115,8 @@ pub struct Total {
 }
 
 pub struct Counted {
+    /// Where the first term of the tuple is.
+    pub place: Place,
     pub tuple: Vec<Expr>,
     pub conds: Vec<Cond>,
 }
@@ -238,6 +240,7 @@ impl Constants {
             });
         }
         TheoryAtom {
+            place: it.place.clone(),
             name: self.in_atom(&it.name),
             elements,
             guard: it.guard.as_ref().map(|it| (it.0.clone(), self.in_theory_term(&it.1))),
@@ -268,6 +271,7 @@ impl Constants {
                 tuple[1] = self.in_atom(&member.tuple[1]);
             }
             members.push(Member {
+                place: member.place.clone(),
                 tuple,
                 is_atom: member.is_atom,
                 condition: self.in_literals(&member.condition),
@@ -340,6 +344,65 @@ fn as_theory_term(term: &Term) -> Option<TheoryTerm> {
 
 fn spot(term: &Term, at: &Place) -> Spot {
     at.0.as_ref().map(|_| Arc::new((at.clone(), term.text())))
+}
+
+/// A term such as `3-2*X` as the factor of its variable and what is added, with the place of the variable.
+fn linear(term: &Term) -> Option<(i64, &str, i64, Place)> {
+    let (op, a, b, at) = match term {
+        Term::Bin(op, a, b, at) => (*op, &**a, &**b, at),
+        // `-X` alone may also be the classical negation of an atom.
+        Term::Neg(a, _) => {
+            let (factor, name, more, place) = linear(a)?;
+            return Some((factor.checked_neg()?, name, more.checked_neg()?, place));
+        }
+        _ => return None,
+    };
+    let part = |it, is_first: bool| match it {
+        &Term::Var(ref name) => {
+            let span = at.0.as_ref()?;
+            let mut own = Span { inside: None, ..(**span).clone() };
+            let length = name.chars().count();
+            if is_first {
+                own.to = (own.from.0, own.from.1 + length);
+            } else {
+                own.from = (own.to.0, own.to.1.saturating_sub(length));
+            }
+            Some((1, name.as_str(), 0, Place(Some(Arc::new(own)))))
+        }
+        it => linear(it),
+    };
+    let (it, number, is_first) = match (fixed(a), fixed(b)) {
+        (None, Some(it)) => (part(a, true)?, it, true),
+        (Some(it), None) => (part(b, false)?, it, false),
+        _ => return None,
+    };
+    let (factor, name, more, place) = it;
+    let (factor, more) = match op {
+        Op::Add => (factor, more.checked_add(number)?),
+        Op::Sub if is_first => (factor, more.checked_sub(number)?),
+        Op::Sub => (factor.checked_neg()?, number.checked_sub(more)?),
+        Op::Mul if number != 0 => (factor.checked_mul(number)?, more.checked_mul(number)?),
+        _ => return None,
+    };
+    Some((factor, name, more, place))
+}
+
+/// The number that this is, if it has no variable.
+fn fixed(term: &Term) -> Option<i64> {
+    match term {
+        Term::Num(it) => Some(*it),
+        Term::Neg(a, _) => fixed(a)?.checked_neg(),
+        Term::Bin(op, a, b, _) => {
+            let (a, b) = (fixed(a)?, fixed(b)?);
+            match op {
+                Op::Add => a.checked_add(b),
+                Op::Sub => a.checked_sub(b),
+                Op::Mul => a.checked_mul(b),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn mentions(term: &Term, name: &str) -> bool {
@@ -429,6 +492,7 @@ fn alternatives(it: &Aggregate) -> Vec<Vec<Literal>> {
             for tuple in unpool(&Term::Fun(String::new(), member.tuple.clone())) {
                 if let Term::Fun(_, tuple) = tuple {
                     members.push(Member {
+                        place: member.place.clone(),
                         tuple,
                         is_atom: member.is_atom,
                         condition: condition.clone(),
@@ -535,7 +599,7 @@ fn unpool_theory(it: &TheoryAtom) -> Vec<TheoryAtom> {
         }
     }
     let names = unpool(&it.name).into_iter();
-    names.map(|name| TheoryAtom { name, elements: elements.clone(), guard: it.guard.clone() }).collect()
+    names.map(|name| TheoryAtom { place: it.place.clone(), name, elements: elements.clone(), guard: it.guard.clone() }).collect()
 }
 
 /// Compiles the rules of a program, in order.
@@ -550,6 +614,8 @@ pub struct Compiler<'a> {
     theories: &'a [TheoryDef],
     line: usize,
     place: Place,
+    /// The sum with one variable that is being read, and what messages about all of it say.
+    sum: Spot,
 }
 
 impl<'a> Compiler<'a> {
@@ -563,6 +629,7 @@ impl<'a> Compiler<'a> {
             theories,
             line: 0,
             place: Place::default(),
+            sum: None,
         }
     }
 
@@ -659,6 +726,22 @@ impl<'a> Compiler<'a> {
         self.add(Target::Either(parts), conds, totals, out)
     }
 
+    /// What messages about this operation say. As in clingo, those about a part of `3-2*X` are about all of that. The first
+    /// value has to be put back once the parts are read.
+    fn enter(&mut self, term: &Term, at: &Place) -> (Spot, Spot) {
+        let outer = self.sum.clone();
+        if outer.is_some() {
+            return (outer.clone(), outer);
+        }
+        if let Some((factor, name, more, place)) = linear(term) {
+            let product = if factor == 1 { name.to_string() } else { format!("{factor}*{name}") };
+            let text = if more == 0 && factor != 1 { product } else { format!("{product}+{more}") };
+            self.sum = Some(Arc::new((place, format!("({text})"))));
+            return (outer, self.sum.clone());
+        }
+        (outer, spot(term, at))
+    }
+
     fn parts(&mut self, all: &[(Term, Vec<Literal>)]) -> Result<Vec<Part>, String> {
         let mut parts = Vec::new();
         for (atom, condition) in all.iter() {
@@ -732,7 +815,7 @@ impl<'a> Compiler<'a> {
             }
             let (theory, def) = match found {
                 Some(it) => it,
-                None => return Err(format!("{}: error: no definition found for theory atom:\n  {name}/{}", self.place.text(), terms.len())),
+                None => return Err(format!("{}: error: no definition found for theory atom:\n  {name}/{}", it.place.text(), terms.len())),
             };
             let is_right = match def.kind {
                 Kind::Any => true,
@@ -849,7 +932,7 @@ impl<'a> Compiler<'a> {
                 for i in 0..shared {
                     is_used[i] = is_used[i] || own[i];
                 }
-                members.push(Counted { tuple, conds });
+                members.push(Counted { place: member.place.clone(), tuple, conds });
             }
             out.push(Total {
                 is_negated: it.nots != 0,
@@ -996,11 +1079,18 @@ impl<'a> Compiler<'a> {
                 }
             }
             Term::Bin(op, a, b, at) => {
+                let (outer, spot) = self.enter(term, at);
                 let a = self.expr(a, conds)?;
                 let b = self.expr(b, conds)?;
-                Expr::Bin(*op, Box::new(a), Box::new(b), spot(term, at))
+                self.sum = outer;
+                Expr::Bin(*op, Box::new(a), Box::new(b), spot)
             }
-            Term::Neg(a, at) => Expr::Neg(Box::new(self.expr(a, conds)?), spot(term, at)),
+            Term::Neg(a, at) => {
+                let (outer, spot) = self.enter(term, at);
+                let a = self.expr(a, conds)?;
+                self.sum = outer;
+                Expr::Neg(Box::new(a), spot)
+            }
             Term::Not(a, at) => Expr::Not(Box::new(self.expr(a, conds)?), spot(term, at)),
             Term::Abs(a, at) => Expr::Abs(Box::new(self.expr(a, conds)?), spot(term, at)),
             Term::Range(low, high) => {

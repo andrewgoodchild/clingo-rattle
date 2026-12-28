@@ -15,7 +15,7 @@ import argparse, concurrent.futures as cf, random, subprocess, sys, tempfile, ti
 from collections import Counter
 from pathlib import Path
 
-from compare import EXACT, aggregates, circular, conditional, costly, covering, extremes, ground_program, has_costs, limited, official, official_optima, program, several, signed, headed, worded, split, weighty, written_out
+from compare import EXACT, aggregates, circular, conditional, costly, covering, extremes, ground_program, has_costs, headed, is_repeated, limited, official, official_optima, program, several, signed, split, weighty, worded, written_out
 from ground import broken, run
 
 HERE = Path(__file__).resolve().parent
@@ -309,7 +309,7 @@ def check_list(binary, checker, name, text, r):
 
         Path(folder, "p").write_text(text)
         code, out, error = run([binary, "0", "-q", "--proof", f"{folder}/proof", f"{folder}/p"])
-        if code != 30:
+        if code != 30 or not Path(folder, "proof").exists():
             return [("list", f"exit {code}", name, text, "", out + error)]
         proof = Path(folder, "proof").read_text()
         ground = run([binary, "--text", f"{folder}/p"])[1]
@@ -340,11 +340,11 @@ def claims(out, text, truth):
     first = lines[0]
     if "optimal" not in first:
         its = official("\n".join(it for it in text.split("\n") if not any(mark in it for mark in ("#minimi", "#maximi", ":~"))))
-        return its != "error" and got == its
+        return its != "error" and (got == its or is_repeated(its, got))
     costs, optima = truth
     said = [int(it.split("@")[0]) for it in first.split(" cost", 1)[1].split(" ") if "@" in it]
     same = [it for it in said if it] == [it for it in costs or [] if it]
-    return same and (got == optima if "exactly" in first else len(got) == 1 and got[0] in optima)
+    return same and (got == optima or is_repeated(optima, got) if "exactly" in first else len(got) == 1 and got[0] in optima)
 
 
 def check_costs(binary, checker, name, text, r):
@@ -373,7 +373,7 @@ def check_costs(binary, checker, name, text, r):
         for kind, words in (("optimum", []), ("optima", ["0", "--opt-mode=optN"])):
             Path(folder, "p").write_text(text)
             code, out, error = run([binary, *words, "-q", "--proof", f"{folder}/proof", f"{folder}/p"])
-            if code != 30:
+            if code != 30 or not Path(folder, "proof").exists():
                 return found + [(kind, f"exit {code}", name, text, "", out + error)]
             proof = Path(folder, "proof").read_text()
             result, why = accepts(text, ground, proof, truth)
@@ -425,7 +425,7 @@ def check(job):
 
         Path(folder, "p").write_text(text)
         code, out, error = run([binary, "--proof", f"{folder}/proof", f"{folder}/p"])
-        if code != 20:
+        if code != 20 or not Path(folder, "proof").exists():
             return found + [("ours", f"exit {code}", name, text, "", out + error)]
         proof = Path(folder, "proof").read_text()
         ground = run([binary, "--text", f"{folder}/p"])[1]

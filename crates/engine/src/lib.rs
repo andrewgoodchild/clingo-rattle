@@ -4,14 +4,19 @@
 pub mod aspif;
 pub mod backend;
 pub mod config;
+pub mod formats;
+pub mod lemmas;
 pub mod loader;
 pub mod options;
 pub mod printer;
+mod shapes;
 mod smodels;
+mod written;
 
 pub use config::Config;
 use grounder::{External, Grounder, Hidden, Topic};
 pub use loader::Loader;
+use lemmas::Asked;
 use search::{Hint, Lit, Modifier, Names, Parts, Search, Setup};
 use stable::{Choice, Head, Rule};
 use std::collections::HashMap;
@@ -20,7 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use text::{Program, Term};
 
-pub use search::Mode;
+pub use search::{Crew, Job, Mode};
 
 /// What a directive's body comes to, as one literal.
 type Edge = (u32, u32, Lit);
@@ -36,6 +41,11 @@ pub struct Control {
     /// Atoms that rules added by hand mark as shown, and terms with their conditions, given as literals.
     pub outputs: Vec<(String, Option<u32>, Vec<Lit>)>,
     pub projected: Option<Vec<usize>>,
+    /// How many directives and outputs `name_terms` has looked at, and the atoms that it has made.
+    named_terms: (usize, usize),
+    term_atoms: HashMap<String, usize>,
+    /// Atoms that a rule without a body gives, as far as `name_terms` has looked.
+    certain: std::collections::HashSet<usize>,
     pub hints: Vec<Hint>,
     pub assumed: Vec<Lit>,
     /// Edges that are added by hand, between numbers.
@@ -53,6 +63,11 @@ pub struct Control {
     always: Option<usize>,
     /// Whether to prepare for a proof.
     pub is_proving: bool,
+    /// What the options say about lemmas.
+    pub asked: Asked,
+    progress: lemmas::Progress,
+    /// Which atoms the numbers of a program in the intermediate format are.
+    reader: aspif::Reader,
 }
 
 /// A ground program in the form that the search takes.
@@ -78,6 +93,8 @@ pub struct Prepared {
     hints: Vec<Hint>,
     projected: Option<Vec<usize>>,
     assumed: Vec<Lit>,
+    /// The atoms that stand for what `#show t : body.` shows.
+    terms: Vec<usize>,
 }
 
 impl Prepared {
@@ -99,6 +116,13 @@ impl Prepared {
     /// The literal that is always true.
     pub fn yes(&self) -> Lit {
         2 * self.count
+    }
+
+    /// The atoms that say what is shown of an answer.
+    fn seen(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = (0..self.count).filter(|it| self.shown[*it]).collect();
+        out.extend_from_slice(&self.terms);
+        out
     }
 }
 
@@ -157,6 +181,7 @@ pub struct Solving<'a> {
     prepared: &'a Prepared,
     pub search: Search<'a>,
     limit: usize,
+    is_alone: bool,
     is_two_step: bool,
     is_second: bool,
     mode: Mode,
@@ -170,6 +195,8 @@ pub struct Solving<'a> {
     enough: Option<Vec<i64>>,
     pub outcome: Outcome,
     pub has_costs: bool,
+    /// What clingo warns of here, since answers may not be what one expects of them.
+    pub doubts: Vec<&'static str>,
 }
 
 /// What a solve call needs besides the program.
@@ -178,6 +205,8 @@ pub struct Request {
     pub assumptions: Vec<Lit>,
     pub helpers: Vec<Box<dyn search::Helper>>,
     pub stop: Option<Arc<AtomicBool>>,
+    /// Where the search may get threads from.
+    pub crew: Option<Arc<dyn search::Crew>>,
     pub is_proving: bool,
     /// Clauses that aren't in the program, and weight constraints.
     pub clauses: Vec<Vec<Lit>>,
@@ -186,6 +215,11 @@ pub struct Request {
     pub extra: usize,
     /// Whether to find out what holds in all answers.
     pub is_settling: bool,
+    /// Where to tell what was learned.
+    pub lemmas: Option<Arc<dyn search::Sink>>,
+    /// Whether no other call comes after this one. Only then does clingo look whether the last answer that was asked for
+    /// was the last one there is.
+    pub is_alone: bool,
 }
 
 impl<'a> Solving<'a> {
@@ -197,11 +231,11 @@ impl<'a> Solving<'a> {
             if by_directive {
                 prepared.projected.clone().unwrap_or_default()
             } else {
-                (0..prepared.count).filter(|it| prepared.shown[*it]).collect()
+                prepared.seen()
             }
         });
         if mode != Mode::Answers && project.is_none() {
-            project = Some((0..prepared.count).filter(|it| prepared.shown[*it]).collect());
+            project = Some(prepared.projected.clone().unwrap_or_else(|| prepared.seen()));
         }
         let bound = config.bound()?;
         let mut is_two_step = has_costs && (choice.0 == OptMode::OptN || choice.0 == OptMode::Opt && mode != Mode::Answers);
@@ -226,15 +260,58 @@ impl<'a> Solving<'a> {
             clauses: request.clauses,
             linear: request.linear,
             extra: request.extra,
+            threads: config.threads(),
+            crew: request.crew,
             stop: request.stop,
             is_settling: request.is_settling,
             is_two_step,
+            lemmas: request.lemmas,
         };
         let mut limit = match config.models()? {
             Some(it) => it,
             None if has_costs && choice.0 != OptMode::Enum || late.0 != Mode::Answers => 0,
             None => 1,
         };
+        let mut doubts = Vec::new();
+        let is_optimizing = has_costs && choice.0 == OptMode::Opt;
+        if is_optimizing && late.0 != Mode::Answers {
+            doubts.push("Optimization: Consequences may depend on enumeration order.");
+        }
+        if let (true, Mode::Answers, Some(project)) = (is_optimizing, late.0, &late.1) {
+            let mut is_projected = vec![false; prepared.count];
+            project.iter().for_each(|it| is_projected[*it] = true);
+            // An atom that only stands for another literal is as good as that one.
+            let mut count = vec![0; prepared.count];
+            for rule in prepared.rules.iter() {
+                match &rule.head {
+                    stable::Head::Atom(it) => count[*it] += 1,
+                    stable::Head::Among(it) => it.atoms.iter().for_each(|it| count[*it] += 1),
+                    _ => {}
+                }
+            }
+            for rule in prepared.rules.iter() {
+                if let (stable::Head::Atom(atom), [], []) = (&rule.head, &rule.pos[..], &rule.neg[..]) {
+                    // It costs the same in every answer.
+                    is_projected[*atom] = true;
+                }
+                if let (stable::Head::Atom(atom), [other], []) | (stable::Head::Atom(atom), [], [other]) = (&rule.head, &rule.pos[..], &rule.neg[..]) {
+                    if count[*atom] == 1 && is_projected[*other] {
+                        is_projected[*atom] = true;
+                    }
+                }
+            }
+            if prepared.costs.iter().any(|it| it.0 < prepared.count && !is_projected[it.0]) {
+                doubts.push("Projection: Optimization may depend on enumeration order.");
+            }
+        }
+        if config.models()?.is_some_and(|it| it > 0) {
+            if is_optimizing {
+                doubts.push("#models not 0: optimality of last model not guaranteed.");
+            }
+            if late.0 != Mode::Answers {
+                doubts.push("#models not 0: last model may not cover consequences.");
+            }
+        }
         let mut search = Search::with(&prepared.rules, &prepared.eithers, names, request.is_proving, setup);
         if !has_costs && !search.priorities().is_empty() && choice.0 != OptMode::Ignore {
             // Only propagators have asked for costs.
@@ -251,6 +328,7 @@ impl<'a> Solving<'a> {
             prepared,
             search,
             limit,
+            is_alone: request.is_alone,
             is_two_step,
             is_second: !is_two_step,
             mode: late.0,
@@ -261,6 +339,7 @@ impl<'a> Solving<'a> {
             enough: if choice.0 == OptMode::Enum { None } else { config.enough() },
             outcome: Outcome::default(),
             has_costs,
+            doubts,
         })
     }
 
@@ -279,6 +358,7 @@ impl<'a> Solving<'a> {
         }
         let counted = if self.is_two_step { self.optimal } else { self.count };
         if self.is_second && self.limit > 0 && counted >= self.limit {
+            self.outcome.is_exhausted = self.is_alone && self.search.is_spent();
             return Ok(None);
         }
         loop {
@@ -347,9 +427,15 @@ impl Control {
             is_incremental: false,
             has_aspif: false,
             seen_projections: 0,
+            named_terms: (0, 0),
+            term_atoms: HashMap::new(),
+            certain: Default::default(),
             element_lits: HashMap::new(),
             always: None,
             is_proving: false,
+            asked: Asked::default(),
+            progress: Default::default(),
+            reader: Default::default(),
         }
     }
 
@@ -492,6 +578,51 @@ impl Control {
         Some(2 * atom)
     }
 
+    /// Makes an atom for each term that is shown on some condition, so that the search can tell which are consequences, or
+    /// tell answers apart by them.
+    fn name_terms(&mut self) {
+        for i in self.named_terms.0..self.grounder.directives.len() {
+            let it = self.grounder.directives[i].clone();
+            if it.topic == Topic::Show {
+                self.name_term(self.text_of(it.terms[0]), &literals(&it.pos, &it.neg));
+            }
+        }
+        for i in self.named_terms.1..self.outputs.len() {
+            let (text, _, lits) = self.outputs[i].clone();
+            self.name_term(text, &lits);
+        }
+        self.named_terms = (self.grounder.directives.len(), self.outputs.len());
+        for it in self.grounder.rules().iter().filter(|it| it.pos.is_empty() && it.neg.is_empty()) {
+            if let Head::Atom(atom) = it.rule().head {
+                self.certain.insert(atom);
+            }
+        }
+    }
+
+    fn name_term(&mut self, text: String, lits: &[Lit]) {
+        let atom = match self.term_atoms.get(&text) {
+            Some(it) => *it,
+            None => {
+                let atom = self.grounder.add_nameless();
+                self.term_atoms.insert(text, atom);
+                atom
+            }
+        };
+        let of = |sign: usize| lits.iter().filter(|it| **it % 2 == sign).map(|it| *it / 2).collect();
+        self.grounder.add_rule(Rule { head: Head::Atom(atom), pos: of(0), neg: of(1) });
+    }
+
+    /// Whether what is shown as this text on these conditions belongs to what is shown of the model.
+    pub fn has_term(&self, model: &Model, text: &str, lits: &[Lit]) -> bool {
+        match (&model.known, self.term_atoms.get(text), lits) {
+            (Some(all), Some(atom), _) if all.iter().any(|it| it.0 == *atom) => model.has(*atom),
+            // With `#project`, only what stands for one of its atoms can be a consequence.
+            (Some(_), _, [lit]) => *lit % 2 == 0 && (model.has(*lit / 2) || self.certain.contains(&(*lit / 2))),
+            (Some(_), _, [_, ..]) => false,
+            _ => lits.iter().all(|it| model.holds(*it)),
+        }
+    }
+
     /// Puts all that was grounded so far into the form that the search takes.
     pub fn prepare(&mut self) -> Result<Prepared, String> {
         // No atom has this number, so it is made one that is true once the number of atoms is known.
@@ -515,13 +646,19 @@ impl Control {
         }
         self.linked = self.links.len();
 
+        if self.config.mode()? != Mode::Answers || self.config.projects(false)?.is_some() {
+            self.name_terms();
+        }
         self.grounder.exclude_opposites();
         let grounder = &self.grounder;
         let count = grounder.len();
         let eithers = grounder.whole_eithers();
         let mut whole = grounder.whole_rules();
         let mut has_rule = vec![false; count];
-        for it in grounder.rules().iter().chain(whole.iter()) {
+        for it in grounder.rules().iter() {
+            it.each_head(|it| has_rule[it] = true);
+        }
+        for it in whole.iter() {
             match &it.head {
                 Head::Constraint => {}
                 Head::Atom(it) => has_rule[*it] = true,
@@ -568,11 +705,11 @@ impl Control {
         let mut hints = self.hints.clone();
         let mut projected = self.projected.clone();
         if let Some(all) = &self.program.projected {
-            let list = projected.get_or_insert_with(Vec::new);
+            // Without an atom, it is as if there were no `#project`.
             for atom in 0..count {
                 if let Some((name, at)) = self.grounder.atom_of(atom) {
                     if all.iter().any(|it| it.0 == name && it.1 == at.len()) {
-                        list.push(atom);
+                        projected.get_or_insert_with(Vec::new).push(atom);
                     }
                 }
             }
@@ -621,6 +758,11 @@ impl Control {
             hints,
             projected,
             assumed: self.assumed.clone(),
+            terms: {
+                let mut all: Vec<usize> = self.term_atoms.values().copied().collect();
+                all.sort();
+                all
+            },
         })
     }
 
@@ -639,7 +781,11 @@ impl Control {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for it in self.grounder.directives.iter() {
-            if it.topic == Topic::Show && literals(&it.pos, &it.neg).iter().all(|it| model.holds(*it)) && seen.insert(it.terms[0]) {
+            if it.topic != Topic::Show || seen.contains(&it.terms[0]) {
+                continue;
+            }
+            if self.has_term(model, &self.text_of(it.terms[0]), &literals(&it.pos, &it.neg)) {
+                seen.insert(it.terms[0]);
                 out.push(it.terms[0]);
             }
         }
@@ -659,8 +805,10 @@ impl Control {
             self.grounder.values.show(it, &mut text);
             out.push(text);
         }
+        let mut seen = std::collections::HashSet::new();
         for (text, _, lits) in self.outputs.iter() {
-            if lits.iter().all(|it| model.holds(*it)) {
+            // One text may stand for several conditions, and is a consequence only once.
+            if self.has_term(model, text, lits) && (model.known.is_none() || seen.insert(text)) {
                 out.push(text.clone());
             }
         }

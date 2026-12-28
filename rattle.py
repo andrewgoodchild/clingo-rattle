@@ -74,10 +74,12 @@ def build(args):
     crates = [",".join([f"{name}={LIBRARY / name}/src/lib.rt", *below]) for name, (below, _) in LIBRARY_CRATES.items()]
     for name, (below, root) in OURS.items():
         crates.append(",".join([f"{name}={HERE}/crates/{name}/src/{root}", "core", "os", "std", *below]))
-    output = HERE / "build" / "clingo"
+    output = HERE / "build" / ("clingo-hasty" if args.hasty else "clingo")
     output.parent.mkdir(exist_ok=True)
     options = [] if args.quick else ["-O3"]
-    run([RATTLE, "build", "--unproved", "--target", "arm64-macos", "--crate-name", "cli", "--output", output,
+    if args.hasty:
+        options += ["--feature", "search/hasty"]
+    run([own_compiler(), "build", "--unproved", "--target", "arm64-macos", "--crate-name", "cli", "--output", output,
          "--threads", args.jobs, "--library-crates", ",".join(names), *options, *crates])
 
 
@@ -99,12 +101,12 @@ def write_roots(folder):
         file.write_text(text)
 
 
-def library_compiler():
-    """The compiler that toolchain/libraries.sh makes, if it is there. The usual one leaves `-O3` out for libraries."""
+def own_compiler():
+    """The compiler that toolchain/libraries.sh makes, if it is there. The script says what the usual one lacks."""
     patched = HERE / "toolchain" / "libraries" / "build" / "stage5" / "rattle"
     if "RATTLE" in os.environ or patched.exists():
         return RATTLE if "RATTLE" in os.environ else patched
-    print("The library won't be optimized. Run toolchain/libraries.sh once to change that.", flush=True)
+    print("The library won't be optimized, and threads will leave memory behind. Run toolchain/libraries.sh once to change that.", flush=True)
     return RATTLE
 
 
@@ -125,7 +127,7 @@ def capi(args):
     below = [name for name in OURS if name != "cli"]
     crates.append(",".join([f"capi={folder}/src/lib.rs", "core", "os", "std", "system", *below]))
     options = [] if args.quick else ["-O3"]
-    run([RATTLE if args.quick else library_compiler(), "build", "--unproved", "--target", "arm64-macos", "--crate-type", "cdylib", "--crate-name", "capi",
+    run([own_compiler(), "build", "--unproved", "--target", "arm64-macos", "--crate-type", "cdylib", "--crate-name", "capi",
          "--output", inner, "--threads", args.jobs, "--image", glue, "--library-crates", ",".join(names), *options, *crates])
     stub = folder / "c" / "stub.c"
     if stub.exists():
@@ -332,6 +334,7 @@ def main():
     parser.add_argument("name", nargs="?")
     parser.add_argument("-j", "--jobs", type=int, default=6)
     parser.add_argument("--quick", action="store_true", help="build without -O3")
+    parser.add_argument("--hasty", action="store_true", help="build build/clingo-hasty for tests/threads.py, whose threads start at once")
     args = parser.parse_args()
     if not RATTLE.exists():
         sys.exit(f"{RATTLE} is missing, so run toolchain/bootstrap.sh first")

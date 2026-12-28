@@ -1,7 +1,7 @@
 //! Clingo's options, as a tree of named values. Many of them only say how clingo's own search goes about it. They are
 //! accepted, since they don't change what the answers are, and this search has its own way.
 
-use crate::OptMode;
+use crate::{OptMode, shapes};
 use search::Mode;
 
 /// Where an option is in the tree, its short name if it has one, its first value, whether it has to have one, what it
@@ -103,20 +103,12 @@ pub const ENTRIES: &[Entry] = &[
     entry("solver.del_on_restart", "0", "Delete <n>% of learnt nogoods on each restart"),
 ];
 
-const PRESETS: [&str; 7] = ["auto", "frumpy", "jumpy", "tweety", "handy", "crafty", "trendy"];
+const PRESETS: [&str; 8] = ["many", "auto", "frumpy", "jumpy", "tweety", "handy", "crafty", "trendy"];
 
 #[derive(Clone)]
 pub struct Config {
     /// For each entry, its value if one was set.
     values: Vec<Option<String>>,
-}
-
-fn is_number(text: &str) -> bool {
-    !text.is_empty() && text.parse::<i64>().is_ok() || text == "umax"
-}
-
-fn is_switch(text: &str) -> bool {
-    matches!(text, "0" | "1" | "no" | "yes" | "true" | "false" | "on" | "off")
 }
 
 impl Config {
@@ -140,29 +132,22 @@ impl Config {
         Config::find(path).map_or("", |it| self.get(it))
     }
 
+    /// The last part of an entry's path.
+    pub fn name(at: usize) -> &'static str {
+        ENTRIES[at].path.rsplit('.').next().unwrap_or("")
+    }
+
     /// Whether the value is one that this option may have.
-    fn is_valid(at: usize, value: &str) -> bool {
-        let entry = &ENTRIES[at];
-        let first = value.split(',').next().unwrap_or("").to_lowercase();
-        match entry.path {
-            "configuration" | "tester.configuration" | "solver.configuration" => PRESETS.contains(&value) || value == "many" || std::path::Path::new(value).exists(),
-            "solve.models" | "solver.seed" | "asp.eq" => is_number(value),
-            "solve.parallel_mode" => first.parse::<usize>().is_ok_and(|it| (1..=64).contains(&it)) && matches!(value.split(',').nth(1), None | Some("compete" | "split")),
-            "solve.enum_mode" => ["bt", "record", "domrec", "brave", "cautious", "query", "auto", "user"].contains(&first.as_str()),
-            "solve.project" => ["show", "project", "auto", "no", "0", "1", "2", "3", "yes"].contains(&first.as_str()),
-            "solve.opt_mode" => ["opt", "enum", "optn", "ignore"].contains(&first.as_str()) && value.split(',').skip(1).all(is_number),
-            "solver.heuristic" => ["berkmin", "vmtf", "vsids", "domain", "unit", "none", "auto"].contains(&first.as_str()),
-            "solver.opt_strategy" => ["bb", "usc"].contains(&first.as_str()),
-            "stats" => value.split(',').all(|it| is_number(it) || is_switch(it)),
-            "parse_ext" | "parse_maxsat" => is_switch(value),
-            "solver.no_lookback" | "solver.nant" | "solver.sign_fix" | "solver.berk_huang" | "solver.local_restarts" | "solver.init_moms" => is_switch(value),
-            _ => !value.is_empty(),
+    pub fn is_valid(at: usize, value: &str) -> bool {
+        match Config::name(at) {
+            "configuration" => PRESETS.contains(&value.to_lowercase().as_str()) || std::path::Path::new(value).exists(),
+            name => shapes::fits(name, value),
         }
     }
 
     pub fn set(&mut self, at: usize, value: &str) -> Result<(), String> {
         if !Config::is_valid(at, value) {
-            return Err(format!("'{value}': invalid value for: '{}'", ENTRIES[at].path.rsplit('.').next().unwrap_or("").replace('_', "-")));
+            return Err(format!("'{value}': invalid value for: '{}'", Config::name(at).replace('_', "-")));
         }
         self.values[at] = Some(value.to_string());
         Ok(())
@@ -179,10 +164,7 @@ impl Config {
     /// `None` leaves it to what the program is like.
     pub fn models(&self) -> Result<Option<usize>, String> {
         let text = self.of("solve.models");
-        Ok(match text.parse::<i64>() {
-            Ok(it) if it >= 0 => Some(it as usize),
-            _ => None,
-        })
+        Ok(shapes::whole(text).filter(|it| *it >= 0).map(|it| it as usize))
     }
 
     pub fn mode(&self) -> Result<Mode, String> {
@@ -201,12 +183,12 @@ impl Config {
             "ignore" => OptMode::Ignore,
             _ => OptMode::Opt,
         };
-        Ok((mode, parts.filter_map(|it| it.parse::<i64>().ok()).collect()))
+        Ok((mode, parts.filter_map(shapes::whole).collect()))
     }
 
     /// The cost of `opt_stop`, if there is one.
     pub fn enough(&self) -> Option<Vec<i64>> {
-        self.of("solve.opt_stop").split(',').map(|it| it.trim().parse().ok()).collect()
+        self.of("solve.opt_stop").split(',').map(shapes::whole).collect()
     }
 
     pub fn bound(&self) -> Result<Option<Vec<i64>>, String> {
@@ -217,8 +199,8 @@ impl Config {
     /// Whether answers count as one if they differ only in what isn't projected to, and if so, whether `#project` says
     /// what that is, rather than `#show`.
     pub fn projects(&self, has_directive: bool) -> Result<Option<bool>, String> {
-        Ok(match self.of("solve.project").split(',').next().unwrap_or("") {
-            "no" | "0" | "false" => None,
+        Ok(match self.of("solve.project").split(',').next().unwrap_or("").to_lowercase().as_str() {
+            it if shapes::is_off(it) => None,
             "show" => Some(false),
             "project" => Some(true),
             _ => Some(has_directive),

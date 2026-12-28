@@ -5,7 +5,7 @@
 use engine::aspif::{Cursor, Reifier};
 use engine::options::{Options, Output};
 use engine::printer::{Format, Printer};
-use engine::{Control, Outcome, Request, Solving};
+use engine::{Control, Crew, Job, Outcome, Request, Solving};
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +32,30 @@ impl Out {
         let done = std::io::stdout().write_all(self.text.as_bytes()).map_err(|error| format!("can't write: {error}"));
         self.text.clear();
         done
+    }
+}
+
+/// Threads for the search.
+struct Threads {
+    began: Instant,
+}
+
+impl Crew for Threads {
+    fn run<'a>(&self, jobs: Vec<Job<'a>>) {
+        std::thread::scope(|scope| {
+            let mut jobs = jobs.into_iter();
+            let own = jobs.next();
+            for job in jobs {
+                scope.spawn(move || job());
+            }
+            if let Some(job) = own {
+                job();
+            }
+        });
+    }
+
+    fn now(&self) -> f64 {
+        self.began.elapsed().as_secs_f64()
     }
 }
 
@@ -65,10 +89,17 @@ impl App {
         self.out.flush()?;
         let began = Instant::now();
         self.control.is_proving = self.proof.is_some();
+        self.control.take_lemmas()?;
         let prepared = self.control.prepare()?;
+        let lemmas = self.control.lemma_writer(&prepared.shown)?;
         let names = prepared.names();
-        let request = Request { stop: Some(self.stop.clone()), is_proving: self.proof.is_some(), ..Request::default() };
+        let is_alone = !self.control.is_incremental && !self.control.grounder.has_open_externals();
+        let request = Request { stop: Some(self.stop.clone()), crew: Some(Arc::new(Threads { began: self.began })), is_proving: self.proof.is_some(), lemmas, is_alone, ..Request::default() };
         let mut solving = Solving::new(&prepared, &names, &self.control.config, request)?;
+        self.control.write_inner(&mut solving.search)?;
+        for it in solving.doubts.iter().filter(|_| !self.is_quiet) {
+            eprintln!("*** Warn : (clingo): {it}");
+        }
         while let Some(model) = solving.next()? {
             if self.printer.first.is_none() {
                 self.printer.first = Some(began.elapsed().as_secs_f64());
@@ -82,7 +113,7 @@ impl App {
             }
         }
         self.printer.solving += began.elapsed().as_secs_f64();
-        self.printer.effort = solving.search.effort();
+        self.printer.worked(solving.search.effort());
         self.printer.now = self.began.elapsed().as_secs_f64();
         self.out.push(&self.printer.end(solving.outcome))?;
         self.out.flush()?;
@@ -100,7 +131,7 @@ impl App {
         if self.control.is_incremental {
             return engine::incremental(self, |it| &mut it.control, |it| it.solve());
         }
-        self.control.ground(&[("base".to_string(), Vec::new())])?;
+        self.control.ground(&[("base".to_string(), Vec::new())]).map_err(ungrounded)?;
         warn(&mut self.control, self.is_quiet);
         self.solve().map(|_| ())
     }
@@ -116,41 +147,62 @@ fn run() -> Result<i32, String> {
     if let Ok(it) = std::env::var("CLINGOPATH") {
         let _ = engine::loader::FOLDERS.set(it);
     }
-    let mut options = Options::new();
-    options.read(&args, &[])?;
+    let mut options = Options::of("clingo");
+    if let Err(error) = options.read(&args, &[]) {
+        eprintln!("*** ERROR: (clingo): {error}");
+        if options.is_helpful {
+            eprint!("{}", engine::options::hint("clingo"));
+        }
+        return Ok(options.code);
+    }
     if options.is_help {
         print!("clingo version 5.8.0 (clingo-rattle)\n{}", engine::options::help("clingo", &[]));
+        return Ok(0);
+    }
+    if options.is_portfolio {
+        print!("{}", engine::options::portfolio(options.config.threads()));
         return Ok(0);
     }
     if options.is_version {
         print!("{}", version());
         return Ok(0);
     }
+    let given = options.files.clone();
     if options.files.is_empty() {
         options.files.push("-".to_string());
     }
+    let mut control = Control::new();
+    control.config = options.config;
+    control.asked = options.asked;
+    control.loader.is_ground = options.is_ground;
+    control.program.constants = options.constants;
+    // How the output looks depends on the problem's format.
+    let ground = if options.is_ground { options.files.iter().try_for_each(|it| control.load(it).map_err(unread)) } else { Ok(()) };
+    options.printer.variables = control.loader.variables;
     let mut out = Out { text: String::new(), is_silent: options.output == Output::Solve && options.printer.format == Format::Silent };
     if options.output == Output::Solve {
-        out.push(&options.printer.head("clingo version 5.8.0 (clingo-rattle)", &options.files))?;
+        out.push(&options.printer.head("clingo version 5.8.0 (clingo-rattle)", &given))?;
         out.flush()?;
     }
 
-    let mut control = Control::new();
-    control.config = options.config;
-    control.loader.is_ground = options.is_ground;
-    control.program.constants = options.constants;
-    for file in options.files.iter() {
-        control.load(file)?;
+    ground?;
+    for it in options.shows.iter() {
+        control.add("base", &[], it).map_err(unread)?;
+    }
+    if !options.is_ground {
+        for file in options.files.iter() {
+            control.load(file).map_err(unread)?;
+        }
     }
     if let Some(it) = control.program.scripts.first() {
-        return Err(format!("{}: error: {} support not available", it.place.text(), it.language));
+        return Err(told(&format!("{}: error: {} support not available", it.place.text(), it.language), "fatal error"));
     }
     if options.output != Output::Solve {
         let base = [("base".to_string(), Vec::new())];
-        control.ground(&base)?;
+        control.ground(&base).map_err(ungrounded)?;
         warn(&mut control, options.is_quiet_about_warnings);
         out.push(&match options.output {
-            Output::Text => control.grounder.ground(&control.program).text(),
+            Output::Text => control.text(),
             Output::Reify => {
                 let all = control.statements(&mut Cursor::default());
                 control.reified(&all, &mut Reifier::new(options.has_steps, options.has_components))
@@ -184,9 +236,28 @@ fn run() -> Result<i32, String> {
     Ok(app.printer.code())
 }
 
+/// What is wrong with the program, and then what that means.
+fn told(error: &str, summary: &str) -> String {
+    format!("{}{SUMMARY}{summary}", error.trim_end())
+}
+
+fn unread(error: String) -> String {
+    told(&error, "parsing failed")
+}
+
+fn ungrounded(error: String) -> String {
+    told(&error, "grounding stopped because of errors")
+}
+
+const SUMMARY: &str = "\n\n*** ERROR: (clingo): ";
+
 fn main() {
     let code = match run() {
         Ok(it) => it,
+        Err(error) if error.contains(SUMMARY) => {
+            eprintln!("{error}");
+            FAILED
+        }
         Err(error) => {
             eprintln!("*** ERROR: (clingo): {error}");
             FAILED

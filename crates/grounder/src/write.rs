@@ -40,9 +40,8 @@ impl Ground {
         }
     }
 
-    /// `not not a` is written as such, and not with the atom that stands for `not a`.
-    pub fn text(&self) -> String {
-        // For each hidden atom, the body of its rule. It has none if `not` of the atom is always false.
+    /// For each hidden atom, the body of its rule. It has none if `not` of the atom is always false.
+    pub fn opposites(&self) -> Vec<Option<Vec<usize>>> {
         let mut opposite: Vec<Option<Vec<usize>>> = vec![None; self.names.len()];
         for rule in self.rules.iter() {
             if let Head::Atom(atom) = &rule.head {
@@ -52,6 +51,12 @@ impl Ground {
             }
         }
 
+        opposite
+    }
+
+    /// `not not a` is written as such, and not with the atom that stands for `not a`.
+    pub fn text(&self) -> String {
+        let opposite = self.opposites();
         let mut out = String::new();
         // The last rules only say what a head with a condition stands for.
         for rule in self.rules[..self.rules.len() - self.extra].iter() {
@@ -110,8 +115,8 @@ impl Ground {
         out
     }
 
-    /// Writes a rule whose head is already in this line. `opposite` is for atoms that stand for `not` of another.
-    fn write_rule(&self, mut line: String, cost: &str, pos: &[usize], neg: &[usize], opposite: &[Option<Vec<usize>>], out: &mut String) {
+    /// A body, or `None` if it is never true. `opposite` is for atoms that stand for `not` of another.
+    pub fn body(&self, pos: &[usize], neg: &[usize], opposite: &[Option<Vec<usize>>]) -> Option<String> {
         // Aggregates come last. A proof has them there too.
         let mut body: Vec<String> = Vec::new();
         let mut aggregates: Vec<String> = Vec::new();
@@ -149,19 +154,27 @@ impl Ground {
             }
         }
         if is_false {
-            return;
+            return None;
         }
         body.append(&mut aggregates);
         if !body.is_empty() {
             wishes.insert(0, body.join(","));
         }
+        let mut out = String::new();
+        joined(&wishes, ";", &mut out);
+        Some(out)
+    }
+
+    /// Writes a rule whose head is already in this line.
+    fn write_rule(&self, mut line: String, cost: &str, pos: &[usize], neg: &[usize], opposite: &[Option<Vec<usize>>], out: &mut String) {
+        let Some(body) = self.body(pos, neg, opposite) else { return };
         let is_constraint = line.is_empty();
         if !cost.is_empty() {
             line.push_str(":~");
-        } else if is_constraint || !wishes.is_empty() {
+        } else if is_constraint || !body.is_empty() {
             line.push_str(":-");
         }
-        joined(&wishes, ";", &mut line);
+        line.push_str(&body);
         out.push_str(&line);
         out.push('.');
         out.push_str(cost);

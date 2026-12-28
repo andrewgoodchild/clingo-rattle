@@ -9,12 +9,14 @@
 use crate::proof::Split;
 use crate::solver::{Lit, NONE, Solver, Value, negate};
 
+#[derive(Clone)]
 struct Item {
     level: usize,
     /// How much more it costs if the literal is true, which is above 0.
     amount: i64,
 }
 
+#[derive(Clone)]
 pub struct Costs {
     /// The highest priority comes first.
     pub priorities: Vec<i64>,
@@ -110,6 +112,10 @@ impl Costs {
             Some(Some(it)) => it.amount,
             _ => 0,
         }
+    }
+
+    pub fn has_bound(&self) -> bool {
+        self.bound.is_some()
     }
 
     /// The first priority that may still get cheaper than the bound, once what follows from that is known.
@@ -222,6 +228,11 @@ impl Costs {
     /// false, and that holds in every answer that is cheap enough.
     pub fn propagate(&mut self, solver: &mut Solver) -> Option<Vec<Lit>> {
         let bound = self.bound.as_ref()?;
+        if self.given != NONE && solver.value(self.given) != Value::True {
+            // The bound only counts once this is assumed again, and then for all that it tells.
+            self.is_changed = true;
+            return None;
+        }
         let mut is_new = self.is_changed;
         while self.seen < solver.trail.len() {
             let lit = solver.trail[self.seen];

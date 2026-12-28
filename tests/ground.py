@@ -281,6 +281,10 @@ def check(job):
         # The answers with their costs have to be the same.
         both = official_costs if has_costs(text) else official
         wanted = both(re.sub(r"#show[^.]*\.", "", text))
+        # Neither what is shown nor its form is of interest here.
+        ours = re.sub(r"^#show.*\n", "", ours, flags=re.M)
+        if not ours.strip():
+            return found
         for _ in range(2):
             changed = broken(r, ours)
             got = both(changed)

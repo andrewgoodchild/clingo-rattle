@@ -2,11 +2,13 @@
 //!
 //! All clauses are in one list of numbers. Each has its length, its rank and its place in the log, and then its literals.
 
+use crate::Counters;
 use crate::costs::Costs;
-use crate::fast::{next, of, put, read};
+use crate::fast::{next, of, put, read, set_small, small};
 use crate::heap::Heap;
 use crate::proof::{Log, Why};
 use crate::sums::Sums;
+use crate::tallies::Tallies;
 
 /// Twice a variable, plus one if it is negated.
 pub type Lit = usize;
@@ -17,12 +19,20 @@ pub const NONE: usize = usize::MAX;
 const COSTS: usize = usize::MAX - 1;
 /// From here on up to `COSTS`, a sum's number is added, and `Sums` can explain it.
 const SUMS: usize = 1 << 62;
+/// The same for `Tallies`, up to `SUMS`, and for `Cards`, up to `TALLIES`.
+const TALLIES: usize = 3 << 60;
+const CARDS: usize = 1 << 61;
 
 /// How many numbers come before a clause's literals.
 const HEAD: usize = 3;
 const NO_ID: u32 = u32::MAX;
 /// The rank of a clause that is never forgotten. For others it is how many levels it spans, at least 1.
 const KEPT: u32 = 0;
+/// The rank that a clause of another solver starts with, so that it is forgotten unless it is of use.
+const FOREIGN: u32 = 3;
+/// Learned clauses are shared if they have at most this rank, and no more literals than that.
+const SHARED_RANK: u32 = 6;
+const SHARED_SIZE: usize = 100;
 /// The ranks of clauses that are only reasons, and that aren't watched. The first is of `Costs`, the others
 /// of `Tallies` and `Sums`.
 const PASSING: u32 = u32::MAX;
@@ -52,34 +62,64 @@ struct Watch {
     other: u32,
 }
 
-// These two are functions of their own since the compiler keeps the variables of small ones in registers.
+// The compiler keeps only a few variables in registers, so the inner loops are functions of their own.
 
-/// How many of the first clauses hold because of the literal that is noted with them.
+/// Goes past the clauses that hold because of the literal that is noted with them, and moves each this far to the front.
+/// It gives the place of the first other one.
 #[inline(never)]
-fn settled(watches: &[Watch], values: &[u8]) -> usize {
-    let mut i = 0;
-    while let Some(it) = watches.get(i) {
+fn pass(watches: &mut [Watch], values: &[u8], mut from: usize, gap: usize) -> usize {
+    while let Some(it) = watches.get(from) {
+        let watch = *it;
+        match values.get(watch.other as usize) {
+            Some(&TRUE) => {}
+            _ => break,
+        }
+        put(watches, from.wrapping_sub(gap), watch);
+        from = next(from);
+    }
+    from
+}
+
+/// The same without moving any.
+#[inline(never)]
+fn settled(watches: &[Watch], values: &[u8], mut from: usize) -> usize {
+    while let Some(it) = watches.get(from) {
         match values.get(it.other as usize) {
-            Some(&TRUE) => i = next(i),
+            Some(&TRUE) => from = next(from),
             _ => break,
         }
     }
-    i
+    from
 }
 
-/// The place of the first literal after the second that isn't false, or the end.
+/// Finds another literal to watch in place of this one, which is false. It gives the first literal, which is watched too, in
+/// the upper half, and the new one in the lower half: this one again if there is none, or the first one if that is true.
 #[inline(never)]
-fn unfalse(lits: &[u32], values: &[u8]) -> usize {
+fn rewatch(lits: &mut [u32], values: &[u8], lit: u32) -> u64 {
+    let mut first = read(lits, 0);
+    if first == lit {
+        first = read(lits, 1);
+        put(lits, 0, first);
+        put(lits, 1, lit);
+    }
+    let both = (first as u64) << 32;
+    if read(values, first as usize) == TRUE {
+        return both | first as u64;
+    }
     let mut k = 2;
     while let Some(it) = lits.get(k) {
-        match values.get(*it as usize) {
-            Some(&FALSE) => k = next(k),
-            _ => break,
+        let now = *it;
+        if read(values, now as usize) != FALSE {
+            put(lits, 1, now);
+            put(lits, k, lit);
+            return both | now as u64;
         }
+        k = next(k);
     }
-    k
+    both | lit as u64
 }
 
+#[derive(Clone)]
 pub struct Solver {
     clauses: Vec<u32>,
     /// How many numbers in `clauses` are of no more use.
@@ -88,15 +128,22 @@ pub struct Solver {
     watches: Vec<Vec<Watch>>,
     /// For each literal, `TRUE`, `FALSE` or `OPEN`.
     values: Vec<u8>,
-    level: Vec<usize>,
+    level: Vec<u32>,
     reason: Vec<usize>,
     phase: Vec<bool>,
     seen: Vec<bool>,
     /// While a clause is made shorter, the variables that can't be left out.
     is_needed: Vec<bool>,
+    /// These are only kept so that their memory is used again: for `resolve`, and for `is_implied`.
+    found: Vec<Lit>,
+    /// How many levels the last clause in `found` depended on.
+    rank: usize,
+    marked: Vec<usize>,
+    used: Vec<usize>,
+    path: Vec<(usize, usize, usize)>,
     pub trail: Vec<Lit>,
     /// Where each variable is in the trail.
-    place: Vec<usize>,
+    place: Vec<u32>,
     /// Where each level starts in the trail.
     starts: Vec<usize>,
     next: usize,
@@ -120,7 +167,7 @@ pub struct Solver {
     /// How many of the levels are assumptions.
     assumed: usize,
     /// For each level, when `spread` last saw it.
-    stamps: Vec<usize>,
+    stamps: Vec<u32>,
     stamp: usize,
     /// Literals that follow from a clause at an earlier level than the one where they were set: that level, the literal and
     /// the clause.
@@ -129,6 +176,16 @@ pub struct Solver {
     is_due: bool,
     pub conflicts: usize,
     pub choices: usize,
+    /// For other solvers of the same problem: whether there are any, what was learned for them, and how much of the trail
+    /// they know.
+    is_sharing: bool,
+    outbox: Vec<Vec<Lit>>,
+    given: usize,
+}
+
+/// Whether the thread with this number tries the other sign of each variable first.
+pub fn is_flipped(number: usize) -> bool {
+    number % 4 == 2
 }
 
 impl Solver {
@@ -143,6 +200,11 @@ impl Solver {
             phase: Vec::new(),
             seen: Vec::new(),
             is_needed: Vec::new(),
+            found: Vec::new(),
+            rank: 0,
+            marked: Vec::new(),
+            used: Vec::new(),
+            path: Vec::new(),
             trail: Vec::new(),
             place: Vec::new(),
             starts: Vec::new(),
@@ -164,6 +226,9 @@ impl Solver {
             is_due: false,
             conflicts: 0,
             choices: 0,
+            is_sharing: false,
+            outbox: Vec::new(),
+            given: 0,
         }
     }
 
@@ -251,7 +316,7 @@ impl Solver {
 
     /// The level that this literal's variable was set at.
     pub fn level_of(&self, lit: Lit) -> usize {
-        read(&self.level, lit / 2)
+        small(&self.level, lit / 2)
     }
 
     pub fn var_count(&self) -> usize {
@@ -279,7 +344,7 @@ impl Solver {
         }
         let mut all: Vec<Lit> = Vec::new();
         for &lit in lits.iter() {
-            let is_settled = self.values[lit] != OPEN && self.level[lit / 2] == 0;
+            let is_settled = self.values[lit] != OPEN && small(&self.level, lit / 2) == 0;
             if is_settled && self.values[lit] == TRUE || all.contains(&negate(lit)) {
                 return None;
             }
@@ -292,7 +357,7 @@ impl Solver {
             return None;
         }
         // Those that are open or true come first, then those that were set last.
-        let rank = |it: &Lit| if self.values[*it] == FALSE { self.level[*it / 2] } else { NONE };
+        let rank = |it: &Lit| if self.values[*it] == FALSE { small(&self.level, *it / 2) } else { NONE };
         all.sort_by(|a, b| rank(b).cmp(&rank(a)));
         let first = all[0];
         if all.len() == 1 {
@@ -313,7 +378,7 @@ impl Solver {
         if self.values[all[1]] != FALSE {
             return None;
         }
-        let level = self.level[all[1] / 2];
+        let level = small(&self.level, all[1] / 2);
         match self.value(first) {
             Value::False => return Some(clause),
             Value::Open => {
@@ -323,12 +388,78 @@ impl Solver {
                 self.set(first, clause);
             }
             Value::True => {
-                if self.level[first / 2] > level {
+                if small(&self.level, first / 2) > level {
                     self.implied.push((level, first, clause));
                 }
             }
         }
         None
+    }
+
+    /// Adds a clause while any level is open. If it is false, then the next propagation finds that.
+    pub fn add_later(&mut self, lits: &[Lit]) {
+        if let Some(clause) = self.add_anywhere(lits, true) {
+            let level = if self.size(clause) == 1 { 0 } else { self.level_of(self.lit(clause, 1)) };
+            self.implied.push((level, self.lit(clause, 0), clause));
+            self.is_due = true;
+        }
+    }
+
+    /// Looks at this clause again with the next propagation, since it may be false.
+    pub fn remind(&mut self, clause: usize) {
+        let first = self.lit(clause, 0);
+        if self.size(clause) == 1 && self.value(first) != Value::True {
+            self.implied.push((0, first, clause));
+            self.is_due = true;
+        }
+    }
+
+    /// Adds a clause that another solver has learned from the same problem. Only level 0 may be open.
+    pub fn take_in(&mut self, lits: &[Lit]) {
+        if self.is_closed || lits.iter().any(|it| self.values[*it] == TRUE) {
+            return;
+        }
+        let left: Vec<Lit> = lits.iter().copied().filter(|it| self.values[*it] == OPEN).collect();
+        match left.len() {
+            0 => self.is_closed = true,
+            1 => self.set_unit(left[0], NONE),
+            _ => {
+                self.attach(&left, FOREIGN, NONE);
+            }
+        }
+    }
+
+    /// The short clauses that it has learned since the last call and that are only about the first variables, with all that
+    /// holds for good. Only level 0 may be open.
+    pub fn give_out(&mut self, vars: usize) -> Vec<Vec<Lit>> {
+        let mut out: Vec<Vec<Lit>> = self.trail[self.given.min(self.trail.len())..].iter().filter(|it| **it < 2 * vars).map(|it| vec![*it]).collect();
+        self.given = self.trail.len();
+        out.extend(std::mem::take(&mut self.outbox).into_iter().filter(|all| all.iter().all(|it| *it < 2 * vars)));
+        out
+    }
+
+    /// Starts to note what `give_out` gives.
+    pub fn share(&mut self) {
+        self.is_sharing = true;
+        self.given = self.trail.len();
+        self.outbox.clear();
+    }
+
+    /// Counts choices and conflicts from 0 again.
+    pub fn recount(&mut self) {
+        self.until = self.until.saturating_sub(self.conflicts);
+        self.conflicts = 0;
+        self.choices = 0;
+    }
+
+    /// Makes this solver go about it in a way of its own.
+    pub fn vary(&mut self, number: usize) {
+        self.heap.vary(number);
+        if is_flipped(number) {
+            for it in self.phase.iter_mut() {
+                *it = !*it;
+            }
+        }
     }
 
     /// Sets again what still follows after going back. It gives a clause that is false, if there is one.
@@ -352,7 +483,7 @@ impl Solver {
     }
 
     pub fn place(&self, lit: Lit) -> usize {
-        read(&self.place, lit / 2)
+        small(&self.place, lit / 2)
     }
 
     fn size(&self, clause: usize) -> usize {
@@ -395,16 +526,22 @@ impl Solver {
     }
 
     /// The clause that a variable was set for, or `NONE`.
-    fn reason(&mut self, var: usize, costs: &Costs, sums: &Sums) -> usize {
+    fn reason(&mut self, var: usize, counters: &Counters) -> usize {
         let reason = read(&self.reason, var);
-        if reason >= SUMS && reason != NONE {
+        if reason >= CARDS && reason != NONE {
             let lit = if read(&self.values, 2 * var) == TRUE { 2 * var } else { 2 * var + 1 };
             self.reason[var] = if reason == COSTS {
-                let lits = costs.explain(lit, read(&self.place, var));
+                let lits = counters.costs.explain(lit, small(&self.place, var));
                 self.store_passing(&lits)
-            } else {
-                let lits = sums.explain(reason - SUMS, lit, self, read(&self.place, var));
+            } else if reason >= SUMS {
+                let lits = counters.sums.explain(reason - SUMS, lit, self, small(&self.place, var));
                 self.store_sum(&lits)
+            } else if reason >= TALLIES {
+                let lits = counters.tallies.explain(reason - TALLIES, lit, self, small(&self.place, var));
+                self.store_tally(&lits)
+            } else {
+                let lits = counters.cards.explain(reason - CARDS, lit, self, small(&self.place, var));
+                self.store_passing(&lits)
             };
         }
         read(&self.reason, var)
@@ -445,7 +582,7 @@ impl Solver {
         for &clause in clauses.iter() {
             for k in 0..self.clauses[clause] as usize {
                 let lit = self.clauses[clause + HEAD + k] as usize;
-                if self.level[lit / 2] == 0 && self.values[lit] == FALSE {
+                if small(&self.level, lit / 2) == 0 && self.values[lit] == FALSE {
                     from.push(log.units[lit / 2]);
                 }
             }
@@ -458,7 +595,7 @@ impl Solver {
 
     /// Notes that what was decided leads to this answer, so that `clause`, which denies that, holds in all others. The
     /// answer is given by the literals that are false in it, one for each atom.
-    pub fn note_answer(&mut self, answer: &[Lit], which: usize, clause: &[Lit], costs: &Costs, sums: &Sums) -> usize {
+    pub fn note_answer(&mut self, answer: &[Lit], which: usize, clause: &[Lit], counters: &Counters) -> usize {
         if self.log.is_none() {
             return NONE;
         }
@@ -467,13 +604,13 @@ impl Solver {
             self.seen[*lit / 2] = true;
         }
         let mut from = vec![whole];
-        self.trace(&mut from, costs, sums);
+        self.trace(&mut from, counters);
         self.note(clause, Why::Follows(from))
     }
 
     /// Goes back from the marked variables to what was decided, which it gives. `from` gets the reasons, and is put in
     /// the order that a proof needs.
-    fn trace(&mut self, from: &mut Vec<usize>, costs: &Costs, sums: &Sums) -> Vec<Lit> {
+    fn trace(&mut self, from: &mut Vec<usize>, counters: &Counters) -> Vec<Lit> {
         let mut decided = Vec::new();
         for at in (0..self.trail.len()).rev() {
             let lit = self.trail[at];
@@ -482,13 +619,13 @@ impl Solver {
                 continue;
             }
             self.seen[var] = false;
-            if self.level[var] == 0 {
+            if small(&self.level, var) == 0 {
                 if let Some(log) = &self.log {
                     from.push(log.units[var]);
                 }
                 continue;
             }
-            let reason = self.reason(var, costs, sums);
+            let reason = self.reason(var, counters);
             if reason == NONE {
                 decided.push(lit);
                 continue;
@@ -509,10 +646,10 @@ impl Solver {
 
     /// Which of the literals that were decided can't all hold, since this one is false: a clause that denies them, and
     /// that this one holds as well, and its place in the log.
-    pub fn core(&mut self, lit: Lit, costs: &Costs, sums: &Sums) -> (Vec<Lit>, usize) {
+    pub fn core(&mut self, lit: Lit, counters: &Counters) -> (Vec<Lit>, usize) {
         self.seen[lit / 2] = true;
         let mut from = Vec::new();
-        let decided = self.trace(&mut from, costs, sums);
+        let decided = self.trace(&mut from, counters);
         let mut clause = vec![negate(lit)];
         clause.extend(decided.iter().map(|it| negate(*it)));
         let id = self.note(&clause, Why::Follows(from));
@@ -567,6 +704,22 @@ impl Solver {
         }
     }
 
+    /// Sets a literal because of how many of a group's are true.
+    pub fn set_for_tally(&mut self, lit: Lit, group: usize, tallies: &Tallies) {
+        if self.is_at_root() {
+            let lits = tallies.explain(group, lit, self, self.trail.len());
+            let clause = self.store_tally(&lits);
+            self.set(lit, clause);
+        } else {
+            self.set(lit, TALLIES + group);
+        }
+    }
+
+    /// Sets a literal since enough others of a card are true.
+    pub fn set_for_card(&mut self, lit: Lit, card: usize) {
+        self.set(lit, if self.is_at_root() { NONE } else { CARDS + card });
+    }
+
     /// Sets a literal for good, which is all that this clause has.
     pub fn set_unit(&mut self, lit: Lit, id: usize) {
         self.set(lit, NONE);
@@ -576,10 +729,10 @@ impl Solver {
     }
 
     pub fn set(&mut self, lit: Lit, reason: usize) {
-        put(&mut self.place, lit / 2, self.trail.len());
+        set_small(&mut self.place, lit / 2, self.trail.len());
         put(&mut self.values, lit, TRUE);
         put(&mut self.values, negate(lit), FALSE);
-        put(&mut self.level, lit / 2, self.starts.len());
+        set_small(&mut self.level, lit / 2, self.starts.len());
         put(&mut self.reason, lit / 2, reason);
         self.trail.push(lit);
         if self.starts.is_empty() && reason != NONE && self.log.is_some() {
@@ -648,9 +801,9 @@ impl Solver {
         self.stamp += 1;
         let mut out = 0;
         for lit in lits.iter() {
-            let level = read(&self.level, *lit / 2).max(self.assumed);
-            if read(&self.stamps, level) != self.stamp {
-                put(&mut self.stamps, level, self.stamp);
+            let level = small(&self.level, *lit / 2).max(self.assumed);
+            if small(&self.stamps, level) != self.stamp {
+                set_small(&mut self.stamps, level, self.stamp);
                 out += 1;
             }
         }
@@ -661,9 +814,16 @@ impl Solver {
     fn rerank(&mut self, clause: usize) {
         let rank = read(&self.clauses, clause + 1);
         if rank > 2 && rank < PASSING_SUM {
-            let lits = self.lits(clause);
-            let now = self.spread(&lits).min(rank);
-            put(&mut self.clauses, clause + 1, now);
+            self.stamp += 1;
+            let (mut now, assumed, stamp) = (0, self.assumed, self.stamp);
+            for lit in self.clauses[clause + HEAD..clause + HEAD + self.size(clause)].iter() {
+                let level = small(&self.level, *lit as usize / 2).max(assumed);
+                if small(&self.stamps, level) != stamp {
+                    set_small(&mut self.stamps, level, stamp);
+                    now += 1;
+                }
+            }
+            put(&mut self.clauses, clause + 1, rank.min(now).max(1));
         }
     }
 
@@ -692,80 +852,69 @@ impl Solver {
     }
 
     /// Looks at the clauses that watch this literal, which is false now. It gives one that is false, or `NONE`.
-    #[inline(never)]
     fn visit(&mut self, lit: Lit) -> usize {
         let mut watches = std::mem::take(&mut self.watches[lit]);
         self.work += watches.len() + 1;
-        let depth = self.starts.len();
-        let clauses = self.clauses.as_mut_slice();
-        let values = self.values.as_mut_slice();
-        let count = watches.len();
-        let all = watches.as_mut_slice();
-        let mut from = 0;
-        let mut to = from;
+        let (mut from, mut gap) = (0, 0);
         let mut conflict = NONE;
-        while from < count {
-            let watch = read(all, from);
-            from = next(from);
-            let mut first = watch.other as usize;
-            let mut value = read(values, first);
-            if value == TRUE {
-                put(all, to, watch);
-                to = next(to);
-                continue;
+        loop {
+            from = if gap == 0 { settled(&watches, &self.values, from) } else { pass(&mut watches, &self.values, from, gap) };
+            if from >= watches.len() {
+                break;
             }
+            let watch = read(&watches, from);
             let clause = (watch.clause >> 1) as usize;
+            let mut first = watch.other;
             if watch.clause & 1 == 0 {
                 let start = clause.wrapping_add(HEAD);
-                let end = start.wrapping_add(read(clauses, clause) as usize);
-                let Some(lits) = clauses.get_mut(start..end) else { break };
-                first = read(lits, 0) as usize;
-                if first == lit {
-                    first = read(lits, 1) as usize;
-                    put(lits, 0, first as u32);
-                    put(lits, 1, lit as u32);
-                }
-                value = read(values, first);
-                if value == TRUE {
-                    put(all, to, Watch { clause: watch.clause, other: first as u32 });
-                    to = next(to);
-                    continue;
-                }
-                let mut k = 2;
-                while k < lits.len() && read(values, read(lits, k) as usize) == FALSE {
-                    k = next(k);
-                }
-                if k < lits.len() {
-                    let now = read(lits, k);
-                    put(lits, 1, now);
-                    put(lits, k, lit as u32);
-                    of(&mut self.watches, now as usize).push(Watch { clause: watch.clause, other: first as u32 });
-                    continue;
-                }
-            }
-            put(all, to, Watch { clause: watch.clause, other: first as u32 });
-            to = next(to);
-            if value == FALSE {
-                conflict = clause;
-                while from < count {
-                    let watch = read(all, from);
-                    put(all, to, watch);
-                    to = next(to);
+                let end = start.wrapping_add(read(&self.clauses, clause) as usize);
+                let Some(lits) = self.clauses.get_mut(start..end) else { break };
+                let found = rewatch(lits, &self.values, lit as u32);
+                first = (found >> 32) as u32;
+                let now = found as u32;
+                if now != lit as u32 {
+                    let place = if now == first { from.wrapping_sub(gap) } else { NONE };
+                    let watch = Watch { clause: watch.clause, other: first };
+                    if place == NONE {
+                        of(&mut self.watches, now as usize).push(watch);
+                        gap = next(gap);
+                    } else {
+                        put(&mut watches, place, watch);
+                    }
                     from = next(from);
+                    continue;
                 }
-            } else {
-                let var = first / 2;
-                put(&mut self.place, var, self.trail.len());
-                put(values, first, TRUE);
-                put(values, first ^ 1, FALSE);
-                put(&mut self.level, var, depth);
-                put(&mut self.reason, var, clause);
-                self.trail.push(first);
             }
+            put(&mut watches, from.wrapping_sub(gap), Watch { clause: watch.clause, other: first });
+            from = next(from);
+            if read(&self.values, first as usize) == FALSE {
+                conflict = clause;
+                break;
+            }
+            self.imply(first as usize, clause);
         }
-        watches.truncate(to);
+        if gap > 0 {
+            while from < watches.len() {
+                let watch = read(&watches, from);
+                put(&mut watches, from.wrapping_sub(gap), watch);
+                from = next(from);
+            }
+            watches.truncate(from - gap);
+        }
         self.watches[lit] = watches;
         conflict
+    }
+
+    /// Sets an open literal, without a word to the log.
+    #[inline(never)]
+    fn imply(&mut self, lit: Lit, reason: usize) {
+        let var = lit >> 1;
+        set_small(&mut self.place, var, self.trail.len());
+        put(&mut self.values, lit, TRUE);
+        put(&mut self.values, lit ^ 1, FALSE);
+        set_small(&mut self.level, var, self.starts.len());
+        put(&mut self.reason, var, reason);
+        self.trail.push(lit);
     }
 
     pub fn undo(&mut self, depth: usize) {
@@ -778,7 +927,6 @@ impl Solver {
                 put(&mut self.values, lit, OPEN);
                 put(&mut self.values, negate(lit), OPEN);
                 put(&mut self.phase, lit / 2, lit % 2 == 0);
-                put(&mut self.reason, lit / 2, NONE);
                 if !read(&self.is_fixed, lit / 2) {
                     self.heap.insert(lit / 2);
                 }
@@ -793,17 +941,17 @@ impl Solver {
     }
 
     /// Whether the other literals of a learned clause imply this one. If so, then `used` gets the variables whose reasons
-    /// that takes, and they count as seen. `known` gets all that it marks.
-    fn is_implied(&mut self, lit: Lit, used: &mut Vec<usize>, known: &mut Vec<usize>, costs: &Costs, sums: &Sums) -> bool {
-        // Variables with how much of their reason was looked at.
-        let mut path: Vec<(usize, usize)> = vec![(lit / 2, 0)];
-        while let Some((var, k)) = path.last().copied() {
-            let reason = self.reason(var, costs, sums);
-            if reason == NONE {
-                break;
-            }
-            if k == self.size(reason) {
-                path.pop();
+    /// that takes, and they count as seen. `known` gets all that it marks. Nothing at a level that the clause doesn't have,
+    /// which are those with this stamp, can follow from it.
+    fn is_implied(&mut self, lit: Lit, stamp: usize, used: &mut Vec<usize>, known: &mut Vec<usize>, counters: &Counters) -> bool {
+        // Variables with their reasons, and how much of those was looked at.
+        let mut path = std::mem::take(&mut self.path);
+        path.clear();
+        path.push((lit / 2, self.reason(lit / 2, counters), 0));
+        while let Some((var, reason, k)) = path.pop() {
+            let size = self.size(reason);
+            let found = self.next_open(reason, k, size, var);
+            if found == size {
                 used.push(var);
                 if !read(&self.seen, var) {
                     put(&mut self.seen, var, true);
@@ -811,31 +959,42 @@ impl Solver {
                 }
                 continue;
             }
-            let last = path.len() - 1;
-            path[last].1 += 1;
-            let other = self.lit(reason, k) / 2;
-            if other == var || read(&self.level, other) == 0 || read(&self.seen, other) {
-                continue;
-            }
-            if read(&self.is_needed, other) {
+            path.push((var, reason, next(found)));
+            let other = self.lit(reason, found) / 2;
+            if read(&self.is_needed, other) || read(&self.reason, other) == NONE || small(&self.stamps, small(&self.level, other)) != stamp {
                 break;
             }
-            path.push((other, 0));
+            path.push((other, self.reason(other, counters), 0));
         }
-        for (var, _) in path.iter() {
+        self.work += 1;
+        for (var, _, _) in path.iter() {
             if !read(&self.is_needed, *var) {
                 put(&mut self.is_needed, *var, true);
                 known.push(*var);
             }
         }
-        path.is_empty()
+        let is_implied = path.is_empty();
+        self.path = path;
+        is_implied
+    }
+
+    /// The place of the first literal from `k` on that isn't of this variable, isn't seen, and isn't false for good.
+    fn next_open(&self, clause: usize, mut k: usize, size: usize, var: usize) -> usize {
+        while k < size {
+            let other = self.lit(clause, k) / 2;
+            if other != var && !read(&self.seen, other) && small(&self.level, other) != 0 {
+                break;
+            }
+            k = next(k);
+        }
+        k
     }
 
     /// Learns from a clause that is false, goes back, and sets what follows.
-    pub fn resolve(&mut self, conflict: usize, costs: &Costs, sums: &Sums) {
+    pub fn resolve(&mut self, conflict: usize, counters: &Counters) {
         self.conflicts += 1;
         // A clause of a loop may be false at an earlier level than this one.
-        let top = (0..self.size(conflict)).map(|k| read(&self.level, self.lit(conflict, k) / 2)).max().unwrap_or(0);
+        let top = (0..self.size(conflict)).map(|k| small(&self.level, self.lit(conflict, k) / 2)).max().unwrap_or(0);
         if top == 0 {
             self.note_from(&[], &[conflict]);
             self.is_closed = true;
@@ -843,24 +1002,29 @@ impl Solver {
         }
         self.undo(top);
 
-        let mut learned: Vec<Lit> = vec![0];
-        let mut marked: Vec<usize> = Vec::new();
-        // The variables whose reasons this uses, if a proof is wanted.
-        let mut used: Vec<usize> = Vec::new();
+        let mut learned = std::mem::take(&mut self.found);
+        learned.clear();
+        learned.push(0);
+        let mut marked = std::mem::take(&mut self.marked);
+        // The variables whose reasons this uses, which only a proof needs.
+        let mut used = std::mem::take(&mut self.used);
+        used.clear();
         let (mut open, mut at, mut clause) = (0, self.trail.len(), conflict);
         loop {
             self.rerank(clause);
-            for k in 0..self.size(clause) {
+            let size = self.size(clause);
+            self.work += size;
+            for k in 0..size {
                 let lit = self.lit(clause, k);
                 let var = lit / 2;
                 // (a true literal here is the one that this clause implied)
-                if read(&self.values, lit) == TRUE || read(&self.seen, var) || read(&self.level, var) == 0 {
+                if read(&self.values, lit) == TRUE || read(&self.seen, var) || small(&self.level, var) == 0 {
                     continue;
                 }
                 put(&mut self.seen, var, true);
                 marked.push(var);
                 self.heap.bump(var);
-                if read(&self.level, var) == top {
+                if small(&self.level, var) == top {
                     open += 1;
                 } else {
                     learned.push(lit);
@@ -878,35 +1042,53 @@ impl Solver {
                 learned[0] = negate(lit);
                 break;
             }
-            clause = self.reason(lit / 2, costs, sums);
+            clause = self.reason(lit / 2, counters);
             used.push(lit / 2);
         }
 
-        let mut kept = vec![learned[0]];
-        for &lit in learned[1..].iter() {
-            if read(&self.reason, lit / 2) == NONE || !self.is_implied(lit, &mut used, &mut marked, costs, sums) {
-                kept.push(lit);
+        self.stamp += 1;
+        for lit in learned.iter() {
+            set_small(&mut self.stamps, small(&self.level, *lit / 2), self.stamp);
+        }
+        let stamp = self.stamp;
+        let mut count = 1;
+        for k in 1..learned.len() {
+            let lit = read(&learned, k);
+            if read(&self.reason, lit / 2) == NONE || !self.is_implied(lit, stamp, &mut used, &mut marked, counters) {
+                put(&mut learned, count, lit);
+                count += 1;
             }
         }
-        for var in marked {
-            put(&mut self.seen, var, false);
-            put(&mut self.is_needed, var, false);
+        learned.truncate(count);
+        for var in marked.iter() {
+            put(&mut self.seen, *var, false);
+            put(&mut self.is_needed, *var, false);
         }
+        marked.clear();
+        self.marked = marked;
         self.heap.decay();
         let mut id = NONE;
         if self.log.is_some() {
-            used.sort_by(|a, b| read(&self.place, *a).cmp(&self.place[*b]));
+            used.sort_by(|a, b| small(&self.place, *a).cmp(&small(&self.place, *b)));
             used.dedup();
             let mut from: Vec<usize> = used.iter().map(|it| read(&self.reason, *it)).collect();
             from.push(conflict);
-            id = self.note_from(&kept, &from);
+            id = self.note_from(&learned, &from);
         }
-        self.learn(kept, id);
+        self.used = used;
+        self.rank = 1;
+        self.learn(&mut learned, id);
+        self.found = learned;
+    }
+
+    /// The clause that `resolve` has just learned, and how many levels it depended on.
+    pub fn learned(&self) -> (&[Lit], usize) {
+        (&self.found, self.rank)
     }
 
     /// Adds a clause of which only the first literal may be true, once it has gone back far enough.
     /// Gives its place, or `NONE` if it has just that literal.
-    pub fn learn(&mut self, mut lits: Vec<Lit>, id: usize) -> usize {
+    pub fn learn(&mut self, lits: &mut [Lit], id: usize) -> usize {
         if lits.len() == 1 {
             self.undo(0);
             match self.value(lits[0]) {
@@ -924,14 +1106,18 @@ impl Solver {
         }
         let mut last = 1;
         for k in 2..lits.len() {
-            if read(&self.level, lits[k] / 2) > read(&self.level, lits[last] / 2) {
+            if small(&self.level, lits[k] / 2) > small(&self.level, lits[last] / 2) {
                 last = k;
             }
         }
         lits.swap(1, last);
-        self.undo(read(&self.level, lits[1] / 2));
-        let (first, rank) = (lits[0], self.spread(&lits));
-        let clause = self.attach(&lits, rank, id);
+        self.undo(small(&self.level, lits[1] / 2));
+        let (first, rank) = (lits[0], self.spread(lits));
+        self.rank = rank as usize;
+        if self.is_sharing && rank <= SHARED_RANK && lits.len() <= SHARED_SIZE {
+            self.outbox.push(lits.to_vec());
+        }
+        let clause = self.attach(lits, rank, id);
         self.set(first, clause);
         clause
     }
@@ -947,14 +1133,14 @@ impl Solver {
             return None;
         }
         if lits.len() == 1 {
-            self.learn(lits, id);
+            self.learn(&mut lits, id);
             return None;
         }
         // Watch those that were set last, so that going back opens them first.
         let is_false = self.values[lits[0]] == FALSE;
         for k in (if is_false { 0 } else { 1 })..2 {
             for i in k + 1..lits.len() {
-                if self.level[lits[i] / 2] > self.level[lits[k] / 2] {
+                if small(&self.level, lits[i] / 2) > small(&self.level, lits[k] / 2) {
                     lits.swap(i, k);
                 }
             }
@@ -1022,6 +1208,22 @@ impl Solver {
             }
             at = end;
         }
+    }
+
+    /// All its clauses, and what holds without them.
+    pub fn all(&self) -> Vec<Vec<Lit>> {
+        let mut out: Vec<Vec<Lit>> = self.trail.iter().map(|it| vec![*it]).collect();
+        let mut at = 0;
+        while at < self.clauses.len() {
+            if self.clauses[at + 1] < PASSING_SUM {
+                out.push(self.lits(at));
+            }
+            at += HEAD + self.size(at);
+        }
+        if self.is_closed {
+            out.push(Vec::new());
+        }
+        out
     }
 
     /// Never forgets this clause, for example since no answer may come twice.

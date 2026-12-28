@@ -1,5 +1,6 @@
 //! Reads files and what they include, each once.
 
+use crate::formats::{self, Variables};
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -17,11 +18,13 @@ pub struct Loader {
     pub ground: Vec<(String, String)>,
     /// All programs have to be in that format.
     pub is_ground: bool,
+    /// If the problem has variables and no atoms, what they are.
+    pub variables: Option<Variables>,
 }
 
 impl Loader {
     pub fn new() -> Loader {
-        Loader { seen: HashSet::new(), again: Vec::new(), ground: Vec::new(), is_ground: false }
+        Loader { seen: HashSet::new(), again: Vec::new(), ground: Vec::new(), is_ground: false, variables: None }
     }
 
     /// The file itself, or the one beside `from`, or in a folder of `CLINGOPATH`.
@@ -69,7 +72,13 @@ impl Loader {
             return Ok(true);
         }
         if self.is_ground {
-            return Err(format!("{name}:1:1-2: error: unrecognized input format, expecting `asp`"));
+            if !formats::starts(&source) {
+                return Err(format!("{name}:1:1-2: error: unrecognized input format"));
+            }
+            let (text, variables) = formats::translate(&source).map_err(|(line, text)| format!("{name}:{line}:1-2: error: {text}"))?;
+            self.variables = variables;
+            self.ground.push((name, text));
+            return Ok(true);
         }
         program.file = name;
         self.parse(&source, part, first, program)?;

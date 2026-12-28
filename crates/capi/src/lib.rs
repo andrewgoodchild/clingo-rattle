@@ -8,6 +8,7 @@ mod attributes;
 mod backend;
 mod configuration;
 mod control;
+mod crew;
 mod glue;
 mod kinds;
 mod numbers;

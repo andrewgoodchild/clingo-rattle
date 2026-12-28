@@ -36,3 +36,14 @@ pub fn next(i: usize) -> usize {
 fn gone() -> ! {
     panic!("no such place")
 }
+
+/// Reads one of many small numbers.
+#[inline(always)]
+pub fn small(all: &[u32], i: usize) -> usize {
+    read(all, i) as usize
+}
+
+#[inline(always)]
+pub fn set_small(all: &mut [u32], i: usize, it: usize) {
+    put(all, i, it as u32);
+}

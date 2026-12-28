@@ -109,11 +109,19 @@ impl App {
     }
 }
 
+/// Tells the user of these.
+pub fn warn(it: u64, texts: &[&str]) {
+    let it = unsafe { &*(it as *mut App) };
+    for text in texts {
+        complain(&format!("*** Warn : ({}): {text}\n", it.name));
+    }
+}
+
 /// The start of a solve call.
-pub fn begin(it: u64, mode: engine::OptMode, ignores_costs: bool) {
-    let it = unsafe { &mut *(it as *mut App) };
+pub fn begin(place: u64, mode: engine::OptMode, ignores_costs: bool) {
+    let it = unsafe { &mut *(place as *mut App) };
     if ignores_costs {
-        complain(&format!("*** Warn : ({}): {}\n", it.name, engine::IGNORED));
+        warn(place, &[engine::IGNORED]);
     }
     it.printer.now = glue_time() - it.began;
     let text = it.printer.begin(mode);
@@ -161,7 +169,7 @@ pub fn finish(it: u64, outcome: Outcome, effort: Effort, solving: f64, first: f6
     let it = unsafe { &mut *(it as *mut App) };
     it.printer.now = glue_time() - it.began;
     it.printer.solving += solving;
-    it.printer.effort = effort;
+    it.printer.worked(effort);
     if it.printer.first.is_none() && outcome.is_sat {
         it.printer.first = Some(first);
     }
@@ -213,13 +221,16 @@ fn set(ctl: &mut Ctl, step: i32, value: External) {
 
 fn run(app: &mut App, it: *mut Ctl, options: &Options) -> Done {
     let ctl = unsafe { ctl(it) };
-    if app.has(MAIN) {
+    // With only clingo's solver, there is no program of the user's to run.
+    if app.has(MAIN) && !options.is_ground {
         let names: Vec<Vec<u8>> = options.files.iter().map(|it| terminated(it)).collect();
         let files: Vec<*const u8> = names.iter().map(|it| it.as_ptr()).collect();
         return call(app.f[MAIN], &[it as u64, files.as_ptr() as u64, files.len() as u64, app.data]);
     }
-    for file in options.files.iter() {
-        ctl.load(file)?;
+    if !options.is_ground {
+        for file in options.files.iter() {
+            ctl.load(file)?;
+        }
     }
     if let Some(it) = script::main(it) {
         return it;
@@ -270,11 +281,13 @@ fn start(f: [u64; 8], args: &[String], data: u64) -> i32 {
             return 1;
         }
     }
-    let mut options = Options::new();
+    let mut options = Options::of(&app.name);
     if let Err(it) = options.read(args, &list.extras) {
         app.complain(&it);
-        complain(&format!("*** Info : ({}): Try '--help' for usage information\n", app.name));
-        return 1;
+        if options.is_helpful {
+            complain(&engine::options::hint(&app.name));
+        }
+        return options.code;
     }
     for (at, value) in options.given.iter() {
         let long = &list.extras[*at].option;
@@ -290,12 +303,16 @@ fn start(f: [u64; 8], args: &[String], data: u64) -> i32 {
             }
         };
         if !is_valid {
-            app.complain(&format!("In context '<{}>': '{value}' invalid value for: '{long}'", app.name));
+            app.complain(&options.invalid(value, long));
             return 1;
         }
     }
     if options.is_help {
         write(&format!("{} version {version}\n{}", app.name, help(&app.name, &list.extras)));
+        return 0;
+    }
+    if options.is_portfolio {
+        write(&engine::options::portfolio(options.config.threads()));
         return 0;
     }
     if options.is_version {
@@ -311,21 +328,30 @@ fn start(f: [u64; 8], args: &[String], data: u64) -> i32 {
     app.printer = std::mem::replace(&mut options.printer, Printer::new());
     app.output = options.output;
     app.is_loud = options.output == Output::Solve && app.printer.format != Format::Silent;
-    if options.files.is_empty() && !app.has(MAIN) {
+    let given = options.files.clone();
+    if options.files.is_empty() && (!app.has(MAIN) || options.is_ground) {
         options.files.push("-".to_string());
     }
-    let text = app.printer.head(&format!("{} version {version}", app.name), &options.files);
-    app.write(&text);
 
     let mut log = Logger::new(f[LOGGER], data, limit);
     log.silent = options.silent.clone();
     let it = Box::into_raw(Box::new(Ctl::new(log)));
     let ctl = unsafe { ctl(it) };
     ctl.engine.config = options.config.clone();
+    ctl.engine.asked = options.asked.clone();
     ctl.engine.loader.is_ground = options.is_ground;
     ctl.engine.program.constants = std::mem::take(&mut options.constants);
     ctl.is_single_shot = options.is_single_shot;
+    for it in options.shows.iter() {
+        // These are right, since they were looked at.
+        let _ = ctl.engine.add("base", &[], it);
+    }
     ctl.app = &mut app as *mut App as u64;
+    // How the output looks depends on the problem's format.
+    let loaded = if options.is_ground { options.files.iter().try_for_each(|it| ctl.load(it)) } else { Ok(()) };
+    app.printer.variables = ctl.engine.loader.variables;
+    let text = app.printer.head(&format!("{} version {version}", app.name), &given);
+    app.write(&text);
     match options.output {
         Output::Intermediate => ctl.sinks.push(crate::backend::Sink::Aspif(String::new(), String::new())),
         Output::Smodels => ctl.sinks.push(crate::backend::Sink::Smodels(Vec::new())),
@@ -339,13 +365,18 @@ fn start(f: [u64; 8], args: &[String], data: u64) -> i32 {
         let flag = Arc::into_raw(ctl.stop.clone());
         unsafe { glue_alarm(flag as *const u8, options.time_limit as u32) };
     }
-    let result = run(&mut app, it, &options);
+    let result = loaded.and_then(|_| run(&mut app, it, &options));
     let mut code = 0;
     if let Err(it) = result {
-        app.complain(&text_of(it));
+        let mut text = text_of(it);
+        if text.ends_with("support not available\n") {
+            complain(&format!("{text}\n"));
+            text = "fatal error".to_string();
+        }
+        app.complain(&text);
         code = 65;
     } else if options.output == Output::Text {
-        write(&ctl.engine.grounder.ground(&ctl.engine.program).text());
+        write(&ctl.engine.text());
     }
     let has_stats = ctl.engine.config.stats() > 0;
     unsafe { drop(Box::from_raw(it)) };

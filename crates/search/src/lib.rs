@@ -9,19 +9,24 @@
 //! better one. They share only the best answer. One looks for ever cheaper answers. The other assumes that nothing that
 //! costs more is true, and raises what an answer costs at least each time that this fails.
 
+mod cards;
 mod costs;
 mod fast;
 mod heap;
 mod inner;
 pub mod helpers;
+mod lemmas;
 mod loops;
 mod proof;
 mod smaller;
 mod solver;
 mod sums;
 mod tallies;
+mod team;
 
+use cards::Cards;
 use costs::Costs;
+pub use lemmas::Sink;
 pub use helpers::{Checks, Helper, Hint, Linear, Modifier, View};
 use helpers::{Acyclic, Helped};
 use inner::{Found, Inner};
@@ -29,6 +34,7 @@ use loops::Loops;
 use minimal::{Either, Step};
 use proof::{Goal, Log, Meaning, Why};
 pub use proof::{Hidden, Kinds, Names, Parts};
+pub use team::{Crew, Job, manner};
 pub use solver::{Lit, Solver, Value, negate};
 use solver::NONE;
 use stable::{Head, Rule};
@@ -41,8 +47,9 @@ use tallies::Tallies;
 /// How many conflicts it may take to make a core smaller.
 const SHRINKING: usize = 1000;
 
-/// How many clauses one way to the least cost looks at before it is the other's turn.
-const TURN: usize = 10_000_000;
+/// How many clauses one way to the least cost looks at before it is the other's turn. Each has half as much again the next
+/// time.
+const TURN: usize = if team::IS_HASTY { 4 } else { 500_000 };
 
 /// The strongly connected components of a graph, where each node has a list of others.
 pub fn components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
@@ -74,7 +81,7 @@ pub enum Mode {
 }
 
 /// What else a search has to keep to. A proof can't tell of any of this.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Setup {
     pub assumptions: Vec<Lit>,
     /// From, to, and the literal that says that the edge is there.
@@ -93,12 +100,17 @@ pub struct Setup {
     pub linear: Vec<Linear>,
     /// So many variables come right after the one that is always true. Nothing is about them but what else is here.
     pub extra: usize,
+    /// How many threads may work on it, and where they come from. With helpers of others it is just one.
+    pub threads: usize,
+    pub crew: Option<Arc<dyn Crew>>,
     /// Another thread sets it to end the search.
     pub stop: Option<Arc<AtomicBool>>,
     /// Whether to find out what holds in all answers, as far as propagation tells.
     pub is_settling: bool,
     /// Whether `find_optima` will be asked for all answers of the least cost.
     pub is_two_step: bool,
+    /// Where to tell what was learned.
+    pub lemmas: Option<Arc<dyn Sink>>,
 }
 
 impl Setup {
@@ -123,6 +135,11 @@ pub struct Effort {
     pub conflicts: usize,
     pub restarts: usize,
     pub variables: usize,
+    /// How many threads may work on it, and which of them found out how it ends.
+    pub threads: usize,
+    pub winner: usize,
+    /// How many seconds all threads but the first were at work.
+    pub helped: f64,
 }
 
 pub struct Search<'a> {
@@ -131,10 +148,18 @@ pub struct Search<'a> {
     now: usize,
     names: &'a Names<'a>,
     is_proving: bool,
-    /// There is only one way.
     /// What ways did that are gone.
     spent: Effort,
+    /// There is only one way.
     is_single: bool,
+    threads: usize,
+    /// Where threads come from, if there is to be more than one.
+    crew: Option<Arc<dyn Crew>>,
+    /// Whether each thread has a way of its own, and how long the next round is.
+    is_team: bool,
+    round: usize,
+    winner: usize,
+    helped: f64,
     pub is_stopped: bool,
 }
 
@@ -147,6 +172,23 @@ enum Event {
     Stopped,
 }
 
+/// What can tell why it set a literal, once that matters.
+#[derive(Clone)]
+struct Counters {
+    costs: Costs,
+    sums: Sums,
+    cards: Cards,
+    tallies: Tallies,
+}
+
+impl Counters {
+    /// For a solver that only has clauses.
+    fn none() -> Counters {
+        Counters { costs: Costs::new(Vec::new()), sums: Sums::new(&[], &Kinds::new([].into_iter()), &[]), cards: Cards::new(), tallies: Tallies::new() }
+    }
+}
+
+#[derive(Clone)]
 struct Way<'a> {
     rules: &'a [Rule],
     eithers: &'a [Either],
@@ -156,6 +198,8 @@ struct Way<'a> {
     atoms: usize,
     solver: Solver,
     loops: Loops,
+    /// What the variables of bodies stand for, if someone wants to know what was learned.
+    bodies: lemmas::Meanings,
     /// The atoms that `inner` is about, the number of each atom's loop, and what finds those of them without support.
     in_inner: Vec<usize>,
     loop_of: Vec<usize>,
@@ -164,9 +208,7 @@ struct Way<'a> {
     is_looking: bool,
     /// For `lost_clause`, the place of each atom in its list.
     marks: Vec<u32>,
-    costs: Costs,
-    sums: Sums,
-    tallies: Tallies,
+    counters: Counters,
     /// Whether it assumes that nothing that costs more is true, as `assumed` says.
     is_rising: bool,
     assumed: Vec<Lit>,
@@ -180,8 +222,18 @@ struct Way<'a> {
     lists: Vec<Vec<usize>>,
     /// How many answers it has found.
     answers: usize,
+    /// Whether nothing had to be decided for the last one, so that there is no other.
+    was_forced: bool,
     restarts: usize,
     until_restart: usize,
+    /// How long its next turn is.
+    turn: usize,
+    /// How many conflicts there are before the first restart.
+    pace: usize,
+    /// What says that another thread has ended the round.
+    halt: Option<Arc<AtomicBool>>,
+    /// So many of the first variables mean the same in each way.
+    shared: usize,
     setup: Setup,
     helpers: Vec<Helped>,
     /// So many of the setup's assumptions are true, unless it has gone back since.
@@ -195,7 +247,7 @@ struct Way<'a> {
     /// Variables that hints want last.
     late: Vec<usize>,
     settled: Option<Vec<Option<bool>>>,
-    /// With helpers of others, the first assumption, which says that an answer has to be new and cheaper than the best one.
+    /// With helpers of others, or if someone wants to know what was learned, the first assumption, which says that an answer has to be new and cheaper than the best one.
     /// What is learned from that tells so, and once it is dropped, the search can go on with the same solver.
     tag: Lit,
     /// For each atom, the rules whose bodies need it, once an answer was found.
@@ -203,6 +255,7 @@ struct Way<'a> {
 }
 
 /// A rule that an atom is a head of.
+#[derive(Clone)]
 struct Support {
     /// Those of `eithers` come after the others.
     rule: usize,
@@ -227,6 +280,8 @@ struct Builder<'a> {
     meanings: Vec<Meaning>,
     /// The atoms that are counted.
     lists: Vec<Vec<usize>>,
+    /// The bounds of choices, if no proof is wanted.
+    cards: Cards,
 }
 
 /// The different bodies of rules.
@@ -251,6 +306,12 @@ impl Bodies {
     /// The literal that says whether it holds.
     pub fn lit(&self, body: usize) -> Lit {
         self.lits[body]
+    }
+
+    /// The literals that it consists of.
+    fn all(&self, body: usize) -> Vec<Lit> {
+        let count = self.counts[body] as usize;
+        self.atoms.of(body).iter().enumerate().map(|(i, it)| 2 * *it as usize + (i >= count) as usize).collect()
     }
 
     pub fn pos(&self, body: usize) -> &[u32] {
@@ -379,6 +440,40 @@ impl<'a> Builder<'a> {
         self.bodies.add(hash, rule, lit)
     }
 
+    /// Says that a body is false, without a variable for it unless it has one.
+    fn forbid(&mut self, rule: &Rule, why: Why) {
+        if self.solver.is_closed {
+            // The log ends with this.
+            return;
+        }
+        let hash = body_hash(rule.pos.len(), rule.pos.iter().chain(rule.neg.iter()).map(|it| *it as u32));
+        if let Some(it) = self.bodies.find(hash, rule) {
+            self.solver.add(&[negate(self.bodies.lit(it))], why);
+            return;
+        }
+        let mut clause: Vec<Lit> = Vec::new();
+        clause.extend(rule.pos.iter().map(|it| 2 * *it + 1));
+        clause.extend(rule.neg.iter().map(|it| 2 * *it));
+        if self.solver.log.is_none() {
+            self.solver.add(&clause, why);
+            return;
+        }
+        if clause.len() < 2 {
+            let clause = if clause.is_empty() { vec![negate(self.yes)] } else { clause };
+            self.solver.add(&clause, why);
+            return;
+        }
+        // Only the proof has a variable for the body.
+        let meaning = self.meaning(rule);
+        let body = 2 * self.add_var(meaning);
+        self.solver.fix(body / 2);
+        let no = self.solver.note(&[negate(body)], why);
+        let mut whole = vec![body];
+        whole.extend_from_slice(&clause);
+        let whole = self.solver.note(&whole, Why::Meaning);
+        self.solver.add(&clause, Why::Follows(vec![no, whole]));
+    }
+
     /// Literals that say whether at least 1, 2 and up to `most` of these are true. Each is fixed by them.
     fn count(&mut self, atoms: &[usize], most: usize) -> Vec<Lit> {
         let list = self.lists.len();
@@ -436,6 +531,15 @@ impl<'a> Builder<'a> {
         if most == 0 {
             return;
         }
+        if self.solver.log.is_none() {
+            if lower > 1 {
+                self.cards.add(body, lits.iter().map(|it| negate(*it)), lits.len() - lower);
+            }
+            if upper < most {
+                self.cards.add(body, lits.iter().copied(), upper);
+            }
+            return;
+        }
         let row = self.count(atoms, most);
         if lower > 1 {
             self.solver.add(&[not_body, row[lower]], why());
@@ -455,8 +559,8 @@ fn defined(kind: Hidden) -> Option<Why> {
     }
 }
 
-/// If a sum has more atoms than this for each of its items, then `Sums` works it out, and otherwise its rules do. With
-/// few, what the search learns about them makes up for the work.
+/// If a sum has more atoms than this for each of its items, then `Sums` works it out in proofs too. With fewer, its rules
+/// make for a shorter proof.
 const MOST_TOTALS: usize = 10;
 
 /// Whether `Sums` works out what this atom says.
@@ -467,7 +571,7 @@ fn is_native(kind: Hidden, natives: &[bool]) -> bool {
     }
 }
 
-fn natives(names: &Names) -> Vec<bool> {
+fn natives(names: &Names, is_proving: bool) -> Vec<bool> {
     let mut counts = vec![0; names.weights.len()];
     for (_, it) in names.hidden.iter() {
         if let Hidden::Sum(sum, _, _) = it {
@@ -475,7 +579,7 @@ fn natives(names: &Names) -> Vec<bool> {
         }
     }
     // Only rules can tell what depends on itself.
-    (0..counts.len()).map(|it| !names.recursive[it] && counts[it] > MOST_TOTALS * names.weights[it].len()).collect()
+    (0..counts.len()).map(|it| !names.recursive[it] && counts[it] > if is_proving { MOST_TOTALS * names.weights[it].len() } else { 0 }).collect()
 }
 
 /// The number of each atom's loop, where an atom leads to what its rules need. One that is in no loop has a number of its
@@ -531,6 +635,8 @@ impl<'a> Search<'a> {
     pub fn with(rules: &'a [Rule], eithers: &'a [Either], names: &'a Names<'a>, is_proving: bool, setup: Setup) -> Search<'a> {
         let has_costs = !names.costs.is_empty();
         let is_single = !setup.is_plain();
+        let threads = setup.threads;
+        let crew = setup.crew.clone().filter(|_| threads > 1);
         Search {
             ways: vec![Way::new(rules, eithers, names, is_proving, has_costs && !is_single, setup)],
             now: 0,
@@ -538,16 +644,23 @@ impl<'a> Search<'a> {
             is_proving,
             is_single,
             is_stopped: false,
+            threads,
+            crew,
+            is_team: false,
+            round: 0,
+            winner: 0,
+            helped: 0.0,
             spent: Effort::default(),
         }
     }
 
     fn effort_of(way: &Way) -> Effort {
-        Effort { choices: way.solver.choices, conflicts: way.solver.conflicts, restarts: way.restarts, variables: way.solver.var_count() }
+        Effort { choices: way.solver.choices, conflicts: way.solver.conflicts, restarts: way.restarts, variables: way.solver.var_count(), ..Effort::default() }
     }
 
     pub fn effort(&self) -> Effort {
         let mut out = self.spent;
+        (out.threads, out.winner, out.helped) = (self.threads.max(1), self.winner, self.helped);
         for it in self.ways.iter() {
             let own = Search::effort_of(it);
             out.choices += own.choices;
@@ -565,7 +678,7 @@ impl<'a> Search<'a> {
 
     /// What answers were found to cost at least, one after the other.
     pub fn lowers(&self) -> Vec<Vec<i64>> {
-        if self.ways[0].is_rising { self.ways[0].costs.lowers() } else { Vec::new() }
+        if self.ways[0].is_rising { self.ways[0].counters.costs.lowers() } else { Vec::new() }
     }
 
     /// Which assumptions contradict each other, once there are no more answers. Without any, there would be none either way.
@@ -577,9 +690,7 @@ impl<'a> Search<'a> {
     pub fn add_clause(&mut self, lits: &[Lit]) {
         for way in self.ways.iter_mut() {
             way.setup.clauses.push(lits.to_vec());
-            if way.pending.is_none() {
-                way.pending = way.solver.add_anywhere(lits, true);
-            }
+            way.solver.add_later(lits);
         }
     }
 
@@ -598,14 +709,20 @@ impl<'a> Search<'a> {
     /// The next answer, or `None` once there are no more.
     pub fn next(&mut self) -> Option<Answer> {
         loop {
+            if self.is_team {
+                match self.play() {
+                    team::Outcome::Answer(it) => return Some(it),
+                    team::Outcome::Done => return None,
+                    team::Outcome::Stopped => {
+                        self.is_stopped = true;
+                        return None;
+                    }
+                    team::Outcome::Nothing => continue,
+                }
+            }
             match self.ways[self.now].next() {
                 Event::Answer(it) => {
-                    for i in 0..self.ways.len() {
-                        if i != self.now {
-                            let goal = self.ways[self.now].goal.clone();
-                            self.ways[i].improve(goal, &it.costs);
-                        }
-                    }
+                    self.tell_cost(&it);
                     return Some(it);
                 }
                 Event::Done => return None,
@@ -615,7 +732,10 @@ impl<'a> Search<'a> {
                 }
                 Event::Pause => {}
             }
-            if self.is_single {
+            if self.is_single || !self.ways[self.now].goal.is_optimum() {
+                if self.may_team() {
+                    self.start_team();
+                }
                 continue;
             }
             if self.ways.len() == 1 {
@@ -625,6 +745,9 @@ impl<'a> Search<'a> {
                     clauses: first.setup.clauses.clone(),
                     is_settling: first.setup.is_settling,
                     is_two_step: first.setup.is_two_step,
+                    threads: first.setup.threads,
+                    crew: first.setup.crew.clone(),
+                    lemmas: first.setup.lemmas.clone(),
                     ..Setup::default()
                 };
                 let mut other = Way::new(first.rules, first.eithers, self.names, self.is_proving, false, setup);
@@ -634,6 +757,19 @@ impl<'a> Search<'a> {
                 self.ways.push(other);
             }
             self.now = 1 - self.now;
+            if self.may_team() && self.ways.iter().map(|it| it.solver.work).sum::<usize>() > team::ALONE {
+                self.start_team();
+            }
+        }
+    }
+
+    /// Tells the other ways what this answer costs.
+    fn tell_cost(&mut self, answer: &Answer) {
+        for i in 0..self.ways.len() {
+            if i != self.now {
+                let goal = self.ways[self.now].goal.clone();
+                self.ways[i].improve(goal, &answer.costs);
+            }
         }
     }
 
@@ -649,6 +785,29 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// Whether the last answer was the last one there is, as far as that shows without a search.
+    pub fn is_spent(&mut self) -> bool {
+        let way = &mut self.ways[self.now];
+        // Consequences may be complete before the answers are. As clingo does, this only looks at the answers.
+        if way.setup.mode == Mode::Answers && (way.solver.is_closed || way.is_refuted) {
+            return true;
+        }
+        if self.is_proving || way.helpers.iter().any(|it| !it.is_built_in) {
+            return false;
+        }
+        if way.was_forced {
+            return true;
+        }
+        // Answers that only differ elsewhere were ruled out along with the last one.
+        if way.goal.is_optimum() || way.setup.mode != Mode::Answers || way.setup.project.is_none() {
+            return false;
+        }
+        way.finish();
+        let is_false = |way: &Way| way.setup.assumptions.iter().any(|it| way.solver.value(*it) == Value::False);
+        way.pending = way.settle();
+        way.pending.is_some() || way.solver.is_closed || is_false(way)
+    }
+
     /// Changes what to look for, before the first answer.
     pub fn look_for(&mut self, mode: Mode, project: Option<Vec<usize>>) {
         for way in self.ways.iter_mut() {
@@ -661,28 +820,26 @@ impl<'a> Search<'a> {
     /// the way that found this out.
     pub fn find_optima(&mut self, costs: &[i64], mode: Mode, project: Option<Vec<usize>>) {
         self.finish();
-        let spent = self.effort();
+        self.is_team = false;
+        self.ways.iter_mut().for_each(|it| it.halt = None);
         // One that can take its bound back keeps all that it has learned.
         let is_open = |it: &Way| it.tag != NONE && !it.solver.is_closed;
         let next = if is_open(&self.ways[self.now]) { Some(self.now) } else { self.ways.iter().position(is_open) };
         if let Some(next) = next {
-            self.ways = vec![self.ways.swap_remove(next)];
-            // What this one did is counted with it.
-            let own = Search::effort_of(&self.ways[0]);
-            self.spent = Effort { choices: spent.choices - own.choices, conflicts: spent.conflicts - own.conflicts, restarts: spent.restarts - own.restarts, ..spent };
-            self.now = 0;
+            self.keep_only(next);
             self.is_single = true;
             return self.ways[0].go_on(costs, mode, project);
         }
+        let spent = self.effort();
+        let is_rising = self.now == 0 && !self.is_single;
         let old = &mut self.ways[self.now];
         let (rules, eithers) = (old.rules, old.eithers);
         let mut setup = std::mem::take(&mut old.setup);
         setup.helpers = std::mem::take(&mut old.helpers).into_iter().filter(|it| !it.is_built_in).map(|it| it.helper).collect();
         setup.mode = mode;
         setup.project = project;
-        let is_rising = self.now == 0 && !self.is_single;
         let mut way = Way::new(rules, eithers, self.names, self.is_proving, is_rising, setup);
-        way.costs.limit(costs, false);
+        way.counters.costs.limit(costs, false);
         way.goal = Goal::Optima;
         self.ways = vec![way];
         self.spent = spent;
@@ -691,7 +848,18 @@ impl<'a> Search<'a> {
 
     /// The priorities of costs, with the highest one first.
     pub fn priorities(&self) -> &[i64] {
-        &self.ways[0].costs.priorities
+        &self.ways[0].counters.costs.priorities
+    }
+
+    /// For each loop with several heads of a disjunction, the problem that says whether its atoms support each other. Before
+    /// the search.
+    pub fn testers(&mut self) -> Vec<String> {
+        let way = &mut self.ways[0];
+        way.pending = way.settle();
+        let mut loops: Vec<usize> = way.in_inner.iter().map(|it| way.loop_of[*it]).collect();
+        loops.sort();
+        loops.dedup();
+        loops.iter().map(|it| way.inner_of(&way.in_inner.iter().copied().filter(|atom| way.loop_of[*atom] == *it).collect::<Vec<usize>>()).text()).collect()
     }
 
     /// A proof that there are no more answers, once `next` has found none.
@@ -707,7 +875,7 @@ impl<'a> Search<'a> {
 impl<'a> Way<'a> {
     fn new(rules: &'a [Rule], eithers: &'a [Either], names: &'a Names<'a>, is_proving: bool, is_rising: bool, mut setup: Setup) -> Way<'a> {
         let atoms = names.hidden.len();
-        let natives = natives(names);
+        let natives = natives(names, is_proving);
         let mut solver = Solver::new();
         solver.reserve(atoms + 1);
         if is_proving {
@@ -723,6 +891,7 @@ impl<'a> Way<'a> {
             leading: NONE,
             meanings: Vec::new(),
             lists: Vec::new(),
+            cards: Cards::new(),
         };
         for atom in 0..atoms {
             let meaning = match builder.hidden.get(atom).unwrap_or(&None) {
@@ -748,11 +917,18 @@ impl<'a> Way<'a> {
         let mut supports: Vec<(u32, u32)> = Vec::new();
         let mut rules_of: Vec<Vec<Support>> = Vec::new();
         rules_of.resize_with(if eithers.is_empty() { 0 } else { atoms }, Vec::new);
+        // Constraints wait until it is known which bodies have variables.
+        let mut forbidden: Vec<(usize, Why)> = Vec::new();
         for (i, rule) in rules[..rules.len() - names.extra].iter().enumerate() {
             if let Head::Atom(atom) = &rule.head {
                 if is_native(names.hidden.of(*atom), &natives) {
                     continue;
                 }
+            }
+            let is_omitted = is_proving && builder.is_omitted(rule);
+            if let Head::Constraint = &rule.head {
+                forbidden.push((i, if is_omitted { Why::Meaning } else { Why::Constraint }));
+                continue;
             }
             let body = builder.body(rule);
             let lit = builder.bodies.lit(body);
@@ -766,12 +942,8 @@ impl<'a> Way<'a> {
                     rules_of[*atom].push(Support { rule: i, body: lit });
                 }
             }
-            let is_omitted = is_proving && builder.is_omitted(rule);
             match &rule.head {
-                Head::Constraint => {
-                    let why = if is_omitted { Why::Meaning } else { Why::Constraint };
-                    builder.solver.add(&[negate(lit)], why);
-                }
+                Head::Constraint => {}
                 Head::Atom(atom) => {
                     let is_plain = !is_proving || !is_omitted && builder.hidden[*atom].is_none();
                     let why = match defined(names.hidden.of(*atom)) {
@@ -788,6 +960,9 @@ impl<'a> Way<'a> {
                 }
             }
         }
+        for (i, why) in forbidden {
+            builder.forbid(&rules[i], why);
+        }
         // What supports an atom while its loop is looked at: a head in the same loop may be false without it.
         let mut in_loops = if eithers.is_empty() { Vec::new() } else { supports.clone() };
         let loop_of = if eithers.is_empty() { Vec::new() } else { loops_of(rules, eithers, atoms) };
@@ -800,9 +975,8 @@ impl<'a> Way<'a> {
             if let Some(some) = parts.some {
                 rule.neg.push(some);
                 builder.leading = some;
-                let body = builder.body(&rule);
+                builder.forbid(&rule, Why::Constraint);
                 builder.leading = NONE;
-                builder.solver.add(&[negate(builder.bodies.lit(body))], Why::Constraint);
             }
             for (k, atom) in parts.atoms.iter().enumerate() {
                 let mut needs = it.neg.clone();
@@ -883,15 +1057,20 @@ impl<'a> Way<'a> {
         for it in costs.cheap() {
             builder.solver.prefer(it);
         }
+        let shared = builder.solver.var_count();
         let mut tag = NONE;
-        if !is_rising && !is_proving && (setup.is_two_step || helpers.iter().any(|it| !it.is_built_in)) {
+        if !is_rising && !is_proving && (setup.is_two_step || setup.lemmas.is_some() || helpers.iter().any(|it| !it.is_built_in)) {
             tag = 2 * builder.solver.add_var();
             setup.assumptions.insert(0, tag);
             costs.given = tag;
         }
+        let mut cards = builder.cards;
+        cards.start();
         let in_inner = inner::needed(atoms, &loop_of, &mut eithers.iter().enumerate().map(|(i, _)| &names.parts[i].atoms[..]));
         let loops = Loops::new(if eithers.is_empty() { supports } else { grouped(atoms, in_loops) }, &builder.bodies);
+        let bodies = if setup.lemmas.is_some() { lemmas::meanings(&builder.bodies, atoms) } else { Default::default() };
         Way {
+            bodies,
             rules,
             eithers,
             rules_of,
@@ -904,9 +1083,7 @@ impl<'a> Way<'a> {
             atoms,
             solver: builder.solver,
             loops,
-            costs,
-            sums,
-            tallies: Tallies::new(),
+            counters: Counters { costs, sums, cards, tallies: Tallies::new() },
             is_rising,
             assumed: Vec::new(),
             checked: 0,
@@ -915,9 +1092,14 @@ impl<'a> Way<'a> {
             meanings: builder.meanings,
             lists: builder.lists,
             answers: 0,
+            was_forced: false,
             needed_by: None,
             restarts: 0,
             until_restart: 100,
+            turn: if has_costs { TURN } else { team::ALONE },
+            pace: 100,
+            halt: None,
+            shared,
             setup,
             helpers,
             held: 0,
@@ -947,8 +1129,8 @@ impl<'a> Way<'a> {
         self.solver.add_anywhere(&[negate(self.tag)], true);
         self.tag = 2 * self.solver.add_var();
         self.setup.assumptions.insert(0, self.tag);
-        self.costs.given = self.tag;
-        self.costs.limit(costs, false);
+        self.counters.costs.given = self.tag;
+        self.counters.costs.limit(costs, false);
         self.goal = Goal::Optima;
         self.setup.mode = mode;
         self.setup.project = project;
@@ -962,7 +1144,14 @@ impl<'a> Way<'a> {
     /// Another way has found an answer that costs this.
     fn improve(&mut self, goal: Goal, costs: &[i64]) {
         self.goal = goal;
-        self.costs.limit(costs, true);
+        self.counters.costs.limit(costs, true);
+        if self.is_rising {
+            // The new bound is only looked at there.
+            self.finish();
+            if let Some(clause) = self.pending.take() {
+                self.solver.remind(clause);
+            }
+        }
     }
 
     /// Propagates until nothing follows, from clauses, loops or costs.
@@ -986,17 +1175,24 @@ impl<'a> Way<'a> {
                 it.went_back(&mut self.solver, cut);
             }
             self.loops.went_back(cut);
-            self.costs.went_back(cut);
-            self.tallies.went_back(cut);
-            self.sums.went_back(cut);
+            self.counters.costs.went_back(cut);
+            self.counters.tallies.went_back(cut);
+            self.counters.sums.went_back(cut);
+            self.counters.cards.went_back(cut);
             let length = self.solver.trail.len();
-            if let Some(it) = self.sums.propagate(&mut self.solver) {
+            if let Some(it) = self.counters.cards.propagate(&mut self.solver) {
                 return Some(it);
             }
             if self.solver.trail.len() > length {
                 continue;
             }
-            if let Some(it) = self.tallies.propagate(&mut self.solver) {
+            if let Some(it) = self.counters.sums.propagate(&mut self.solver) {
+                return Some(it);
+            }
+            if self.solver.trail.len() > length {
+                continue;
+            }
+            if let Some(it) = self.counters.tallies.propagate(&mut self.solver) {
                 return Some(it);
             }
             if self.solver.trail.len() > length {
@@ -1004,7 +1200,7 @@ impl<'a> Way<'a> {
             }
             // What is too much for the best answer would tell little about what an answer costs at least.
             let is_paying = !self.is_rising || self.solver.is_at_root();
-            if let (true, Some(clause)) = (is_paying, self.costs.propagate(&mut self.solver)) {
+            if let (true, Some(clause)) = (is_paying, self.counters.costs.propagate(&mut self.solver)) {
                 return Some(self.solver.store_passing(&clause));
             }
             if self.solver.trail.len() > length {
@@ -1049,9 +1245,10 @@ impl<'a> Way<'a> {
         let cut = self.solver.take_cut();
         if cut != NONE {
             self.loops.went_back(cut);
-            self.costs.went_back(cut);
-            self.tallies.went_back(cut);
-            self.sums.went_back(cut);
+            self.counters.costs.went_back(cut);
+            self.counters.tallies.went_back(cut);
+            self.counters.sums.went_back(cut);
+            self.counters.cards.went_back(cut);
             self.checked = 0;
             self.held = 0;
             for it in self.helpers.iter_mut() {
@@ -1076,7 +1273,7 @@ impl<'a> Way<'a> {
                     return true;
                 }
                 Value::False => {
-                    let (clause, _) = self.solver.core(lit, &self.costs, &self.sums);
+                    let (clause, _) = self.solver.core(lit, &self.counters);
                     self.core = clause.iter().map(|it| negate(*it)).collect();
                     self.core.sort();
                     self.core.dedup();
@@ -1142,7 +1339,7 @@ impl<'a> Way<'a> {
 
     /// The next answer, or `None` once there are no more.
     fn next(&mut self) -> Event {
-        let end = self.solver.work + TURN;
+        let end = self.solver.work + self.turn;
         loop {
             if self.solver.is_closed || self.is_refuted {
                 return Event::Done;
@@ -1151,19 +1348,25 @@ impl<'a> Way<'a> {
                 return Event::Stopped;
             }
             if let Some(conflict) = self.settle() {
-                self.solver.resolve(conflict, &self.costs, &self.sums);
+                self.resolve(conflict);
                 self.until_restart = self.until_restart.saturating_sub(1);
                 continue;
             }
             if self.solver.is_closed {
                 return Event::Done;
             }
-            if self.goal.is_optimum() && self.solver.work > end {
+            if self.is_halted() {
+                return Event::Pause;
+            }
+            if (self.goal.is_optimum() || self.setup.threads > 1) && self.solver.work > end {
+                if self.halt.is_none() {
+                    self.turn += self.turn / 2;
+                }
                 return Event::Pause;
             }
             if self.until_restart == 0 {
                 self.restarts += 1;
-                self.until_restart = 100 * luby(self.restarts);
+                self.until_restart = self.pace * luby(self.restarts);
                 self.solver.undo(0);
                 self.solver.forget();
                 self.grow(&[]);
@@ -1178,7 +1381,7 @@ impl<'a> Way<'a> {
             if self.is_looking {
                 match self.look_inside() {
                     Found::Nothing => {}
-                    Found::Stopped => return Event::Stopped,
+                    Found::Stopped => return if self.is_halted() { Event::Pause } else { Event::Stopped },
                     Found::Lost(lost) => {
                         self.learn_lost(&lost);
                         continue;
@@ -1198,7 +1401,7 @@ impl<'a> Way<'a> {
 
             match self.look_inside() {
                 Found::Nothing => {}
-                Found::Stopped => return Event::Stopped,
+                Found::Stopped => return if self.is_halted() { Event::Pause } else { Event::Stopped },
                 Found::Lost(lost) => {
                     self.learn_lost(&lost);
                     continue;
@@ -1211,8 +1414,8 @@ impl<'a> Way<'a> {
             }
             self.fill(&mut model);
             let solver = &self.solver;
-            let costs = self.costs.of(&|it| if it < model.len() { model[it] } else { solver.value(2 * it) == Value::True });
-            if self.costs.is_too_much(&costs) {
+            let costs = self.counters.costs.of(&|it| if it < model.len() { model[it] } else { solver.value(2 * it) == Value::True });
+            if self.counters.costs.is_too_much(&costs) {
                 // Some group has more true literals than its outputs can tell.
                 self.solver.undo(0);
                 if !self.grow(&[]) {
@@ -1234,9 +1437,10 @@ impl<'a> Way<'a> {
             if self.answers == 0 && self.best.is_none() {
                 self.note_settled();
             }
+            self.was_forced = self.solver.decisions().iter().all(|it| self.setup.assumptions.contains(it));
             if let Goal::Optimum(best) = &mut self.goal {
                 *best = Some((0..self.atoms).filter(|it| self.names.is_named[*it] && model[*it]).collect());
-                self.costs.limit(&costs, true);
+                self.counters.costs.limit(&costs, true);
                 self.best = Some(costs.clone());
             } else if self.setup.mode != Mode::Answers || self.setup.project.is_some() {
                 self.advance(&model);
@@ -1252,23 +1456,26 @@ impl<'a> Way<'a> {
         }
     }
 
+    /// What finds those of these atoms that lack support.
+    fn inner_of(&self, atoms: &[usize]) -> Inner {
+        let (rules, eithers, parts) = (self.rules, self.eithers, self.names.parts);
+        let given = inner::Given {
+            rules_of: &self.rules_of,
+            loop_of: &self.loop_of,
+            heads: &|i| (&eithers[i].heads[..], &parts[i].atoms[..]),
+            either: &|i| i.checked_sub(rules.len()),
+            pos: &|i| pos_of(rules, eithers, i),
+        };
+        Inner::new(atoms, &given, &self.solver)
+    }
+
     /// Atoms that lack support, in loops with several heads of a disjunction.
     fn look_inside(&mut self) -> Found {
         if self.in_inner.is_empty() {
             return Found::Nothing;
         }
-        let (rules, eithers, parts) = (self.rules, self.eithers, self.names.parts);
-        let mut inner = self.inner.take().unwrap_or_else(|| {
-            let given = inner::Given {
-                rules_of: &self.rules_of,
-                loop_of: &self.loop_of,
-                heads: &|i| (&eithers[i].heads[..], &parts[i].atoms[..]),
-                either: &|i| i.checked_sub(rules.len()),
-                pos: &|i| pos_of(rules, eithers, i),
-            };
-            Inner::new(&self.in_inner, &given, &self.solver)
-        });
-        let found = inner.find(&self.solver, &|| self.is_stopped());
+        let mut inner = self.inner.take().unwrap_or_else(|| self.inner_of(&self.in_inner));
+        let found = inner.find(&self.solver, &|| self.is_stopped() || self.is_halted());
         self.inner = Some(inner);
         self.is_looking = matches!(found, Found::Lost(_));
         found
@@ -1278,7 +1485,7 @@ impl<'a> Way<'a> {
     fn learn_lost(&mut self, lost: &[usize]) {
         let (clause, group) = self.lost_clause(lost);
         if let Some(conflict) = self.solver.learn_here(clause, Why::Loop(group)) {
-            self.solver.resolve(conflict, &self.costs, &self.sums);
+            self.resolve(conflict);
         }
         self.until_restart = self.until_restart.saturating_sub(1);
     }
@@ -1363,14 +1570,14 @@ impl<'a> Way<'a> {
             if self.grow(&[]) {
                 return true;
             }
-            let level = match self.costs.open_level() {
+            let level = match self.counters.costs.open_level() {
                 Some(it) => it,
                 None => {
                     self.is_rising = false;
                     return false;
                 }
             };
-            let open = self.costs.at(level).iter().filter(|it| self.solver.value(**it) == Value::Open);
+            let open = self.counters.costs.at(level).iter().filter(|it| self.solver.value(**it) == Value::Open);
             self.assumed = open.map(|it| negate(*it)).collect();
             self.checked = 0;
         }
@@ -1384,7 +1591,7 @@ impl<'a> Way<'a> {
                     return true;
                 }
                 Value::False => {
-                    let (clause, id) = self.solver.core(lit, &self.costs, &self.sums);
+                    let (clause, id) = self.solver.core(lit, &self.counters);
                     let (clause, id) = self.shrink(lit, clause, id);
                     self.solver.undo(0);
                     if !self.solver.is_closed && (clause.len() == 1 || clause.iter().all(|it| self.solver.value(*it) == Value::Open)) {
@@ -1413,7 +1620,7 @@ impl<'a> Way<'a> {
                 Some(it) => it,
                 None => return (clause, id),
             };
-            (clause, id) = self.solver.core(found, &self.costs, &self.sums);
+            (clause, id) = self.solver.core(found, &self.counters);
             if needed.contains(&found) {
                 return (clause, id);
             }
@@ -1432,7 +1639,7 @@ impl<'a> Way<'a> {
                     return None;
                 }
                 *left -= 1;
-                self.solver.resolve(conflict, &self.costs, &self.sums);
+                self.resolve(conflict);
                 continue;
             }
             if self.solver.is_closed {
@@ -1466,21 +1673,21 @@ impl<'a> Way<'a> {
             self.meanings.push(Meaning::Tally(named, least));
         }
         let var = self.solver.add_fixed();
-        self.tallies.add_output(group, var);
+        self.counters.tallies.add_output(group, var);
         var
     }
 
     /// One of these literals has to be true, and each costs something, so this raises what an answer costs at least.
-    fn relax(&mut self, clause: Vec<Lit>, id: usize) {
+    fn relax(&mut self, mut clause: Vec<Lit>, id: usize) {
         if clause.len() == 1 {
             // (if it is an output, then `grow` sees that it is true)
-            self.solver.learn(clause, id);
+            self.solver.learn(&mut clause, id);
             return;
         }
         self.solver.add_kept(&clause, id);
         self.grow(&clause);
-        let group = self.costs.splits.len();
-        self.tallies.add(&clause);
+        let group = self.counters.costs.splits.len();
+        self.counters.tallies.add(&clause);
         let named = self.name_group(&clause);
         let one = self.add_output(group, named, 1);
         let two = self.add_output(group, named, 2);
@@ -1488,10 +1695,10 @@ impl<'a> Way<'a> {
         from.push(id);
         let id = self.solver.note(&[2 * one], Why::Follows(from));
         self.solver.set_unit(2 * one, id);
-        self.costs.split(&clause, named, vec![one, two]);
+        self.counters.costs.split(&clause, named, vec![one, two]);
 
         // All that is counted in advance needs just one literal as its reason.
-        let ones: Vec<Lit> = self.costs.splits.iter().map(|it| 2 * it.outputs[0]).collect();
+        let ones: Vec<Lit> = self.counters.costs.splits.iter().map(|it| 2 * it.outputs[0]).collect();
         let named = self.name_group(&ones);
         if self.solver.log.is_some() {
             self.meanings.push(Meaning::Tally(named, ones.len()));
@@ -1507,14 +1714,14 @@ impl<'a> Way<'a> {
             id = log.push(&[2 * all], Why::Follows(from));
         }
         self.solver.set_unit(2 * all, id);
-        self.costs.given = 2 * all;
+        self.counters.costs.given = 2 * all;
         self.name_version();
     }
 
     /// Tells the log how costs are counted from now on.
     fn name_version(&mut self) {
         if let Some(log) = &mut self.solver.log {
-            log.versions.push(self.costs.splits.clone());
+            log.versions.push(self.counters.costs.splits.clone());
             self.solver.version = log.versions.len() - 1;
         }
     }
@@ -1522,12 +1729,12 @@ impl<'a> Way<'a> {
     /// Adds outputs to groups that need more, if one of these literals will cost less. Only level 0 may be open. It tells
     /// whether there were any.
     fn grow(&mut self, lits: &[Lit]) -> bool {
-        let groups = self.tallies.short(lits, &self.solver);
+        let groups = self.counters.tallies.short(lits, &self.solver);
         for &group in groups.iter() {
-            let step = &self.costs.splits[group];
+            let step = &self.counters.costs.splits[group];
             let (named, least) = (step.group, step.outputs.len() + 1);
             let output = self.add_output(group, named, least);
-            self.costs.grow(group, output);
+            self.counters.costs.grow(group, output);
         }
         if !groups.is_empty() {
             self.name_version();
@@ -1537,11 +1744,11 @@ impl<'a> Way<'a> {
 
     /// Rules out this answer. All else follows from what was decided, so it is enough to change that.
     fn exclude(&mut self, model: &[bool]) {
-        let clause: Vec<Lit> = self.solver.decisions().iter().map(|it| negate(*it)).collect();
+        let mut clause: Vec<Lit> = self.solver.decisions().iter().map(|it| negate(*it)).collect();
         let mut id = NONE;
         if self.solver.log.is_some() {
             let answer: Vec<Lit> = (0..self.atoms).filter(|it| self.names.is_named[*it]).map(|it| if model[it] { 2 * it + 1 } else { 2 * it }).collect();
-            id = self.solver.note_answer(&answer, self.answers, &clause, &self.costs, &self.sums);
+            id = self.solver.note_answer(&answer, self.answers, &clause, &self.counters);
         }
         self.answers += 1;
         if clause.is_empty() {
@@ -1549,7 +1756,7 @@ impl<'a> Way<'a> {
             return;
         }
         self.solver.undo(clause.len() - 1);
-        let clause = self.solver.learn(clause, id);
+        let clause = self.solver.learn(&mut clause, id);
         if clause != NONE {
             self.solver.keep(clause);
         }
@@ -1584,7 +1791,7 @@ impl<'a> Way<'a> {
             self.solver.is_closed = true;
             return;
         }
-        self.pending = self.solver.add_anywhere(&clause, true);
+        self.solver.add_later(&clause);
     }
 
     fn justify(&mut self, model: &[bool]) -> Vec<usize> {

@@ -12,11 +12,22 @@ pub use unnamed::without_unnamed;
 pub use theory::{variables as theory_variables, AtomDef, Kind, Operator, TermDef, TheoryAtom, TheoryDef, TheoryElement, TheoryTerm};
 
 /// Where something is in a file, with lines and columns from 1. `to` is the place after its end.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Span {
     pub file: String,
     pub from: (usize, usize),
     pub to: (usize, usize),
+    pub inside: Option<Box<Inside>>,
+}
+
+/// What a rule has, for messages about it.
+#[derive(Clone, Debug, Default)]
+pub struct Inside {
+    pub text: String,
+    /// Its variables, with where each one is first. A `_` isn't here.
+    pub variables: Vec<(String, Place)>,
+    /// Where the weight of a cost is.
+    pub weight: Option<Place>,
 }
 
 impl Span {
@@ -43,6 +54,22 @@ impl PartialEq for Place {
 impl Place {
     pub fn text(&self) -> String {
         self.0.as_ref().map_or("<unknown>".to_string(), |it| it.text())
+    }
+
+    /// The message that the rule here has these variables, and nothing gives them values.
+    pub fn unsafe_text(&self, names: &[String]) -> String {
+        let inside = self.0.as_ref().and_then(|it| it.inside.as_deref());
+        let mut out = format!("{}: error: unsafe variables in:\n  {}\n", self.text(), inside.map_or("a rule", |it| it.text.as_str()));
+        for name in names.iter() {
+            let place = inside.and_then(|it| it.variables.iter().find(|it| it.0 == *name)).map_or(self, |it| &it.1);
+            out.push_str(&format!("{}: note: '{name}' is unsafe\n", place.text()));
+        }
+        out
+    }
+
+    /// Where the weight of this cost is.
+    pub fn weight(&self) -> &Place {
+        self.0.as_ref().and_then(|it| it.inside.as_ref()).and_then(|it| it.weight.as_ref()).unwrap_or(self)
     }
 }
 
@@ -132,6 +159,8 @@ pub struct Aggregate {
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Member {
+    /// Where the first term of the tuple is.
+    pub place: Place,
     pub tuple: Vec<Term>,
     /// It is from `{a; b}`, and the tuple's second term is an atom.
     pub is_atom: bool,

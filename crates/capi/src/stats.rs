@@ -198,8 +198,8 @@ impl Tree {
         out.set(summary, "exhausted", it.is_exhausted as u8 as f64);
         out.list(summary, "costs", &it.costs);
         out.list(summary, "lower", &it.lower);
-        out.set(summary, "concurrency", 1.0);
-        out.set(summary, "winner", 0.0);
+        out.set(summary, "concurrency", it.threads);
+        out.set(summary, "winner", it.winner);
         out.work(summary, it);
 
         let old = self.find(0, "accu");
@@ -268,6 +268,8 @@ pub struct Numbers {
     pub choices: f64,
     pub conflicts: f64,
     pub restarts: f64,
+    pub threads: f64,
+    pub winner: f64,
     pub models: f64,
     pub optimal: f64,
     pub call: f64,

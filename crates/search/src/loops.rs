@@ -10,6 +10,7 @@ use tables::{Lists, components};
 const NOTHING: u32 = u32::MAX;
 
 /// All of this is empty if there are no loops.
+#[derive(Clone)]
 pub struct Loops {
     /// For an atom that is in a loop, its component.
     component: Vec<u32>,

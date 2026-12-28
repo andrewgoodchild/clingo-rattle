@@ -1,5 +1,6 @@
 //! Many lists of small numbers, one after the other in the same memory.
 
+#[derive(Clone)]
 pub struct Lists {
     /// Where each list starts, and where the last one ends.
     starts: Vec<u32>,

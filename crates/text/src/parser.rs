@@ -1,10 +1,16 @@
 use crate::lexer::{Placed, Token, tokens};
 use crate::theory::{Text, TheoryAtom, TheoryElement};
 use crate::{
-    ALL, Aggregate, Block, COST, Constant, EDGE, EXTERNAL, Element, Fold, HEURISTIC, Head, Include, Literal, Member, Mention, Op, PROJECT, Place, Program,
+    ALL, Aggregate, Block, COST, Constant, EDGE, EXTERNAL, Element, Fold, HEURISTIC, Head, Include, Inside, Literal, Member, Mention, Op, PROJECT, Place, Program,
     Rel, Rule, SHOW, Script, Span, Term,
 };
 use std::sync::Arc;
+
+/// The words after `#` that mean something.
+const DIRECTIVES: [&str; 23] = [
+    "const", "count", "defined", "edge", "external", "false", "heuristic", "include", "inf", "max", "maximize", "maximise", "min",
+    "minimize", "minimise", "program", "project", "show", "sum", "sum+", "sup", "theory", "true",
+];
 
 /// How deeply terms may nest, so that a hostile input can't overflow the stack.
 const MAX_DEPTH: usize = 200;
@@ -69,15 +75,39 @@ pub fn parse_part(source: &str, part: usize, first: usize, program: &mut Program
     let mut parser = Parser::new(source).map_err(placed)?;
     parser.part = part;
     parser.file = file.clone();
+    let mut wrong = Vec::new();
+    // As in clingo, an error soon after another isn't told.
+    let mut again = 0;
     while *parser.peek() != Token::End {
-        let count = program.includes.len();
-        parser.statement(program).map_err(placed)?;
+        let (count, start) = (program.includes.len(), parser.at);
+        if let Err(error) = parser.statement(program) {
+            if parser.drop_bad() {
+                // Without what is no token at all, the statement may be right.
+                wrong.push(placed(error));
+                parser.at = start;
+                continue;
+            }
+            if parser.at >= again {
+                wrong.push(placed(error));
+            }
+            if !parser.recover() {
+                break;
+            }
+            again = parser.at + 2;
+            continue;
+        }
+        if !wrong.is_empty() {
+            continue;
+        }
         if program.includes.len() > count && !program.includes[count].is_builtin {
             let it = program.includes.remove(count);
             if read(it, parser.part, first, program)? {
                 parser.part = first;
             }
         }
+    }
+    if !wrong.is_empty() {
+        return Err(wrong.join("\n\n"));
     }
     program.mentions.append(&mut parser.mentions);
     Ok(())
@@ -209,7 +239,62 @@ impl<'a> Parser<'a> {
         // No token but a script has several lines.
         let line = if matches!(last.token, Token::Script(_, _)) { self.tokens[self.at].line } else { last.line };
         let (from, to) = (self.position(first.line, first.at), self.position(line, last.end));
-        Place(Some(Arc::new(Span { file: self.file.clone(), from, to })))
+        Place(Some(Arc::new(Span { file: self.file.clone(), from, to, inside: None })))
+    }
+
+    /// The same for a whole rule, with what messages about it need. `weight` is where the weight of a cost is.
+    fn whole(&self, start: usize, weight: Option<Place>) -> Place {
+        let place = self.since(start);
+        let mut variables: Vec<(String, Place)> = Vec::new();
+        for i in start..self.at.max(start + 1) {
+            if let Token::Var(name) = &self.tokens[i].token {
+                if name != "_" && !variables.iter().any(|it| it.0 == *name) {
+                    let it = &self.tokens[i];
+                    let (from, to) = (self.position(it.line, it.at), self.position(it.line, it.end));
+                    let place = Place(Some(Arc::new(Span { file: self.file.clone(), from, to, inside: None })));
+                    variables.push((name.clone(), self.fixed.clone().unwrap_or(place)));
+                }
+            }
+        }
+        match place.0 {
+            Some(span) if !variables.is_empty() || weight.is_some() => {
+                let text = &self.source[self.tokens[start].at..self.tokens[self.at.max(start + 1) - 1].end];
+                let text = text.split_whitespace().collect::<Vec<&str>>().join(" ");
+                Place(Some(Arc::new(Span { inside: Some(Box::new(Inside { text, variables, weight })), ..(*span).clone() })))
+            }
+            it => Place(it),
+        }
+    }
+
+    /// Takes away the next token if it is none of the language.
+    fn drop_bad(&mut self) -> bool {
+        let is_bad = self.is_bad();
+        if is_bad {
+            self.tokens.remove(self.at);
+            self.depth = 0;
+        }
+        is_bad
+    }
+
+    fn is_bad(&self) -> bool {
+        match self.peek() {
+            Token::Bad(_) | Token::Mark("$") => true,
+            Token::Directive(it) => !DIRECTIVES.contains(&it.as_str()),
+            _ => false,
+        }
+    }
+
+    /// Goes on after the next `.`, if there is one.
+    fn recover(&mut self) -> bool {
+        self.depth = 0;
+        while !self.sees(".") {
+            if *self.peek() == Token::End {
+                return false;
+            }
+            self.step();
+        }
+        self.step();
+        true
     }
 
     /// Reads on from here with the lexer for theories.
@@ -232,9 +317,12 @@ impl<'a> Parser<'a> {
 
     fn fail<T>(&self, wanted: &str) -> Result<T, String> {
         let found = match self.peek() {
-            Token::Num(it) => it.to_string(),
-            Token::Name(it) | Token::Var(it) => it.clone(),
-            Token::Str(it) => format!("\"{it}\""),
+            Token::Num(_) => "<NUMBER>".to_string(),
+            Token::Name(it) if it == "not" => it.clone(),
+            Token::Name(_) => "<IDENTIFIER>".to_string(),
+            Token::Var(it) if it == "_" => "<ANONYMOUS>".to_string(),
+            Token::Var(_) => "<VARIABLE>".to_string(),
+            Token::Str(_) => "<STRING>".to_string(),
             Token::Directive(it) => format!("#{it}"),
             Token::Mark(it) => it.to_string(),
             Token::Script(_, _) => "#script".to_string(),
@@ -242,9 +330,17 @@ impl<'a> Parser<'a> {
             Token::End => "EOF".to_string(),
         };
         let at = &self.tokens[self.at];
-        let (from, to) = (self.position(at.line, at.at), self.position(at.line, at.end));
-        let kind = if matches!(at.token, Token::Bad(_)) { "lexer" } else { "syntax" };
-        Err(format!("{}:{}-{}: error: {kind} error, unexpected {found}, expecting {wanted}", from.0, from.1, to.1))
+        let (mut from, mut to) = (self.position(at.line, at.at), self.position(at.line, at.end));
+        if at.at == self.source.len() && !self.source.ends_with('\n') {
+            // As if the last line had an end.
+            (from, to) = ((at.line + 1, 1), (at.line + 1, 2));
+        }
+        let place = format!("{}:{}-{}", from.0, from.1, to.1);
+        if self.is_bad() {
+            return Err(format!("{place}: error: lexer error, unexpected {found}"));
+        }
+        let wanted = if wanted.is_empty() { String::new() } else { format!(", expecting {wanted}") };
+        Err(format!("{place}: error: syntax error, unexpected {found}{wanted}"))
     }
 
     fn unsupported<T>(&self, what: &str) -> Result<T, String> {
@@ -267,7 +363,7 @@ impl<'a> Parser<'a> {
     }
 
     fn expect(&mut self, mark: &str) -> Result<(), String> {
-        if self.takes(mark) { Ok(()) } else { self.fail(&format!("`{mark}`")) }
+        if self.takes(mark) { Ok(()) } else { self.fail(if mark == "." { "" } else { mark }) }
     }
 
     fn name(&mut self) -> Result<String, String> {
@@ -301,16 +397,16 @@ impl<'a> Parser<'a> {
             let body = if self.sees(".") { Vec::new() } else { self.literals(true)? };
             self.expect(".")?;
             self.expect("[")?;
-            let head = self.cost(false)?;
+            let (head, weight) = self.cost(false)?;
             self.expect("]")?;
-            program.rules.push(Rule { line, place: self.since(start), part: self.part, head, body });
+            program.rules.push(Rule { line, place: self.whole(start, Some(weight)), part: self.part, head, body });
             return Ok(());
         }
         if self.sees_theory() {
             let head = Head::Theory(self.theory_atom()?);
             let body = if self.takes(":-") && !self.sees(".") { self.literals(true)? } else { Vec::new() };
             self.expect(".")?;
-            program.rules.push(Rule { line, place: self.since(start), part: self.part, head, body });
+            program.rules.push(Rule { line, place: self.whole(start, None), part: self.part, head, body });
             return Ok(());
         }
         let reading = if self.sees(":-") { Reading::default() } else { self.head()? };
@@ -319,10 +415,11 @@ impl<'a> Parser<'a> {
             body = self.literals(true)?;
         }
         self.expect(".")?;
-        let place = self.since(start);
+        let place = self.whole(start, None);
         let shared = shared_variables(&body);
         if let Some(it) = reading.needs.iter().find(|it| !shared.contains(it)) {
-            return Err(format!("{}: error: unsafe variables: {it}", place.text().trim_start_matches(&format!("{}:", self.file))));
+            let text = place.unsafe_text(std::slice::from_ref(it));
+            return Err(text.trim_start_matches(&format!("{}:", self.file)).trim_end().to_string());
         }
         body.extend(reading.body);
         if let Some((lower, upper)) = reading.choice {
@@ -434,14 +531,16 @@ impl<'a> Parser<'a> {
     }
 
     /// A weight, perhaps a priority, and the rest of a tuple.
-    fn cost(&mut self, is_gain: bool) -> Result<Head, String> {
+    fn cost(&mut self, is_gain: bool) -> Result<(Head, Place), String> {
+        let start = self.at;
         let weight = self.term()?;
+        let place = self.since(start);
         let priority = if self.takes("@") { self.term()? } else { Term::Num(0) };
         let mut all = vec![if is_gain { Term::Neg(Box::new(weight), Place::default()) } else { weight }, priority];
         while self.takes(",") {
             all.push(self.term()?);
         }
-        Ok(Head::Atom(Term::Fun(COST.to_string(), all)))
+        Ok((Head::Atom(Term::Fun(COST.to_string(), all)), place))
     }
 
     /// Each element of `#minimize` is a weak constraint.
@@ -449,10 +548,11 @@ impl<'a> Parser<'a> {
         self.expect("{")?;
         while !self.sees("}") {
             let (line, start) = (self.line(), self.at);
-            let head = self.cost(is_gain)?;
+            let (head, weight) = self.cost(is_gain)?;
+            let place = self.whole(start, Some(weight));
             let is_bare = !self.takes(":") || self.sees(";") || self.sees("}");
             let body = if is_bare { Vec::new() } else { self.literals(false)? };
-            program.rules.push(Rule { line, place: self.since(start), part: self.part, head, body });
+            program.rules.push(Rule { line, place, part: self.part, head, body });
             if !self.takes(";") {
                 break;
             }
@@ -507,7 +607,7 @@ impl<'a> Parser<'a> {
                 let line = self.line();
                 let head = Head::Atom(Term::Fun(SHOW.to_string(), vec![self.term()?]));
                 let body = self.end_with_body()?;
-                program.rules.push(Rule { line, place: self.since(start), part: self.part, head, body });
+                program.rules.push(Rule { line, place: self.whole(start, None), part: self.part, head, body });
                 Ok(())
             }
             "defined" => match self.signature() {
@@ -567,7 +667,7 @@ impl<'a> Parser<'a> {
                 let body = self.end_with_body()?;
                 for it in pairs {
                     let head = Head::Atom(Term::Fun(EDGE.to_string(), it));
-                    program.rules.push(Rule { line, place: self.since(start), part: self.part, head, body: body.clone() });
+                    program.rules.push(Rule { line, place: self.whole(start, None), part: self.part, head, body: body.clone() });
                 }
                 Ok(())
             }
@@ -622,7 +722,7 @@ impl<'a> Parser<'a> {
             let mut all = vec![atom];
             all.extend(more.iter().cloned());
             let head = Head::Atom(Term::Fun(name.to_string(), all));
-            program.rules.push(Rule { line, place: self.since(start), part: self.part, head, body: body.clone() });
+            program.rules.push(Rule { line, place: self.whole(start, None), part: self.part, head, body: body.clone() });
         }
     }
 
@@ -632,6 +732,7 @@ impl<'a> Parser<'a> {
     }
 
     fn theory_atom(&mut self) -> Result<TheoryAtom, String> {
+        let start = self.at;
         self.expect("&")?;
         let name = self.primary()?;
         let (mut elements, mut guard) = (Vec::new(), None);
@@ -665,7 +766,7 @@ impl<'a> Parser<'a> {
             }
             self.resume(&text);
         }
-        Ok(TheoryAtom { name, elements, guard })
+        Ok(TheoryAtom { place: self.since(start), name, elements, guard })
     }
 
     /// `p/2` or `-p/2`, if that is what comes, up to a `.`.
@@ -832,9 +933,11 @@ impl<'a> Parser<'a> {
         let (mut elements, mut members, mut has_others) = (Vec::new(), Vec::new(), false);
         while !self.sees("}") {
             let mut tuple = Vec::new();
+            let (start, mut place) = (self.at, Place::default());
             if !is_set {
                 if !self.sees(":") {
                     tuple.push(self.term()?);
+                    place = self.since(start);
                     while self.takes(",") {
                         tuple.push(self.term()?);
                     }
@@ -854,7 +957,7 @@ impl<'a> Parser<'a> {
                     let condition = self.element(Term::Num(0))?.condition;
                     for (own, mut all) in self.counted(literals) {
                         all.extend(condition.iter().cloned());
-                        members.push(Member { tuple: if is_set { own } else { tuple.clone() }, is_atom: false, condition: all });
+                        members.push(Member { place: Place::default(), tuple: if is_set { own } else { tuple.clone() }, is_atom: false, condition: all });
                     }
                     if !self.takes(";") {
                         break;
@@ -881,7 +984,7 @@ impl<'a> Parser<'a> {
                     condition.push(Literal::Atom(0, atom.clone()));
                     condition.extend(element.condition.iter().cloned());
                     let tuple = if is_set { vec![Term::Num(0), atom] } else { tuple.clone() };
-                    members.push(Member { tuple, is_atom: is_set, condition });
+                    members.push(Member { place: place.clone(), tuple, is_atom: is_set, condition });
                 }
                 elements.push(element);
             }
@@ -1007,6 +1110,7 @@ impl<'a> Parser<'a> {
         let mut members = Vec::new();
         while !self.sees("}") {
             let (mut heads, mut is_atom) = (Vec::new(), false);
+            let (start, mut place) = (self.at, Place::default());
             if is_set {
                 let mut literals = Vec::new();
                 self.literal(false, &mut literals)?;
@@ -1016,6 +1120,7 @@ impl<'a> Parser<'a> {
                 let mut tuple = Vec::new();
                 if !self.sees(":") {
                     tuple.push(self.term()?);
+                    place = self.since(start);
                     while self.takes(",") {
                         tuple.push(self.term()?);
                     }
@@ -1026,7 +1131,7 @@ impl<'a> Parser<'a> {
             let more = if has_condition { self.literals(false)? } else { Vec::new() };
             for (tuple, mut condition) in heads {
                 condition.extend(more.iter().cloned());
-                members.push(Member { tuple, is_atom, condition });
+                members.push(Member { place: place.clone(), tuple, is_atom, condition });
             }
             if !self.takes(";") {
                 break;
@@ -1114,9 +1219,9 @@ impl<'a> Parser<'a> {
         if all.len() == start {
             let left = as_atom(left);
             if !is_atom(&left) || self.is_enclosed(first) {
-                return self.fail("a comparison");
+                return self.fail("");
             }
-            if !self.is_head {
+            if !self.is_head || nots > 0 {
                 self.mention(&left, first);
             }
             all.push(Literal::Atom(nots, left));
@@ -1198,7 +1303,9 @@ impl<'a> Parser<'a> {
             }
             pool.push((all, ends_in_comma));
             if !self.takes(";") {
-                self.expect(")")?;
+                if !self.takes(")") {
+                    return self.fail(") or ;");
+                }
                 return Ok(pool);
             }
         }
@@ -1288,7 +1395,7 @@ impl<'a> Parser<'a> {
 
 /// `not` of these comparisons together, as a count of one that holds if they do.
 fn not_all(all: Vec<Literal>) -> Literal {
-    let members = vec![Member { tuple: vec![Term::Num(1)], is_atom: false, condition: all }];
+    let members = vec![Member { place: Place::default(), tuple: vec![Term::Num(1)], is_atom: false, condition: all }];
     Literal::Aggregate(Aggregate { nots: 1, fold: Fold::Count, members, guards: vec![(Rel::Ge, Term::Num(1))], split: Vec::new() })
 }
 
@@ -1335,8 +1442,8 @@ fn conditional(literal: Literal, condition: Vec<Literal>) -> Literal {
     let mut both = condition.clone();
     both.push(literal);
     let members = vec![
-        Member { tuple: tuple(1), is_atom: false, condition },
-        Member { tuple: tuple(0), is_atom: false, condition: both },
+        Member { place: Place::default(), tuple: tuple(1), is_atom: false, condition },
+        Member { place: Place::default(), tuple: tuple(0), is_atom: false, condition: both },
     ];
     Literal::Aggregate(Aggregate { nots: 0, fold: Fold::All, members, guards: Vec::new(), split: Vec::new() })
 }

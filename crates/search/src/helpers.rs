@@ -10,7 +10,8 @@ pub struct Checks {
     pub at_total: bool,
 }
 
-pub trait Helper {
+/// While a search has a helper of others, only one thread works on it.
+pub trait Helper: Send {
     /// Before the search starts. It may ask for literals to watch.
     fn init(&mut self, view: &mut View);
 
@@ -32,6 +33,11 @@ pub trait Helper {
     /// Whether `decide` does anything.
     fn decides(&self) -> bool {
         false
+    }
+
+    /// Another one like it, for a search that goes on from the same point. Only those that are built in have to have one.
+    fn copy(&self) -> Option<Box<dyn Helper>> {
+        None
     }
 
     /// Whether `undo` is called after `check` too, even without changes.
@@ -101,6 +107,7 @@ impl<'a> View<'a> {
 }
 
 /// A helper, and what it was told.
+#[derive(Clone)]
 pub struct Helped {
     pub helper: Box<dyn Helper>,
     watches: Vec<bool>,
@@ -112,6 +119,15 @@ pub struct Helped {
     checked: usize,
     /// It is made anew for each search.
     pub is_built_in: bool,
+}
+
+impl Clone for Box<dyn Helper> {
+    fn clone(&self) -> Box<dyn Helper> {
+        match self.copy() {
+            Some(it) => it,
+            None => panic!("only what is built in is copied"),
+        }
+    }
 }
 
 impl Helped {
@@ -204,6 +220,7 @@ impl Helped {
 }
 
 /// An edge is there if its literal is true. There may be no cycle.
+#[derive(Clone)]
 pub struct Acyclic {
     /// From, to, and the literal.
     pub edges: Vec<(usize, usize, Lit)>,
@@ -255,6 +272,10 @@ impl Acyclic {
 }
 
 impl Helper for Acyclic {
+    fn copy(&self) -> Option<Box<dyn Helper>> {
+        Some(Box::new(self.clone()))
+    }
+
     fn init(&mut self, view: &mut View) {
         for i in 0..self.edges.len() {
             view.watch(self.edges[i].2, true);
@@ -320,6 +341,10 @@ impl Linear {
 }
 
 impl Helper for Linear {
+    fn copy(&self) -> Option<Box<dyn Helper>> {
+        Some(Box::new(self.clone()))
+    }
+
     fn init(&mut self, view: &mut View) {
         for i in 0..self.items.len() {
             view.watch(self.items[i].0, true);

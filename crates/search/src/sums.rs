@@ -7,6 +7,7 @@
 use crate::proof::{Hidden, Kinds};
 use crate::solver::{Lit, NONE, Solver, Value, negate};
 
+#[derive(Clone)]
 struct Sum {
     /// Literals with what each adds if it is true, which is above 0. The greatest comes first.
     items: Vec<(Lit, i64)>,
@@ -19,6 +20,7 @@ struct Sum {
     tops: Vec<(i64, usize)>,
 }
 
+#[derive(Clone)]
 struct User {
     sum: usize,
     amount: i64,
@@ -26,6 +28,7 @@ struct User {
     is_more: bool,
 }
 
+#[derive(Clone)]
 pub struct Sums {
     sums: Vec<Sum>,
     /// What each literal changes once it is true.

@@ -151,11 +151,12 @@ pub fn tokens(source: &str) -> Result<Vec<Placed>, String> {
         } else if b.is_ascii_whitespace() {
             at += 1;
         } else if bytes[at..].starts_with(b"%*") {
-            let first = line;
             at += 2;
             while !bytes[at..].starts_with(b"*%") {
                 if at >= bytes.len() {
-                    return Err(format!("line {first}: this comment has no end"));
+                    out.push(Placed { token: Token::Bad("<EOF>".to_string()), line, at, end: at + 1 });
+                    out.push(Placed { token: Token::End, line, at, end: at + 1 });
+                    return Ok(out);
                 }
                 if bytes[at] == b'\n' {
                     line += 1;
@@ -185,7 +186,12 @@ fn token(bytes: &[u8], at: &mut usize, line: &mut usize) -> Result<Token, String
     }
     if b == b'"' {
         // In a theory atom too, but it may hold what only that allows.
-        return Ok(Token::Str(string(bytes, at, *line)?));
+        let start = *at;
+        return Ok(string(bytes, at, *line).map(Token::Str).unwrap_or_else(|_| {
+            // Then only the quote is wrong, and the rest is read on its own.
+            *at = start + 1;
+            Token::Bad("\"".to_string())
+        }));
     }
     if b == b'#' {
         let start = *at + 1;
@@ -199,7 +205,11 @@ fn token(bytes: &[u8], at: &mut usize, line: &mut usize) -> Result<Token, String
         if &bytes[start..*at] == b"sum" && *at < bytes.len() && bytes[*at] == b'+' {
             *at += 1;
         }
-        return Ok(Token::Directive(text_of(&bytes[start..*at])));
+        return Ok(Token::Directive(match &bytes[start..*at] {
+            b"infimum" => "inf".to_string(),
+            b"supremum" => "sup".to_string(),
+            it => text_of(it),
+        }));
     }
     if is_word(b) {
         let start = *at;

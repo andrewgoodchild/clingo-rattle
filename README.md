@@ -124,7 +124,7 @@ There are two searches for the best answer, which take turns and share the best 
 
 ## Speed and earlier work
 
-For 10 pigeons in 9 holes, the search takes about 38 seconds on a busy computer, the proof is 75 MB, and checking it takes about 3. A list of 8,192 answers takes 0.1.
+For 10 pigeons in 9 holes, the search takes about 7 seconds, the proof is 25 MB, and checking it takes 0.7. A list of 8,192 answers takes 0.1.
 
 For problems with costs, these are seconds of CPU time. Clingo has two strategies, `bb` and `usc`, and `bb` is its default:
 
@@ -164,7 +164,13 @@ A choice can have any bounds, as in `1 < {a; b; c} != 3.`, and a head can also b
 
 `#program`, `#include` with `<incmode>` too, `#external` with its three values, `#defined`, `#project`, `#heuristic`, `#edge` and `#theory` work as in clingo. `#script` and `@f(..)` need [the library](#the-library), since `build/clingo` by itself has no Python or Lua.
 
-Clingo's options are there as well: brave and cautious consequences, projection, all modes for costs, `--stats`, JSON and the other formats for answers, time limits, and the output as text, `aspif`, reified facts or `smodels`. `build/clingo --help` lists them. Options about how clingo searches, such as `--configuration`, are accepted and change nothing.
+Clingo's options are there as well: brave and cautious consequences, projection, all modes for costs, `--stats`, JSON and the other formats for answers, time limits, and the output as text, `aspif`, reified facts or `smodels`. `build/clingo --help` lists them. Options about how clingo searches, such as `--configuration`, are accepted and change nothing, but a value that clingo refuses is refused here too.
+
+`-t 4` searches with four threads, which trade short clauses that they have learned. `--print-portfolio` shows how each one searches. With `--proof`, one thread does all the work.
+
+`--lemma-out` writes what a search has learned, and `--lemma-in` reads it again.
+
+`--mode=clasp` reads `aspif`, `smodels`, DIMACS (also with weights) and OPB.
 
 The Lean checker doesn't cover all of that. It refuses programs with `#include`, `#theory`, `#edge` and externals that aren't false. `--proof` writes nothing for consequences and projected answers.
 
@@ -223,30 +229,37 @@ As with the command, every answer that the library gives has passed the proved c
 
 ## What clingo has and this doesn't
 
-- **Threads.** `-t 4` is accepted, but one thread does all of the search.
-- **Choices about the search.** Configurations, optimization strategies and clingo's other options of that kind have no effect. The options `--lemma-in`, `--lemma-out`, `--hcc-out` and `--compute` give an error. `--mode=clasp` only reads `aspif`, and no DIMACS or OPB.
+- **Choices about the search.** Configurations, optimization strategies and clingo's other options of that kind have no effect.
 - **Preprocessing** such as clingo's `--eq` and `--sat-prepro`.
 - **Some wording.** An error in a program is found at the same place, but the text can differ. Clingo prints the unsafe rule in its internal form, and this only names the variables.
+- **Consequences of programs with costs.** With `-e brave` or `-e cautious`, these are about all cheapest answers here. In clingo they depend on the order in which it finds answers, and it warns about that.
+- **The form of `--text`.** Choices are printed one atom at a time, and aggregates where they are used, not as `#delayed`.
 - **Clingo's C++ classes** behind the C interface, such as `libgringo` and `libclasp`. Programs that link with these directly need the original.
 - **Platforms** other than macOS on Apple silicon.
 
 ### Speed and memory next to clingo
 
-Seconds of CPU time and memory at the peak, the best of three runs on a busy computer, without `--proof`:
+Seconds of CPU time and memory at the peak, the best of three runs on a busy computer, with one thread and without `--proof`:
 
 | Problem | This | clingo 5.8 |
 |---|---|---|
-| Hamiltonian cycle, 300 nodes and 900 edges | 0.01 s, 6 MB | 0.00 s, 6 MB |
-| Towers of Hanoi, 5 disks in 31 steps | 0.03 s, 7 MB | 0.01 s, 6 MB |
-| 3 colours for 500 nodes and 1,130 edges | 0.32 s, 12 MB | 0.01 s, 6 MB |
-| 60 queens | 0.09 s, 31 MB | 0.02 s, 9 MB |
-| Reachability among 400 nodes, only grounding | 0.14 s, 67 MB | 0.11 s, 25 MB |
-| 400,000 pairs, only grounding | 0.18 s, 155 MB | 0.19 s, 60 MB |
-| Sokoban, all plans that cost least | 2.2 s, 25 MB | 0.6 s, 11 MB |
-| 10 pigeons in 9 holes | 9.1 s, 25 MB | 0.65 s, 6 MB |
-| `conformant3` of clingo's tests | about 25 s | about 10 s |
+| Hamiltonian cycle, 300 nodes and 900 edges | 0.02 s, 10 MB | 0.01 s, 12 MB |
+| Towers of Hanoi, 5 disks in 31 steps | 0.06 s, 10 MB | 0.04 s, 11 MB |
+| 3 colours for 500 nodes and 1,100 edges | 0.03 s, 11 MB | 0.01 s, 12 MB |
+| 60 queens | 0.03 s, 24 MB | 0.03 s, 15 MB |
+| Cover of 100 nodes and 250 edges | 0.01 s, 9 MB | over 10 s, 24 MB |
+| Knapsack with 26 items | 1.22 s, 68 MB | 0.13 s, 11 MB |
+| 9 pigeons in 8 holes | 0.75 s, 11 MB | 0.13 s, 10 MB |
+| 10 pigeons in 9 holes | 5.87 s, 23 MB | 0.62 s, 12 MB |
+| All 14,200 ways to place 12 queens | 3.67 s, 22 MB | 1.41 s, 17 MB |
+| Reachability among 400 nodes, only grounding | 0.52 s, 160 MB | 0.48 s, 30 MB |
+| 400,000 pairs, only grounding | 0.41 s, 139 MB | 0.36 s, 63 MB |
 
-So groundings take up to three times the memory, and hard searches 3 to 30 times as long. Part of that is the compiler: the same source takes about half the time with `rustc`. Nothing larger, such as the problems of the ASP competitions, was tried.
+So groundings take two to five times the memory, and hard searches 3 to 10 times as long. Part of that is the compiler: the same source takes about half the time with `rustc`. The cover is faster here because this solver always uses both ways to the least cost, and clingo only one unless it is told otherwise.
+
+With `-t 4`, 10 pigeons in 9 holes take 2.8 seconds instead of 5.9 by the clock, and 0.3 instead of 0.6 in clingo.
+
+Nothing larger, such as the problems of the ASP competitions, was tried.
 
 ## Building
 
@@ -257,7 +270,8 @@ git clone https://github.com/xymoxy/rattle toolchain/rattle
 git -C toolchain/rattle checkout a841c50c11ee0b7308b79d8dcfe4cc46de33b1bd
 toolchain/bootstrap.sh       # builds the compiler from source, which can take hours
 ./rattle.py build            # compiles build/clingo
-toolchain/libraries.sh       # makes a second compiler that optimizes libraries, in about half a minute
+toolchain/libraries.sh       # makes a second compiler for the next two steps, in about half a minute
+./rattle.py build            # compiles build/clingo again, with it
 ./rattle.py capi             # compiles build/lib/libclingo.dylib with it, or slower code with the usual one
 ./rattle.py setup            # checks the logic and the library's contracts, once per compiler
 ./rattle.py prove            # proves crates/stable and crates/minimal
@@ -265,7 +279,7 @@ toolchain/libraries.sh       # makes a second compiler that optimizes libraries,
 ./rattle.py verdict          # links these proofs for tests/verified, and runs it
 ```
 
-Rattle's compiler doesn't optimize libraries yet. [`libraries.patch`](toolchain/libraries.patch) is one line that lets it, and only the library is built that way. No proof depends on it.
+[`libraries.patch`](toolchain/libraries.patch) changes two things in Rattle's compiler. It optimizes libraries, which the usual one doesn't yet. And on a Mac, programs free the stack of each thread that has ended; without that, a search with `-t 4` that has many short rounds once grew to 1.9 GB, and takes 7 MB now. Both the command and the library are built that way if the second compiler is there. No proof depends on it.
 
 The Lean checker needs [elan](https://github.com/leanprover/elan), which fetches the right version of Lean: `cd lean && lake build`.
 
@@ -291,6 +305,16 @@ This gives random programs, and those in `tests/programs`, to both solvers, and 
 `tests/features.py CLINGO` compares both on a list of small programs, one or more for each part of the language, and `--messages` shows where only the wording of a message differs.
 
 `tests/judge.py` needs no other solver. It works out the answers of small random programs by the definition, for aggregates and conditions in loops.
+
+These also compare with clingo's command, on random input:
+
+- `tests/threads.py`: several threads with one. It needs `./rattle.py build --hasty`, which makes `build/clingo-hasty`, whose threads start at once. It also checks that threads leave no memory behind.
+- `tests/lemmas.py`: that lemmas hold, with clingo reading them too.
+- `tests/formats.py`: DIMACS, OPB and `smodels`.
+- `tests/terms.py`: what `#show` shows, in answers, consequences and projection. It reads `--text` and `aspif` back, with both solvers.
+- `tests/options.py`: which values each option takes, what is said about wrong ones, and how a search ends.
+
+`tests/speed.py CLINGO` gives [the table above](#speed-and-memory-next-to-clingo).
 
 ## Crates
 

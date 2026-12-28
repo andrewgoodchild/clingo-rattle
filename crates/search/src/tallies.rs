@@ -5,6 +5,7 @@
 
 use crate::solver::{Lit, NONE, Solver, Value, negate};
 
+#[derive(Clone)]
 struct Group {
     inputs: Vec<Lit>,
     /// Variables. The first says that at least one input is true.
@@ -15,17 +16,18 @@ struct Group {
     most: usize,
 }
 
+#[derive(Clone)]
 pub struct Tallies {
     groups: Vec<Group>,
     /// The groups that each literal is in.
     users: Vec<Vec<usize>>,
-    /// The group that a variable is an output of, or `NONE`.
-    owners: Vec<usize>,
+    /// The group that a variable is an output of, or `NONE`, and how many outputs come before it.
+    owners: Vec<(usize, usize)>,
     /// The groups that were counted, with places in the trail.
     counted: Vec<(usize, usize)>,
     seen: usize,
-    /// Groups to look at.
-    changed: Vec<usize>,
+    /// Groups with new outputs.
+    fresh: Vec<usize>,
 }
 
 impl Tallies {
@@ -36,7 +38,7 @@ impl Tallies {
             owners: Vec::new(),
             counted: Vec::new(),
             seen: 0,
-            changed: Vec::new(),
+            fresh: Vec::new(),
         }
     }
 
@@ -61,11 +63,11 @@ impl Tallies {
 
     pub fn add_output(&mut self, group: usize, var: usize) {
         while self.owners.len() <= var {
-            self.owners.push(NONE);
+            self.owners.push((NONE, 0));
         }
-        self.owners[var] = group;
+        self.owners[var] = (group, self.groups[group].outputs.len());
         self.groups[group].outputs.push(var);
-        self.changed.push(group);
+        self.fresh.push(group);
     }
 
     /// The groups that need another output: more of their inputs were true, or their last output is one of these literals
@@ -99,75 +101,98 @@ impl Tallies {
         if self.groups.is_empty() {
             return None;
         }
-        loop {
-            while let Some(group) = self.changed.last().copied() {
-                if let Some(it) = self.check(group, solver) {
-                    // It stays in the list, since it wasn't looked at to the end.
+        // These come while only level 0 is open, so what is true by then stays so.
+        while let Some(group) = self.fresh.pop() {
+            for reached in 1..=self.groups[group].count {
+                if let Some(it) = self.reach(group, reached, solver) {
                     return Some(it);
                 }
-                self.changed.pop();
             }
-            if self.seen >= solver.trail.len() {
-                return None;
-            }
+            self.close(group, solver);
+        }
+        while self.seen < solver.trail.len() {
             let lit = solver.trail[self.seen];
+            self.seen += 1;
             if lit < self.users.len() {
-                for &group in self.users[lit].iter() {
+                for i in 0..self.users[lit].len() {
+                    let group = self.users[lit][i];
                     let it = &mut self.groups[group];
                     it.count += 1;
                     it.most = it.most.max(it.count);
-                    self.counted.push((self.seen, group));
-                    self.changed.push(group);
+                    self.counted.push((self.seen - 1, group));
+                }
+                for i in 0..self.users[lit].len() {
+                    let group = self.users[lit][i];
+                    if let Some(it) = self.reach(group, self.groups[group].count, solver) {
+                        return Some(it);
+                    }
+                    self.close(group, solver);
                 }
             }
-            if lit % 2 == 1 && lit / 2 < self.owners.len() && self.owners[lit / 2] != NONE {
-                self.changed.push(self.owners[lit / 2]);
-            }
-            self.seen += 1;
-        }
-    }
-
-    fn check(&self, group: usize, solver: &mut Solver) -> Option<usize> {
-        let it = &self.groups[group];
-        solver.work += it.inputs.len();
-        for i in 0..it.count.min(it.outputs.len()) {
-            let lit = 2 * it.outputs[i];
-            if solver.value(lit) == Value::True {
-                continue;
-            }
-            let mut clause = vec![lit];
-            self.blame(it, i + 1, solver, &mut clause);
-            let clause = solver.store_tally(&clause);
-            if solver.value(lit) == Value::False {
-                return Some(clause);
-            }
-            solver.set(lit, clause);
-        }
-        if it.count < it.outputs.len() && solver.value(2 * it.outputs[it.count]) == Value::False {
-            let mut others = vec![2 * it.outputs[it.count]];
-            self.blame(it, it.count, solver, &mut others);
-            for &lit in it.inputs.iter() {
-                if solver.value(lit) == Value::Open {
-                    let mut clause = vec![negate(lit)];
-                    clause.extend_from_slice(&others);
-                    let clause = solver.store_tally(&clause);
-                    solver.set(negate(lit), clause);
+            if lit % 2 == 1 && lit / 2 < self.owners.len() {
+                let (group, before) = self.owners[lit / 2];
+                if group != NONE && self.groups[group].count == before {
+                    self.close(group, solver);
                 }
             }
         }
         None
     }
 
-    /// Denies as many of the inputs that were counted.
-    fn blame(&self, group: &Group, mut count: usize, solver: &Solver, clause: &mut Vec<Lit>) {
-        for &lit in group.inputs.iter() {
-            if count == 0 {
-                return;
+    /// So many inputs are true, so the output that says so is.
+    fn reach(&self, group: usize, count: usize, solver: &mut Solver) -> Option<usize> {
+        let lit = 2 * *self.groups[group].outputs.get(count.wrapping_sub(1))?;
+        match solver.value(lit) {
+            Value::True => None,
+            Value::Open => {
+                solver.set_for_tally(lit, group, self);
+                None
             }
-            if solver.value(lit) == Value::True && solver.place(lit) < self.seen {
-                clause.push(negate(lit));
-                count -= 1;
+            Value::False => {
+                let clause = self.explain(group, lit, solver, usize::MAX);
+                Some(solver.store_tally(&clause))
             }
         }
+    }
+
+    /// If no more inputs may be true, then the others are false.
+    fn close(&self, group: usize, solver: &mut Solver) {
+        let it = &self.groups[group];
+        match it.outputs.get(it.count) {
+            Some(var) if solver.value(2 * *var) == Value::False => {}
+            _ => return,
+        }
+        solver.work += it.inputs.len();
+        for &lit in it.inputs.iter() {
+            if solver.value(lit) == Value::Open {
+                solver.set_for_tally(negate(lit), group, self);
+            }
+        }
+    }
+
+    /// Why this literal was set, once the trail was as long as this: a clause in which only this one isn't false.
+    pub fn explain(&self, group: usize, lit: Lit, solver: &Solver, length: usize) -> Vec<Lit> {
+        let it = &self.groups[group];
+        let is_known = |it: Lit, value: Value| solver.value(it) == value && solver.place(it) < length;
+        let mut clause = vec![lit];
+        let own = self.owners.get(lit / 2).copied().unwrap_or((NONE, 0));
+        let mut left = if own.0 == group && lit % 2 == 0 {
+            own.1 + 1
+        } else {
+            // The first output that is false says how many may be true.
+            let first = it.outputs.iter().position(|var| is_known(2 * *var, Value::False)).unwrap_or(0);
+            clause.push(2 * it.outputs[first]);
+            first
+        };
+        for &lit in it.inputs.iter() {
+            if left == 0 {
+                break;
+            }
+            if is_known(lit, Value::True) {
+                clause.push(negate(lit));
+                left -= 1;
+            }
+        }
+        clause
     }
 }

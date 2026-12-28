@@ -9,7 +9,7 @@ use crate::join::{Join, Plan, compares, eval};
 use crate::heads::{Disjunction, Given};
 use crate::values::Value;
 use crate::write::{after_colon, literals};
-use crate::{Atom, Grounder, HIDDEN};
+use crate::{Atom, Fate, Grounder, HIDDEN, Line, Top};
 use stable::{Head, Rule};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -183,7 +183,16 @@ impl Grounder {
                     Fold::Min | Fold::Max => 1,
                     _ => match tuple.first().and_then(|it| self.values.number(*it)) {
                         Some(it) if it > 0 || it < 0 && total.fold == Fold::Sum => it,
-                        _ => continue,
+                        Some(0) => continue,
+                        _ => {
+                            let mut text = String::new();
+                            for (i, it) in tuple.iter().enumerate() {
+                                text.push_str(if i == 0 { "" } else { "," });
+                                self.values.show(*it, &mut text);
+                            }
+                            self.values.note(crate::values::UNDEFINED, format!("{}: info: tuple ignored:\n  {text}\n", member.place.text()));
+                            continue;
+                        }
                     },
                 };
                 let place = match places.get(&tuple) {
@@ -664,15 +673,8 @@ impl Grounder {
             pos.iter().all(|it| self.atoms[*it].is_possible) && !neg.iter().any(|it| self.atoms[*it].is_fact)
         };
         for rule in self.rules.iter() {
-            let heads = match &rule.head {
-                Head::Constraint => &[][..],
-                Head::Atom(it) => std::slice::from_ref(it),
-                Head::Among(choice) => &choice.atoms[..],
-            };
-            if can_hold(&rule.pos, &rule.neg) {
-                for it in heads.iter() {
-                    uses[*it].extend_from_slice(&rule.pos);
-                }
+            if self.may_hold(&rule) {
+                rule.each_head(|it| uses[it].extend(rule.pos.iter().map(|it| *it as usize)));
             }
         }
         for it in self.eithers.iter() {
@@ -714,11 +716,8 @@ impl Grounder {
         if !done.is_empty() {
             // The rules that they had are only right without such a loop.
             let first = self.done.0;
-            self.rules.change(|all| {
-                let mut new = all.split_off(first);
-                new.retain(|it| !matches!(&it.head, Head::Atom(it) if done.contains(it)));
-                all.append(&mut new);
-            });
+            let fate = |rule: &Line| if matches!(rule.head, Top::Atom(it) if done.contains(&it)) { Fate::Goes } else { Fate::Stays };
+            self.rules.sift(first, fate, |_| true, |_| true);
             for (head, body) in std::mem::take(&mut self.written) {
                 self.rules.push(Rule { head: Head::Atom(head), pos: body.0, neg: body.1 });
             }

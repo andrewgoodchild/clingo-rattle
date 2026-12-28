@@ -28,6 +28,7 @@ pub struct TheoryElement {
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct TheoryAtom {
+    pub place: crate::Place,
     /// Its name, perhaps with arguments.
     pub name: Term,
     pub elements: Vec<TheoryElement>,

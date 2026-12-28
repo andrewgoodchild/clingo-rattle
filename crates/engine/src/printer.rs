@@ -1,5 +1,6 @@
 //! Writes answers and what became of a search, as clingo does.
 
+use crate::formats::{Style, Variables};
 use crate::{Model, OptMode, Outcome};
 use search::{Effort, Mode};
 
@@ -12,12 +13,11 @@ pub enum Amount {
 }
 
 pub fn amount(text: &str) -> Option<Amount> {
-    match text {
-        "0" => Some(Amount::All),
-        "1" => Some(Amount::Last),
-        "2" => Some(Amount::None),
-        _ => None,
-    }
+    crate::shapes::natural(text).map(|it| match it {
+        0 => Amount::All,
+        1 => Amount::Last,
+        _ => Amount::None,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -34,6 +34,9 @@ const LAST_ROW: &str = "====================================== Accumulation ====
 
 pub struct Printer {
     pub format: Format,
+    /// If the problem has variables and no atoms, what they are. Then `Plain` and `Competition` are both as the format of
+    /// such problems has it.
+    pub variables: Option<Variables>,
     /// With 0, there is only what says something about answers.
     pub verbosity: usize,
     pub models: Amount,
@@ -63,7 +66,9 @@ pub struct Printer {
     /// How many are true, and how many are open.
     consequences: Option<(Mode, usize, usize)>,
     pub outcome: Outcome,
-    pub effort: Effort,
+    effort: Effort,
+    /// How many seconds other threads were at work.
+    helped: f64,
     /// In seconds.
     pub solving: f64,
     pub first: Option<f64>,
@@ -158,6 +163,7 @@ impl Printer {
     pub fn new() -> Printer {
         Printer {
             format: Format::Plain,
+            variables: None,
             verbosity: 1,
             models: Amount::All,
             costs: Amount::All,
@@ -180,43 +186,69 @@ impl Printer {
             consequences: None,
             outcome: Outcome::default(),
             effort: Effort::default(),
+            helped: 0.0,
             solving: 0.0,
             first: None,
         }
     }
 
-    /// `-q`, which may have up to three numbers.
-    pub fn quiet(&mut self, text: &str) -> Result<(), String> {
+    /// Takes note of how much work the last search was.
+    pub fn worked(&mut self, effort: Effort) {
+        self.helped += effort.helped;
+        self.effort = effort;
+    }
+
+    /// `-q`, which may have up to three numbers. It gives `false` if these aren't.
+    pub fn quiet(&mut self, text: &str) -> bool {
         let all: Option<Vec<Amount>> = text.split(',').map(amount).collect();
-        let all = all.filter(|it| it.len() <= 3).ok_or_else(|| format!("'{text}': invalid value for: 'quiet'"))?;
+        let Some(all) = all.filter(|it| it.len() <= 3) else { return false };
         self.models = all[0];
         self.costs = *all.get(1).unwrap_or(&all[0]);
         self.calls = *all.get(2).unwrap_or(&Amount::None);
         self.is_quiet_set = true;
-        Ok(())
+        true
     }
 
     /// `--outf`.
     pub fn set_format(&mut self, text: &str) -> bool {
-        self.format = match text {
-            "0" => Format::Plain,
-            "1" => Format::Competition,
-            "2" => Format::Json,
-            "3" => Format::Silent,
-            _ => return false,
+        let Some(number) = crate::shapes::natural(text) else { return false };
+        self.format = match number {
+            1 => Format::Competition,
+            2 => Format::Json,
+            3 => Format::Silent,
+            _ => Format::Plain,
         };
         true
     }
 
-    /// `--out-atomf`, with one `%s` for the atom.
-    pub fn set_atoms(&mut self, text: &str) -> bool {
-        match text.split_once("%s") {
-            Some((before, after)) if !before.contains('%') && !after.contains('%') => {
-                self.around = (before.to_string(), after.to_string());
-                true
+    /// `--out-atomf`, with `%s` or `%0` for the atom. `%d` is for variables, which have no names, so that it changes
+    /// nothing for atoms.
+    pub fn set_atoms(&mut self, text: &str) -> Result<(), String> {
+        let wrong = |why: &str| Err(format!("cat_atom: Invalid format string - {why}"));
+        let mut parts = vec![String::new()];
+        let mut kind = None;
+        let mut chars = text.chars();
+        while let Some(it) = chars.next() {
+            if it == '\n' {
+                return wrong("new line not allowed");
             }
-            _ => false,
+            let next = if it == '%' { chars.next() } else { Some('%') };
+            match next {
+                None => return wrong("missing format specifier"),
+                Some('%') => parts.last_mut().unwrap().push(it),
+                Some(_) if kind.is_some() => return wrong("too many arguments"),
+                Some(next @ ('s' | 'd' | '0')) => {
+                    kind = Some(next);
+                    parts.push(String::new());
+                }
+                Some(_) => return wrong("invalid format specifier"),
+            }
         }
+        if matches!(kind, None | Some('d')) {
+            return if text.starts_with('-') { Ok(()) } else { wrong("must start with '-'") };
+        }
+        self.around = (parts[0].clone(), parts[1].clone());
+        Ok(())
     }
 
     fn is_json(&self) -> bool {
@@ -225,7 +257,58 @@ impl Printer {
 
     /// What comes before lines that say nothing about answers.
     fn aside(&self) -> &'static str {
-        if self.format == Format::Competition { "% " } else { "" }
+        if self.style().is_some() {
+            "c "
+        } else if self.is_competition() {
+            "% "
+        } else {
+            ""
+        }
+    }
+
+    fn is_competition(&self) -> bool {
+        self.format == Format::Competition && self.variables.is_none()
+    }
+
+    /// How variables are written, unless this is JSON.
+    fn style(&self) -> Option<Style> {
+        if self.is_json() { None } else { self.variables.map(|it| it.style) }
+    }
+
+    /// Each variable with its number, and `-` before it if it is false. Of consequences, only those that are true.
+    fn values(&self, atoms: &[String], variables: Variables, before: &str, is_found: bool) -> Vec<String> {
+        let mut is_true = vec![false; variables.count + 1];
+        for it in atoms.iter().filter_map(|it| it.strip_prefix('x').and_then(|it| it.parse::<usize>().ok())) {
+            if let Some(it) = is_true.get_mut(it) {
+                *it = true;
+            }
+        }
+        let all = (1..=variables.count).filter(|it| !is_found || is_true[*it]);
+        all.map(|it| format!("{}{before}{it}", if is_true[it] { "" } else { "-" })).collect()
+    }
+
+    /// The values on lines that aren't much longer than 70 characters.
+    fn plain_values(&self, all: &[String], style: Style) -> String {
+        // Each on a line of its own starts as the first one does.
+        let more = if self.between == "\n" { "v " } else { "" };
+        let mut out = "v ".to_string();
+        let mut length = 0;
+        for (i, it) in all.iter().enumerate() {
+            if i > 0 && (length < 70 || self.between != " ") {
+                out.push_str(&self.between);
+                out.push_str(more);
+                length += 1;
+            } else if i > 0 {
+                out.push_str("\nv ");
+                length = 0;
+            }
+            out.push_str(it);
+            length += it.len();
+        }
+        if style == Style::Clauses {
+            out.push_str(&format!("{}{more}0", self.between));
+        }
+        out + "\n"
     }
 
     fn comment(&self, text: &str) -> String {
@@ -238,12 +321,15 @@ impl Printer {
 
     /// What comes before all else.
     pub fn head(&mut self, solver: &str, files: &[String]) -> String {
-        if self.format == Format::Competition && !self.is_quiet_set {
-            self.models = Amount::Last;
-            self.costs = Amount::Last;
+        if !self.is_quiet_set {
+            if self.is_competition() || self.style() == Some(Style::Sums) {
+                self.models = Amount::Last;
+            }
+            if self.is_competition() {
+                self.costs = Amount::Last;
+            }
         }
-        let name = |it: &String| if it == "-" { "stdin".to_string() } else { it.clone() };
-        let files: Vec<String> = if files.is_empty() { vec!["stdin".to_string()] } else { files.iter().map(name).collect() };
+        let files: Vec<String> = if files.is_empty() { vec!["stdin".to_string()] } else { files.to_vec() };
         if self.is_json() {
             let mut out = self.json.start("", '{');
             out.push_str(&self.json.value("Solver", &quoted(solver)));
@@ -334,7 +420,10 @@ impl Printer {
         let mut out = it.start("", '{');
         out.push_str(&it.time("Time", self.now));
         if has_model {
-            let all: Vec<String> = atoms.iter().map(|it| quoted(it)).collect();
+            let all: Vec<String> = match self.variables {
+                Some(variables) => self.values(atoms, variables, "", found.is_some()),
+                None => atoms.iter().map(|it| quoted(it)).collect(),
+            };
             out.push_str(&it.list("Value", &all, ", "));
         }
         if let (Some(found), true) = (found, has_costs) {
@@ -347,10 +436,13 @@ impl Printer {
     }
 
     fn plain_model(&mut self, model: &Model, atoms: &[String], found: Option<(usize, usize)>, has_model: bool, has_costs: bool) -> String {
-        let is_competition = self.format == Format::Competition;
+        let is_competition = self.is_competition();
         let number = if model.is_proven { self.optimal } else { model.number };
         let mut out = self.comment(&format!("Answer: {number} (Time: {:.3}s)", self.now));
-        if has_model {
+        if let (true, Some(variables)) = (has_model, self.variables) {
+            let before = if variables.style == Style::Sums { "x" } else { "" };
+            out.push_str(&self.plain_values(&self.values(atoms, variables, before, found.is_some()), variables.style));
+        } else if has_model {
             if is_competition {
                 out.push_str("ANSWER\n");
             }
@@ -372,7 +464,11 @@ impl Printer {
             out.push_str(&format!("{}Consequences: [{count};{}]\n", self.aside(), count + open));
         }
         if has_costs && !model.costs.is_empty() {
-            out.push_str(&format!("{}{}\n", if is_competition { "COST " } else { "Optimization: " }, texts(&model.costs).join(&self.between)));
+            out.push_str(&format!("{}{}\n", match self.style() {
+                Some(_) => "o ",
+                None if is_competition => "COST ",
+                None => "Optimization: ",
+            }, texts(&model.costs).join(&self.between)));
         }
         out
     }
@@ -444,11 +540,12 @@ impl Printer {
     }
 
     fn line(&self, name: &str, text: &str) -> String {
-        if self.format == Format::Competition { format!("% {name:<15}: {text}\n") } else { format!("{name:<13}: {text}\n") }
+        let aside = self.aside();
+        if aside.is_empty() { format!("{name:<13}: {text}\n") } else { format!("{aside}{name:<15}: {text}\n") }
     }
 
     fn is_optimum(&self) -> bool {
-        self.outcome.is_sat && self.outcome.is_exhausted && self.is_optimizing
+        self.outcome.is_sat && self.has_least() && self.is_optimizing
     }
 
     /// Whether what this last found costs is known to be the least.
@@ -458,8 +555,8 @@ impl Printer {
 
     fn plain_summary(&self, is_final: bool, total: f64) -> String {
         let it = &self.outcome;
-        let is_competition = self.format == Format::Competition;
-        let mut out = String::new();
+        let is_competition = self.is_competition();
+        let mut out = if self.style().is_some() { "s ".to_string() } else { String::new() };
         out.push_str(match (it.is_sat, it.is_exhausted) {
             (true, _) if self.is_optimum() => if is_competition { "OPTIMUM\n" } else { "OPTIMUM FOUND\n" },
             (true, _) => if is_competition { "" } else { "SATISFIABLE\n" },
@@ -493,7 +590,11 @@ impl Printer {
             out.push_str(&self.line("Calls", &self.call_count.max(1).to_string()));
         }
         out.push_str(&self.line("Time", &format!("{total:.3}s (Solving: {:.2}s 1st Model: {:.2}s Unsat: 0.00s)", self.solving, self.first.unwrap_or(0.0))));
-        out + &self.line("CPU Time", &format!("{total:.3}s"))
+        out.push_str(&self.line("CPU Time", &format!("{:.3}s", total + self.helped)));
+        if self.effort.threads > 1 {
+            out.push_str(&self.line("Threads", &format!("{:<8} (Winner: {})", self.effort.threads, self.effort.winner)));
+        }
+        out
     }
 
     fn json_summary(&mut self, is_final: bool, total: f64) -> String {
@@ -531,10 +632,15 @@ impl Printer {
             out.push_str(&json.value("Calls", &self.call_count.max(1).to_string()));
         }
         out.push_str(&json.start("Time", '{'));
-        for (name, it) in [("Total", total), ("Solve", self.solving), ("Model", self.first.unwrap_or(0.0)), ("Unsat", 0.0), ("CPU", total)] {
+        for (name, it) in [("Total", total), ("Solve", self.solving), ("Model", self.first.unwrap_or(0.0)), ("Unsat", 0.0), ("CPU", total + self.helped)] {
             out.push_str(&json.time(name, it));
         }
-        out + &json.end()
+        out.push_str(&json.end());
+        if self.effort.threads > 1 {
+            out.push_str(&json.value("Threads", &self.effort.threads.to_string()));
+            out.push_str(&json.value("Winner", &self.effort.winner.to_string()));
+        }
+        out
     }
 
     /// Clingo's exit code.

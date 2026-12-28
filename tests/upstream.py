@@ -89,6 +89,12 @@ def run_module(name, env):
     return done.returncode == 0, f"python {name}: {last(done.stderr)}"
 
 
+def run_own(env):
+    """Our own tests of the module."""
+    done = subprocess.run([sys.executable, HERE / "tests" / "callbacks.py"], env=env, capture_output=True, text=True, timeout=100)
+    return done.returncode == 0, f"python callbacks: {last(done.stderr)}"
+
+
 def run_cpp(env):
     done = subprocess.run([OUT / "tests", "-r", "compact"], env=env, capture_output=True, text=True, timeout=100)
     return done.returncode == 0, f"c++: {last(done.stdout)}"
@@ -132,7 +138,7 @@ def main():
     is_good = True
     with ThreadPoolExecutor(args.jobs) as pool:
         apps = pool.submit(app_tests, args, env)
-        for is_right, text in [pool.submit(run_cpp, env).result(), *pool.map(lambda it: run_module(it, env), MODULES)]:
+        for is_right, text in [pool.submit(run_cpp, env).result(), pool.submit(run_own, env).result(), *pool.map(lambda it: run_module(it, env), MODULES)]:
             is_good = is_good and is_right
             print("ok   " if is_right else "WRONG", text, flush=True)
         found = apps.result()

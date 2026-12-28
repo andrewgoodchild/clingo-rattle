@@ -2596,15 +2596,53 @@ theorem alive_stable (F : AFGround) (I : Model) : F.Stable I ↔ (alive F).Stabl
     exact fun x hm h => not_of_isNever h (hx x hm)
   simp only [AFGround.Stable, e]
 
-/-- Checks a certificate for `P` that is about the ground program `Q`. -/
-def checkAnswers (P Q : Task) (c : Certificate) : Except String Unit := do
-  checkTask P Q
-  match guess Q.costed (groundHeads Q.costed) with
+/-- Checks a certificate that is about the ground program `Q`. The hint has the atoms that `Q` may derive, or more. -/
+def checkFor (Q : Program) (c : Certificate) (hint : List Value) : Except String Unit :=
+  match guess Q hint with
   | .error e => .error s!"the second program: {e}"
-  -- Without `K`, only rules that need an atom which nothing derives are left out.
-  | .ok g => match groundWith { g with K := ∅ } Q.costed with
+  -- Without `K`, only rules that need an atom which isn't in the hint are left out, and such items of aggregates.
+  | .ok g => match groundWith { g with K := ∅ } Q with
     | none => .error "the second program's instances don't check"
     | some F => checkGround (alive F) c
+
+theorem checkFor_sound {Q : Program} {c : Certificate} {hint : List Value} (h : checkFor Q c hint = .ok ()) :
+    ∃ F : AFGround, (∀ J, Q.Stable J ↔ F.Stable J) ∧ checkGround F c = .ok () := by
+  simp only [checkFor] at h
+  split at h
+  · cases h
+  split at h
+  · cases h
+  next F₀ hF => exact ⟨alive F₀, fun J => (groundWith_stable hF J).trans (alive_stable F₀ J), h⟩
+
+/-- The atoms of a ground program that its aggregates are about. -/
+def counted (P : Program) : List Value :=
+  P.flatMap fun r => r.parts.flatMap fun a => a.elements.flatMap fun e => e.cond.flatMap fun
+    | .atom _ t => t.vals fun _ => .inf
+    | _ => []
+
+/-- Checks a certificate for `P` that is about the ground program `Q`. An aggregate of `Q` may have items that can't count,
+since nothing derives their atoms. The certificate may be about the aggregates with or without these. -/
+def checkAnswers (P Q : Task) (c : Certificate) : Except String Unit := do
+  checkTask P Q
+  let heads := groundHeads Q.costed
+  match checkFor Q.costed c heads with
+  | .ok () => .ok ()
+  | .error e => match checkFor Q.costed c (heads ++ counted Q.costed) with
+    | .ok () => .ok ()
+    | .error _ => .error e
+
+theorem checkAnswers_ground {P Q : Task} {c : Certificate} (h : checkAnswers P Q c = .ok ()) :
+    checkTask P Q = .ok () ∧ ∃ F : AFGround, (∀ J, Q.costed.Stable J ↔ F.Stable J) ∧ checkGround F c = .ok () := by
+  simp only [checkAnswers, bind, Except.bind] at h
+  split at h
+  · cases h
+  next hc =>
+  refine ⟨hc, ?_⟩
+  split at h
+  · next h1 => exact checkFor_sound h1
+  · split at h
+    · next h2 => exact checkFor_sound h2
+    · cases h
 
 /-- An answer's atoms, without those that stand for costs. -/
 def plainAtoms (A : List Value) : List Value := A.filter fun a => !a.isCost
@@ -2634,19 +2672,10 @@ structure Shown (P : Task) (c : Certificate) : Prop where
   optima : c.goal = .optima → ∀ I, P.Optimal I → ∃ A ∈ c.answers, Is I (plainAtoms A)
 
 theorem checkAnswers_shown {P Q : Task} {c : Certificate} (h : checkAnswers P Q c = .ok ()) : Shown P c := by
-  simp only [checkAnswers, bind, Except.bind] at h
-  split at h
-  · cases h
-  next hc =>
-  split at h
-  · cases h
-  split at h
-  · cases h
-  next g _ F₀ hF =>
-  generalize hA : alive F₀ = F at h
+  obtain ⟨hc, F, sameF, h⟩ := checkAnswers_ground h
   obtain ⟨hP, _, same⟩ := checkTask_costed hc
   obtain ⟨h1, h2, h3, h4⟩ := checkGround_sound h
-  have toF : ∀ J, P.costed.Stable J ↔ F.Stable J := fun J => (same J).trans ((groundWith_stable hF J).trans (hA ▸ alive_stable F₀ J))
+  have toF : ∀ J, P.costed.Stable J ↔ F.Stable J := fun J => (same J).trans (sameF J)
   generalize hL : atomsOf F = L at h3 h4
   generalize hps : prioritiesOf L = ps at h3 h4
   have nodup : L.Nodup := hL ▸ (Std.HashSet.distinct_toList (m := heads F)).imp fun h e => by simp [e] at h
