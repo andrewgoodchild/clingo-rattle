@@ -258,13 +258,13 @@ Seconds of CPU time and memory at the peak, the best of three runs on a busy com
 | Reachability among 400 nodes, only grounding | 0.40 s, 44 MB | 0.47 s, 30 MB |
 | 400,000 pairs, only grounding | 0.32 s, 49 MB | 0.36 s, 63 MB |
 
-So most hard searches take about one and a half to three times as long as clingo's. This solver uses two ways to the least cost, in turns. That is why the cover is so much faster here, and one reason why the knapsack is slower: one of the ways needs thousands of extra variables there. If that way is still far from the best answer, then it gets a fifth of the time. Preprocessing isn't the reason: without `--eq` and `--sat-prepro`, clingo is as fast on the knapsack, the pigeons and the queens. Much of the rest is the compiler: with `rustc`, the same source took about 25 to 40% less time on four problems.
+So most hard searches take about one and a half to three times as long as clingo's. This solver uses two ways to the least cost, in turns. That is why the cover is so much faster here, and one reason why the knapsack is slower: one of the ways needs thousands of extra variables there. If that way is still far from the best answer, then it gets a fifth of the time. Preprocessing isn't the reason: without `--eq` and `--sat-prepro`, clingo is as fast on the knapsack, the pigeons and the queens. Much of the rest is the compiler: with `rustc`, the same source takes 18% less time on the hard ones of these problems together.
 
 Clingo's default isn't its best for each problem. On random problems with three literals in each constraint, which have no answer, this solver takes about half as long as clingo's default, and two to three times as long as clingo with `--configuration=frumpy`. Like that one, it restarts ever later if answers have no costs, and keeps the clauses that are often of use.
 
 With `-t 4`, two of these random problems take 1.0 and 0.9 seconds by the clock instead of 2.0 and 1.5. 10 pigeons in 9 holes take no less time than with one thread. Clingo gains more: 0.5 and 0.4 seconds instead of 4.0 and 3.6, and 0.3 instead of 0.6 for the pigeons.
 
-Listing a great many answers is slower than in clingo, by about ten times if finding each takes no search. The memory hardly grows with their number, unless `--proof` is given.
+Listing a great many answers takes about as long as in clingo: 7.4 seconds instead of 7.9 for 426,880 answers of about 110 atoms. If they are only counted, with `-q`, it takes twice as long, 3.2 seconds instead of 1.6. The memory hardly grows with their number, unless `--proof` is given.
 
 Nothing larger, such as the problems of the ASP competitions, was tried.
 
@@ -273,20 +273,25 @@ Nothing larger, such as the problems of the ASP competitions, was tried.
 This needs an Apple silicon Mac with Rust, Python 3 and Xcode's command line tools.
 
 ```
-git clone https://github.com/xymoxy/rattle toolchain/rattle
-git -C toolchain/rattle checkout a841c50c11ee0b7308b79d8dcfe4cc46de33b1bd
-toolchain/bootstrap.sh       # builds the compiler from source, which can take hours
+toolchain/bootstrap.sh       # makes our fork of Rattle in ../rattle and builds its compiler, which can take hours
 ./rattle.py build            # compiles build/clingo
-toolchain/libraries.sh       # makes a second compiler for the next two steps, in about half a minute
-./rattle.py build            # compiles build/clingo again, with it
-./rattle.py capi             # compiles build/lib/libclingo.dylib with it, or slower code with the usual one
+./rattle.py capi             # compiles build/lib/libclingo.dylib
 ./rattle.py setup            # checks the logic and the library's contracts, once per compiler
 ./rattle.py prove            # proves crates/stable and crates/minimal
 ./rattle.py library          # proves Rattle's library, in a few minutes and about 7 GB of disk
 ./rattle.py verdict          # links these proofs for tests/verified, and runs it
 ```
 
-[`libraries.patch`](toolchain/libraries.patch) changes four things in Rattle's compiler. It optimizes libraries, which the usual one doesn't yet. It makes better code for Apple silicon: variables stay in registers where the usual one keeps them in memory, and what a failed check needs is out of the way. That makes the solver about 30% faster. The last passes over the code run on several cores, with the same result, so compiling still takes about 14 seconds. And on a Mac, programs free the stack of each thread that has ended; without that, a search with `-t 4` that has many short rounds once grew to 1.9 GB, and takes 7 MB now. Both the command and the library are built that way if the second compiler is there. No proof depends on it.
+The fork has its own repository beside this one, with our changes on the branch `clingo`. It starts from [`xymoxy/rattle`](https://github.com/xymoxy/rattle), and [`rattle.patch`](toolchain/rattle.patch) has all that it changes, so that `bootstrap.sh` can make it anew. After a change there, `python3 -B rattle/bootstrap/macos/rebuild_local.py` builds the compiler three times in about seven minutes, each time with the one before, and accepts it only if the last two are the same. `toolchain/patch.sh` then writes the patch.
+
+What the fork adds:
+
+- It optimizes libraries, which Rattle doesn't yet.
+- It makes better code for Apple silicon: variables stay in registers where Rattle keeps them in memory, also in functions with large frames and for pairs of small numbers. What was loaded or tested before isn't loaded or tested again, a division by a power of two is a shift, and what a failed check needs is out of the way. The last passes over the code run on several cores, with the same result, so compiling takes about 13 seconds.
+- It writes the names of functions into programs and libraries, so that profilers and crash reports can show them.
+- On a Mac, programs free the stack of each thread that has ended. Without that, a search with `-t 4` that has many short rounds once grew to 1.9 GB, and takes 7 MB now.
+
+No proof depends on any of this.
 
 The Lean checker needs [elan](https://github.com/leanprover/elan), which fetches the right version of Lean: `cd lean && lake build`.
 
@@ -296,10 +301,13 @@ The Lean checker needs [elan](https://github.com/leanprover/elan), which fetches
 
 ```
 python3 -m venv venv && venv/bin/pip install clingo
-venv/bin/python tests/compare.py build/clingo --random 1500 --seed 1 -j 6
+./rattle.py build && ./rattle.py build --hasty && ./rattle.py capi
+tests/all.py --seed 1 --clingo CLINGO --python venv/bin/python --source CLINGO_SOURCE --lua LUA_SOURCE
 ```
 
-This gives random programs, and those in `tests/programs`, to both solvers, and compares all of their models, or the optimal ones if they have costs. It skips a program with over 1000, or on which clingo takes over 8 seconds.
+This runs all of the suites below at once, in less than a minute, and says which failed. It leaves out those that lack something. `--scale 5` gives them five times as many random programs, and `./rattle.py test` looks for the rest in `build/reference`. Each can also be run by itself:
+
+`venv/bin/python tests/compare.py build/clingo --random 1500 --seed 1 -j 6` gives random programs, and those in `tests/programs`, to both solvers, and compares all of their models, or the optimal ones if they have costs. It skips a program with over 1000, or on which clingo takes over 8 seconds.
 
 `venv/bin/python tests/ground.py build/clingo` has the Lean checker compare programs with our grounding and clingo's. It also breaks the groundings, and fails if one with different answers is accepted.
 
@@ -324,7 +332,13 @@ These also compare with clingo's command, on random input:
 - `tests/signals.py`: that Ctrl-C, SIGTERM and `--time-limit` end each phase of a run as they should. It needs no clingo.
 - `tests/options.py`: which values each option takes, what is said about wrong ones, and how a search ends.
 
-`tests/codegen.py` checks the patched compiler, by comparing what random programs print with the same programs from `rustc`. A mistake there could make any program wrong, and no proof covers it.
+`tests/trees.py venv/bin/python` compares the syntax trees that clingo's Python module and ours give for the same programs, whole and broken, with all places, comments and messages.
+
+`tests/callbacks.py` calls the library from inside its own callbacks, and checks what each call may do there.
+
+`tests/sanitize.py` isn't part of `tests/all.py`. It compiles the same source with `rustc` and its address sanitizer, and runs programs, clingo's Python tests and `callbacks.py` with that. `tests/sanitize.py thread` does the same with the thread sanitizer and searches by several threads, which start at once and have short rounds there.
+
+`tests/codegen.py` checks our fork's compiler, by comparing what random programs print with the same programs from `rustc`. A mistake there could make any program wrong, and no proof covers it.
 
 `tests/speed.py CLINGO` gives [the table above](#speed-and-memory-next-to-clingo).
 
@@ -332,7 +346,7 @@ These also compare with clingo's command, on random input:
 
 | Crate | What it does |
 |---|---|
-| `text` | Parses programs |
+| `text` | Parses programs into trees, from which it makes rules, and `capi` clingo's syntax trees |
 | `grounder` | Replaces variables by values |
 | `search` | Finds models by conflict-driven clause learning, with loop checks and two ways to the least cost, and writes proofs that it missed none |
 | `stable` | Checks a model, and has the proof |
