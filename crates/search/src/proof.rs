@@ -5,7 +5,7 @@
 //! a reason. If answers have costs, then these clauses hold in every answer that is cheap enough. The rest is an LRAT proof that these clauses contradict each other. It has only the clauses that this needs.
 
 use crate::solver::{Lit, NONE};
-use std::fmt::Write as _;
+use std::io::{Result, Write};
 
 #[derive(Clone)]
 pub enum Why {
@@ -155,15 +155,18 @@ pub struct Names<'a> {
     pub costs: &'a [(usize, i64, i64)],
 }
 
-#[derive(Clone)]
-pub struct Step {
-    pub lits: Vec<Lit>,
-    pub why: Why,
-}
-
+/// What was learned and why, each step packed into bytes, since long searches have many.
+///
+/// A step has a letter for its reason, how many literals it has, these, and what else its reason has. Numbers have seven
+/// bits in each byte, the lowest first, and all bytes but the last have the highest bit set.
 #[derive(Clone)]
 pub struct Log {
-    pub steps: Vec<Step>,
+    /// The steps are in blocks, none of which moves once it is there. No step is in two.
+    blocks: Vec<Vec<u8>>,
+    /// Where each step starts: its block, and in the lower half the place there.
+    starts: Vec<u64>,
+    /// The first empty clause that follows from others, or `NONE`. Some clauses may come after it, which are of no use.
+    end: usize,
     /// For each variable that is set for good, the clause that has just its literal.
     pub units: Vec<usize>,
     /// Each group's literals, which are of variables that came before its outputs.
@@ -172,242 +175,552 @@ pub struct Log {
     pub versions: Vec<Vec<Split>>,
 }
 
+const BLOCK: usize = 1 << 20;
+
+/// The letters that proofs have for reasons. `FOLLOWS` is the only one that they don't have.
+const FOLLOWS: u8 = b'p';
+const LOOP: u8 = b'l';
+const ITEM: u8 = b'i';
+const NEXT: u8 = b'd';
+const COST: u8 = b'o';
+const ANSWER: u8 = b'x';
+
+fn pack(out: &mut Vec<u8>, mut it: usize) {
+    while it >= 128 {
+        out.push((it & 127) as u8 | 128);
+        it >>= 7;
+    }
+    out.push(it as u8);
+}
+
+/// Numbers of a step that are still to be read.
+#[derive(Clone, Copy)]
+struct Packed<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    /// How many `next` gives.
+    left: usize,
+}
+
+impl Packed<'_> {
+    fn read(&mut self) -> usize {
+        let (mut out, mut shift) = (0, 0);
+        while let Some(it) = self.bytes.get(self.at) {
+            self.at += 1;
+            out |= ((*it & 127) as usize) << shift;
+            if *it < 128 {
+                break;
+            }
+            shift += 7;
+        }
+        out
+    }
+}
+
+impl Iterator for Packed<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        Some(self.read())
+    }
+}
+
 impl Log {
     pub fn new() -> Log {
-        Log { steps: Vec::new(), units: Vec::new(), groups: Vec::new(), versions: vec![Vec::new()] }
+        Log { blocks: Vec::new(), starts: Vec::new(), end: NONE, units: Vec::new(), groups: Vec::new(), versions: vec![Vec::new()] }
+    }
+
+    /// How many steps there are.
+    pub fn len(&self) -> usize {
+        self.starts.len()
     }
 
     pub fn push(&mut self, lits: &[Lit], why: Why) -> usize {
-        self.steps.push(Step { lits: lits.to_vec(), why });
-        self.steps.len() - 1
+        let id = self.starts.len();
+        // (a step's numbers are below 2^35, and take at most five bytes)
+        let more = match &why {
+            Why::Loop(all) | Why::Follows(all) => all.len(),
+            _ => 0,
+        };
+        let most = 5 * (lits.len() + more) + 32;
+        if self.blocks.last().is_none_or(|it| it.capacity() - it.len() < most) {
+            self.blocks.push(Vec::with_capacity(most.max(BLOCK)));
+        }
+        let block = self.blocks.len() - 1;
+        let out = &mut self.blocks[block];
+        self.starts.push((block as u64) << 32 | out.len() as u64);
+        out.push(match &why {
+            Why::Meaning => b'm',
+            Why::Rule => b'r',
+            Why::Constraint => b'f',
+            Why::Bounds => b'b',
+            Why::Count => b'c',
+            Why::Item(_, _) => ITEM,
+            Why::Next(_, _) => NEXT,
+            Why::Total => b'w',
+            Why::Answer(_) => ANSWER,
+            Why::Cost(_) => COST,
+            Why::Tally => b'u',
+            Why::Loop(_) => LOOP,
+            Why::Follows(_) => FOLLOWS,
+        });
+        pack(out, lits.len());
+        for lit in lits.iter() {
+            pack(out, *lit);
+        }
+        match &why {
+            Why::Item(a, b) | Why::Next(a, b) => {
+                pack(out, *a);
+                pack(out, *b);
+            }
+            Why::Answer(it) | Why::Cost(it) => pack(out, *it),
+            Why::Loop(all) => {
+                pack(out, all.len());
+                for it in all.iter() {
+                    pack(out, *it);
+                }
+            }
+            Why::Follows(all) => {
+                // How far back each is, since that is mostly less than its number.
+                pack(out, all.len());
+                for it in all.iter() {
+                    pack(out, id - *it);
+                }
+                if lits.is_empty() && self.end == NONE {
+                    self.end = id;
+                }
+            }
+            _ => {}
+        }
+        id
     }
 
-    /// The first empty clause that follows from others, if there is one. Some clauses may come after it, which are of no use.
+    /// The first empty clause that follows from others, if there is one.
     pub fn end(&self) -> Option<usize> {
-        self.steps.iter().position(|it| it.lits.is_empty() && matches!(it.why, Why::Follows(_)))
+        if self.end == NONE { None } else { Some(self.end) }
+    }
+
+    /// The letter for a step's reason, and its literals.
+    fn step(&self, id: usize) -> (u8, Packed<'_>) {
+        let start = self.starts[id];
+        let bytes: &[u8] = &self.blocks[(start >> 32) as usize];
+        let at = start as u32 as usize;
+        let mut out = Packed { bytes, at: at + 1, left: 0 };
+        out.left = out.read();
+        (bytes[at], out)
+    }
+
+    /// What a step's reason has besides its letter, once its literals are read or left out.
+    fn rest<'a>(&self, mut lits: Packed<'a>, kind: u8) -> Packed<'a> {
+        while lits.next().is_some() {}
+        lits.left = match kind {
+            FOLLOWS | LOOP => lits.read(),
+            ITEM | NEXT => 2,
+            COST | ANSWER => 1,
+            _ => 0,
+        };
+        lits
+    }
+
+    pub fn lits(&self, id: usize) -> Vec<Lit> {
+        self.step(id).1.collect()
+    }
+
+    /// The clauses that this one follows from, if that is its reason.
+    pub fn from(&self, id: usize) -> Option<Vec<usize>> {
+        let (kind, lits) = self.step(id);
+        if kind == FOLLOWS { Some(self.rest(lits, kind).map(|it| id - it).collect()) } else { None }
     }
 
     /// Which steps this one needs.
     pub fn used(&self, end: usize) -> Vec<bool> {
-        let mut is_used = vec![false; self.steps.len()];
+        let mut is_used = vec![false; self.len()];
         is_used[end] = true;
-        for i in (0..self.steps.len()).rev() {
-            if let (true, Why::Follows(from)) = (is_used[i], &self.steps[i].why) {
-                for it in from.iter() {
-                    is_used[*it] = true;
+        for i in (0..end + 1).rev() {
+            if !is_used[i] {
+                continue;
+            }
+            let (kind, lits) = self.step(i);
+            if kind == FOLLOWS {
+                for it in self.rest(lits, kind) {
+                    is_used[i - it] = true;
                 }
             }
         }
         is_used
     }
 
-    /// The proof as text, if there is one.
-    pub fn text(&self, meanings: &[Meaning], lists: &[Vec<usize>], names: &Names, goal: &Goal) -> Option<String> {
-        let is_used = self.used(self.end()?);
+    /// Writes the proof, if there is one.
+    pub fn write(&self, meanings: &[Meaning], lists: &[Vec<usize>], names: &Names, goal: &Goal, file: &mut dyn Write) -> Result<()> {
+        let Some(end) = self.end() else { return Ok(()) };
+        let is_used = self.used(end);
 
         // The clauses with other reasons come first, so that the rest is as LRAT has it.
-        let mut place = vec![NONE; self.steps.len()];
-        let (mut first, mut rest) = (Vec::new(), Vec::new());
-        for i in 0..self.steps.len() {
-            if is_used[i] {
-                match &self.steps[i].why {
-                    Why::Follows(_) => rest.push(i),
-                    _ => first.push(i),
+        let mut place = vec![0u32; self.len()];
+        let mut count = 0;
+        for is_first in [true, false] {
+            for i in 0..self.len() {
+                if is_used[i] && (self.step(i).0 != FOLLOWS) == is_first {
+                    count += 1;
+                    place[i] = count;
                 }
-            }
-        }
-        for (i, step) in first.iter().chain(rest.iter()).enumerate() {
-            place[*step] = i + 1;
-        }
-
-        let mut vars = Numbers::new(meanings.len());
-        self.number(&is_used, meanings, &mut vars);
-        let mut groups = Numbers::new(self.groups.len());
-        let mut versions = Numbers::new(self.versions.len());
-        let mut atoms = Numbers::new(names.atoms.len());
-        let mut sums = Numbers::new(names.sums.len());
-        let mut used_lists = Numbers::new(lists.len());
-        let mut clauses = String::new();
-        for i in first.iter() {
-            let step = &self.steps[*i];
-            clauses.push(match &step.why {
-                Why::Meaning => 'm',
-                Why::Rule => 'r',
-                Why::Constraint => 'f',
-                Why::Bounds => 'b',
-                Why::Count => 'c',
-                Why::Item(_, _) => 'i',
-                Why::Next(_, _) => 'd',
-                Why::Total => 'w',
-                Why::Answer(_) => 'x',
-                Why::Cost(_) => 'o',
-                Why::Tally => 'u',
-                _ => 'l',
-            });
-            vars.lits(&step.lits, &mut clauses);
-            if let Why::Loop(group) = &step.why {
-                clauses.push_str(" 0");
-                for atom in group.iter() {
-                    let _ = write!(clauses, " {}", atoms.of(*atom));
-                }
-            }
-            if let Why::Item(sum, at) | Why::Next(sum, at) = &step.why {
-                let _ = write!(clauses, " 0 {} {at}", sums.of(*sum));
-            }
-            if let Why::Cost(version) = &step.why {
-                let _ = write!(clauses, " 0 {}", versions.of(*version));
-            }
-            if let Why::Answer(which) = &step.why {
-                let _ = write!(clauses, " 0 {}", *which + 1);
-            }
-            clauses.push('\n');
-        }
-        let mut lrat = String::with_capacity(rest.len() * 24);
-        for i in rest.iter() {
-            let step = &self.steps[*i];
-            let _ = write!(lrat, "{}", place[*i]);
-            vars.lits(&step.lits, &mut lrat);
-            lrat.push_str(" 0");
-            if let Why::Follows(from) = &step.why {
-                for it in from.iter() {
-                    let _ = write!(lrat, " {}", place[*it]);
-                }
-            }
-            lrat.push_str(" 0\n");
-        }
-
-        let mut costs = String::new();
-        for version in versions.all.iter() {
-            costs.push('v');
-            for step in self.versions[*version].iter() {
-                let _ = write!(costs, " {} {} {}", step.level + 1, groups.of(step.group), step.weight);
-                for var in step.outputs.iter() {
-                    let _ = write!(costs, " {}", vars.of(*var));
-                }
-                costs.push_str(" 0");
-            }
-            costs.push('\n');
-        }
-        let mut variables = String::new();
-        for var in vars.all.iter() {
-            match &meanings[*var] {
-                Meaning::Atom(atom) => {
-                    let _ = writeln!(variables, "a {}", atoms.of(*atom));
-                }
-                Meaning::All(all) => {
-                    variables.push('b');
-                    for (atom, is_true) in all.iter() {
-                        let _ = write!(variables, " {}{}", if *is_true { "" } else { "-" }, atoms.of(*atom));
-                    }
-                    variables.push('\n');
-                }
-                Meaning::Never => variables.push_str("n\n"),
-                Meaning::Count(list, of, least) => {
-                    let _ = writeln!(variables, "c {} {of} {least}", used_lists.of(*list));
-                }
-                Meaning::Tally(group, least) => {
-                    let _ = writeln!(variables, "u {} {least}", groups.of(*group));
-                }
-            }
-        }
-        let mut grouped = String::new();
-        for group in groups.all.iter() {
-            grouped.push('g');
-            vars.lits(&self.groups[*group], &mut grouped);
-            grouped.push('\n');
-        }
-        let mut counted = String::new();
-        for list in used_lists.all.iter() {
-            counted.push('s');
-            for atom in lists[*list].iter() {
-                let _ = write!(counted, " {}", atoms.of(*atom));
-            }
-            counted.push('\n');
-        }
-
-        let (mut answers, mut count) = (String::new(), 0);
-        for step in self.steps.iter() {
-            if let Why::Answer(_) = &step.why {
-                count += 1;
-                answers.push('t');
-                for lit in step.lits.iter() {
-                    if *lit % 2 == 1 {
-                        let _ = write!(answers, " {}", atoms.of(*lit / 2));
-                    }
-                }
-                answers.push('\n');
             }
         }
 
-        if let Goal::Optimum(Some(best)) = goal {
-            count = 1;
-            answers.push('t');
-            for atom in best.iter() {
-                let _ = write!(answers, " {}", atoms.of(*atom));
-            }
-            answers.push('\n');
-        }
+        let mut it = Writer {
+            log: self,
+            meanings,
+            lists,
+            names,
+            goal,
+            is_used,
+            place,
+            vars: Numbers::new(meanings.len()),
+            groups: Numbers::new(self.groups.len()),
+            versions: Numbers::new(self.versions.len()),
+            atoms: Numbers::new(names.atoms.len()),
+            sums: Numbers::new(names.sums.len()),
+            used_lists: Numbers::new(lists.len()),
+        };
+        it.number();
 
-        let mut table = String::new();
-        for atom in atoms.all.iter() {
-            match names.hidden.of(*atom) {
-                Hidden::No if names.costs.binary_search_by_key(atom, |it| it.0).is_ok() => {
-                    let _ = writeln!(table, ":~.{}", names.atoms[*atom]);
-                }
-                Hidden::No => {
-                    let _ = writeln!(table, "{}.", names.atoms[*atom]);
-                }
-                Hidden::Item(sum, at) => {
-                    let _ = writeln!(table, "#item {} {at}", sums.of(sum));
-                }
-                Hidden::Sum(sum, count, least) => {
-                    let _ = writeln!(table, "#sum {} {count} {least}", sums.of(sum));
-                }
-            }
-        }
-        let mut out = String::with_capacity(
-            table.len() + answers.len() + counted.len() + grouped.len() + variables.len() + costs.len() + clauses.len() + lrat.len() + 256,
-        );
-        out.push_str(match goal {
+        // Things get their numbers as they are first used, and what comes first in the file is about what comes later. So
+        // all but the last part is gone through twice.
+        let mut none = Text { file: None, text: Vec::new() };
+        let clauses = it.clauses(&mut none)?;
+        it.costs(&mut none)?;
+        it.variables(&mut none)?;
+        it.grouped(&mut none)?;
+        it.counted(&mut none)?;
+        let answers = it.answers(&mut none)?;
+        it.table(&mut none)?;
+
+        let mut out = Text { file: Some(file), text: Vec::with_capacity(2 * FULL) };
+        out.add(match goal {
             Goal::All | Goal::Optimum(None) => "goal all\n",
             Goal::Optimum(Some(_)) => "goal optimum\n",
             Goal::Optima => "goal optima\n",
         });
-        let _ = writeln!(out, "sums {}", sums.all.len());
-        for sum in sums.all.iter() {
-            let _ = writeln!(out, ":- 0<={}.", names.sums[*sum]);
+        out.head("sums", it.sums.all.len());
+        for sum in it.sums.all.iter() {
+            out.add(":- 0<=");
+            out.add(&names.sums[*sum]);
+            out.add(".\n");
+            out.pass()?;
         }
-        let _ = writeln!(out, "atoms {}", atoms.all.len());
-        out.push_str(&table);
-        for (name, count, text) in [
-            ("answers", count, &answers),
-            ("lists", used_lists.all.len(), &counted),
-            ("groups", groups.all.len(), &grouped),
-            ("variables", vars.all.len(), &variables),
-            ("costs", versions.all.len(), &costs),
-            ("clauses", first.len(), &clauses),
-        ] {
-            let _ = writeln!(out, "{name} {count}");
-            out.push_str(text);
+        out.head("atoms", it.atoms.all.len());
+        it.table(&mut out)?;
+        out.head("answers", answers);
+        it.answers(&mut out)?;
+        out.head("lists", it.used_lists.all.len());
+        it.counted(&mut out)?;
+        out.head("groups", it.groups.all.len());
+        it.grouped(&mut out)?;
+        out.head("variables", it.vars.all.len());
+        it.variables(&mut out)?;
+        out.head("costs", it.versions.all.len());
+        it.costs(&mut out)?;
+        out.head("clauses", clauses);
+        it.clauses(&mut out)?;
+        out.add("proof\n");
+        it.follows(&mut out)?;
+        out.flush()
+    }
+}
+
+/// How much text is kept until it goes to the file.
+const FULL: usize = 1 << 16;
+
+/// Text on its way to a file, or to nowhere.
+struct Text<'a> {
+    file: Option<&'a mut dyn Write>,
+    text: Vec<u8>,
+}
+
+impl Text<'_> {
+    fn add(&mut self, it: &str) {
+        if self.file.is_some() {
+            self.text.extend_from_slice(it.as_bytes());
         }
-        out.push_str("proof\n");
-        out.push_str(&lrat);
-        Some(out)
+    }
+
+    fn number(&mut self, mut it: usize) {
+        if self.file.is_none() {
+            return;
+        }
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (it % 10) as u8;
+            it /= 10;
+            if it == 0 {
+                break;
+            }
+        }
+        self.text.extend_from_slice(&digits[at..]);
+    }
+
+    /// A blank and a number.
+    fn then(&mut self, it: usize) {
+        self.add(" ");
+        self.number(it);
+    }
+
+    fn head(&mut self, name: &str, count: usize) {
+        self.add(name);
+        self.then(count);
+        self.add("\n");
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if let Some(file) = &mut self.file {
+            file.write_all(&self.text)?;
+        }
+        self.text.clear();
+        Ok(())
+    }
+
+    /// Writes what there is once it is enough.
+    fn pass(&mut self) -> Result<()> {
+        if self.text.len() < FULL { Ok(()) } else { self.flush() }
+    }
+}
+
+/// The parts of a proof. Each gives numbers to what it is the first to use.
+struct Writer<'a> {
+    log: &'a Log,
+    meanings: &'a [Meaning],
+    lists: &'a [Vec<usize>],
+    names: &'a Names<'a>,
+    goal: &'a Goal,
+    is_used: Vec<bool>,
+    /// The number of each clause in the proof.
+    place: Vec<u32>,
+    vars: Numbers,
+    groups: Numbers,
+    versions: Numbers,
+    atoms: Numbers,
+    sums: Numbers,
+    used_lists: Numbers,
+}
+
+impl Writer<'_> {
+    /// The clauses that hold for other reasons than that they follow. It gives how many there are.
+    fn clauses(&mut self, out: &mut Text) -> Result<usize> {
+        let mut count = 0;
+        for i in 0..self.log.len() {
+            if !self.is_used[i] {
+                continue;
+            }
+            let (kind, lits) = self.log.step(i);
+            if kind == FOLLOWS {
+                continue;
+            }
+            count += 1;
+            if out.file.is_some() {
+                out.text.push(kind);
+                self.vars.lits(lits, out);
+            }
+            let mut rest = self.log.rest(lits, kind);
+            if rest.left > 0 || kind == LOOP {
+                out.add(" 0");
+            }
+            match kind {
+                LOOP => {
+                    for atom in rest {
+                        out.then(self.atoms.of(atom));
+                    }
+                }
+                ITEM | NEXT => {
+                    out.then(self.sums.of(rest.read()));
+                    out.then(rest.read());
+                }
+                COST => out.then(self.versions.of(rest.read())),
+                ANSWER => out.then(rest.read() + 1),
+                _ => {}
+            }
+            out.add("\n");
+            out.pass()?;
+        }
+        Ok(count)
+    }
+
+    /// The clauses that follow from others, as LRAT has them.
+    fn follows(&mut self, out: &mut Text) -> Result<()> {
+        for i in 0..self.log.len() {
+            if !self.is_used[i] {
+                continue;
+            }
+            let (kind, lits) = self.log.step(i);
+            if kind != FOLLOWS {
+                continue;
+            }
+            out.number(self.place[i] as usize);
+            self.vars.lits(lits, out);
+            out.add(" 0");
+            for it in self.log.rest(lits, kind) {
+                out.then(self.place[i - it] as usize);
+            }
+            out.add(" 0\n");
+            out.pass()?;
+        }
+        Ok(())
+    }
+
+    fn costs(&mut self, out: &mut Text) -> Result<()> {
+        for version in self.versions.all.iter() {
+            out.add("v");
+            for step in self.log.versions[*version].iter() {
+                out.then(step.level + 1);
+                out.then(self.groups.of(step.group));
+                out.add(&format!(" {}", step.weight));
+                for var in step.outputs.iter() {
+                    out.then(self.vars.of(*var));
+                }
+                out.add(" 0");
+            }
+            out.add("\n");
+            out.pass()?;
+        }
+        Ok(())
+    }
+
+    fn variables(&mut self, out: &mut Text) -> Result<()> {
+        for var in self.vars.all.iter() {
+            match &self.meanings[*var] {
+                Meaning::Atom(atom) => {
+                    out.add("a");
+                    out.then(self.atoms.of(*atom));
+                }
+                Meaning::All(all) => {
+                    out.add("b");
+                    for (atom, is_true) in all.iter() {
+                        out.add(if *is_true { " " } else { " -" });
+                        out.number(self.atoms.of(*atom));
+                    }
+                }
+                Meaning::Never => out.add("n"),
+                Meaning::Count(list, of, least) => {
+                    out.add("c");
+                    out.then(self.used_lists.of(*list));
+                    out.then(*of);
+                    out.then(*least);
+                }
+                Meaning::Tally(group, least) => {
+                    out.add("u");
+                    out.then(self.groups.of(*group));
+                    out.then(*least);
+                }
+            }
+            out.add("\n");
+            out.pass()?;
+        }
+        Ok(())
+    }
+
+    fn grouped(&mut self, out: &mut Text) -> Result<()> {
+        for group in self.groups.all.iter() {
+            out.add("g");
+            self.vars.lits(self.log.groups[*group].iter().copied(), out);
+            out.add("\n");
+            out.pass()?;
+        }
+        Ok(())
+    }
+
+    fn counted(&mut self, out: &mut Text) -> Result<()> {
+        for list in self.used_lists.all.iter() {
+            out.add("s");
+            for atom in self.lists[*list].iter() {
+                out.then(self.atoms.of(*atom));
+            }
+            out.add("\n");
+            out.pass()?;
+        }
+        Ok(())
+    }
+
+    /// It gives how many there are.
+    fn answers(&mut self, out: &mut Text) -> Result<usize> {
+        let mut count = 0;
+        for i in 0..self.log.len() {
+            let (kind, lits) = self.log.step(i);
+            if kind != ANSWER {
+                continue;
+            }
+            count += 1;
+            out.add("t");
+            for lit in lits {
+                if lit % 2 == 1 {
+                    out.then(self.atoms.of(lit / 2));
+                }
+            }
+            out.add("\n");
+            out.pass()?;
+        }
+        if let Goal::Optimum(Some(best)) = self.goal {
+            count = 1;
+            out.add("t");
+            for atom in best.iter() {
+                out.then(self.atoms.of(*atom));
+            }
+            out.add("\n");
+        }
+        Ok(count)
+    }
+
+    fn table(&mut self, out: &mut Text) -> Result<()> {
+        for atom in self.atoms.all.iter() {
+            match self.names.hidden.of(*atom) {
+                Hidden::No => {
+                    if self.names.costs.binary_search_by_key(atom, |it| it.0).is_ok() {
+                        out.add(":~.");
+                        out.add(&self.names.atoms[*atom]);
+                    } else {
+                        out.add(&self.names.atoms[*atom]);
+                        out.add(".");
+                    }
+                }
+                Hidden::Item(sum, at) => {
+                    out.add("#item");
+                    out.then(self.sums.of(sum));
+                    out.then(at);
+                }
+                Hidden::Sum(sum, count, least) => {
+                    out.add("#sum");
+                    out.then(self.sums.of(sum));
+                    out.add(&format!(" {count} {least}"));
+                }
+            }
+            out.add("\n");
+            out.pass()?;
+        }
+        Ok(())
     }
 
     /// Numbers all variables that the proof needs, the older ones first, so that groups are about earlier variables.
-    fn number(&self, is_used: &[bool], meanings: &[Meaning], vars: &mut Numbers) {
+    fn number(&mut self) {
+        let (log, meanings) = (self.log, self.meanings);
         let mut is_needed = vec![false; meanings.len()];
-        let mut is_named = vec![false; self.versions.len()];
-        for (step, _) in self.steps.iter().zip(is_used.iter()).filter(|it| *it.1) {
-            for lit in step.lits.iter() {
-                is_needed[*lit / 2] = true;
+        let mut is_named = vec![false; log.versions.len()];
+        for i in 0..log.len() {
+            if !self.is_used[i] {
+                continue;
             }
-            if let Why::Cost(version) = &step.why {
-                is_named[*version] = true;
+            let (kind, lits) = log.step(i);
+            for lit in lits {
+                is_needed[lit / 2] = true;
+            }
+            if kind == COST {
+                is_named[log.rest(lits, kind).read()] = true;
             }
         }
-        for (version, _) in self.versions.iter().zip(is_named.iter()).filter(|it| *it.1) {
+        for (version, _) in log.versions.iter().zip(is_named.iter()).filter(|it| *it.1) {
             for step in version.iter() {
                 for var in step.outputs.iter() {
                     is_needed[*var] = true;
@@ -416,14 +729,14 @@ impl Log {
         }
         for var in (0..meanings.len()).rev() {
             if let (true, Meaning::Tally(group, _)) = (is_needed[var], &meanings[var]) {
-                for lit in self.groups[*group].iter() {
+                for lit in log.groups[*group].iter() {
                     is_needed[*lit / 2] = true;
                 }
             }
         }
         for var in 0..meanings.len() {
             if is_needed[var] {
-                vars.of(var);
+                self.vars.of(var);
             }
         }
     }
@@ -448,9 +761,10 @@ impl Numbers {
         self.of[it]
     }
 
-    fn lits(&mut self, lits: &[Lit], out: &mut String) {
-        for lit in lits.iter() {
-            let _ = write!(out, "{}{}", if *lit % 2 == 0 { " " } else { " -" }, self.of(*lit / 2));
+    fn lits(&mut self, lits: impl Iterator<Item = Lit>, out: &mut Text) {
+        for lit in lits {
+            out.add(if lit % 2 == 0 { " " } else { " -" });
+            out.number(self.of(lit / 2));
         }
     }
 }

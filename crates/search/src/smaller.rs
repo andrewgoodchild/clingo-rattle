@@ -132,7 +132,7 @@ pub fn find(rules: &[Rule], eithers: &[Either], model: &[bool], stop: &dyn Fn() 
         let mut lits: Vec<Lit> = heads.iter().map(|it| 2 * var_of[*it]).collect();
         lits.extend(body.iter().map(|it| 2 * var_of[*it] + 1));
         if let Some(log) = &solver.log {
-            sources.push((log.steps.len(), source));
+            sources.push((log.len(), source));
         }
         solver.add(&lits, Why::Rule);
     };
@@ -183,8 +183,8 @@ pub fn find(rules: &[Rule], eithers: &[Either], model: &[bool], stop: &dyn Fn() 
 /// What the log's last clause, which is empty, needs.
 fn steps(log: &Log, sources: &[(usize, (Kind, usize, usize))], named: &[usize]) -> Vec<Step> {
     // The last clause is the one that this wants to know about.
-    let is_used = log.used(log.end().unwrap_or(log.steps.len() - 1));
-    let mut from: Vec<Option<(Kind, usize, usize)>> = vec![None; log.steps.len()];
+    let is_used = log.used(log.end().unwrap_or(log.len() - 1));
+    let mut from: Vec<Option<(Kind, usize, usize)>> = vec![None; log.len()];
     for (at, source) in sources.iter() {
         // (a demand that holds anyway left no trace, so the next one has its place)
         if *at < from.len() {
@@ -193,26 +193,27 @@ fn steps(log: &Log, sources: &[(usize, (Kind, usize, usize))], named: &[usize]) 
     }
     let mut out = Vec::new();
     let mut values = vec![Value::Open; 2 * named.len()];
-    for (i, step) in log.steps.iter().enumerate() {
-        let Why::Follows(clauses) = &step.why else {
-            continue;
-        };
+    for i in 0..log.len() {
         if !is_used[i] {
             continue;
         }
+        let Some(clauses) = log.from(i) else {
+            continue;
+        };
+        let learned = log.lits(i);
         let mut set: Vec<Lit> = Vec::new();
         let mut put = |values: &mut Vec<Value>, lit: Lit| {
             values[lit] = Value::True;
             values[negate(lit)] = Value::False;
             set.push(lit);
         };
-        for lit in step.lits.iter() {
+        for lit in learned.iter() {
             put(&mut values, negate(*lit));
         }
         let mut inferences = Vec::new();
         let mut clash = 0;
         for clause in clauses.iter() {
-            let lits = &log.steps[*clause].lits;
+            let lits = log.lits(*clause);
             if lits.iter().any(|it| values[*it] == Value::True) {
                 continue;
             }
@@ -234,7 +235,7 @@ fn steps(log: &Log, sources: &[(usize, (Kind, usize, usize))], named: &[usize]) 
             values[negate(lit)] = Value::Open;
         }
         let (mut body, mut heads) = (Vec::new(), Vec::new());
-        for lit in step.lits.iter() {
+        for lit in learned.iter() {
             if lit % 2 == 1 { &mut body } else { &mut heads }.push(named[*lit / 2]);
         }
         from[i] = Some((Kind::Step, out.len(), 0));

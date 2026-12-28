@@ -648,7 +648,7 @@ fn luby(mut i: usize) -> usize {
 }
 
 impl<'a> Search<'a> {
-    /// With `is_proving`, `proof` can tell why there are no more answers. If answers have costs, each is cheaper than the
+    /// With `is_proving`, `write_proof` can tell why there are no more answers. If answers have costs, each is cheaper than the
     /// one before.
     pub fn new(rules: &'a [Rule], eithers: &'a [Either], names: &'a Names<'a>, is_proving: bool) -> Search<'a> {
         Search::with(rules, eithers, names, is_proving, Setup::default())
@@ -907,12 +907,17 @@ impl<'a> Search<'a> {
         loops.iter().map(|it| way.inner_of(&way.in_inner.iter().copied().filter(|atom| way.loop_of[*atom] == *it).collect::<Vec<usize>>()).text()).collect()
     }
 
-    /// A proof that there are no more answers, once `next` has found none.
-    pub fn proof(&self) -> Option<String> {
+    /// Whether it can prove that there are no more answers, once `next` has found none.
+    pub fn has_proof(&self) -> bool {
+        self.ways[self.now].solver.log.as_ref().is_some_and(|it| it.end().is_some())
+    }
+
+    /// Writes that proof.
+    pub fn write_proof(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
         let way = &self.ways[self.now];
         match &way.solver.log {
-            Some(log) => log.text(&way.meanings, &way.lists, self.names, &way.goal),
-            None => None,
+            Some(log) => log.write(&way.meanings, &way.lists, self.names, &way.goal, out),
+            None => Ok(()),
         }
     }
 }

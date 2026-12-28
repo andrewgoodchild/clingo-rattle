@@ -136,17 +136,14 @@ impl App {
         self.out.flush()?;
         self.watch.rest(Some(self.printer.clone()));
         if let Some(file) = &self.proof {
-            match solving.search.proof() {
-                Some(proof) => std::fs::write(file, &proof).map_err(|error| format!("{file}: {error}"))?,
-                None if solving.outcome.is_exhausted => {
-                    if !self.is_quiet {
-                        eprintln!("no proof is written, since there is none for consequences and projected answers yet");
-                    }
-                }
-                None => {
-                    if !self.is_quiet {
-                        eprintln!("no proof is written, since there may be more answers; with 0, this finds all");
-                    }
+            if solving.search.has_proof() {
+                let written = std::fs::File::create(file).and_then(|mut it| solving.search.write_proof(&mut it));
+                written.map_err(|error| format!("{file}: {error}"))?;
+            } else if !self.is_quiet {
+                if solving.outcome.is_exhausted {
+                    eprintln!("no proof is written, since there is none for consequences and projected answers yet");
+                } else {
+                    eprintln!("no proof is written, since there may be more answers; with 0, this finds all");
                 }
             }
         }
