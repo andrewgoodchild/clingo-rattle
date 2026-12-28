@@ -235,6 +235,7 @@ As with the command, every answer that the library gives has passed the proved c
 - **Negative weights in a head's `#sum+`.** Clingo says that it ignores such a tuple, and then counts it. Here its atom can't be chosen if there is a guard.
 - **Consequences of programs with costs.** With `-e brave` or `-e cautious`, these are about all cheapest answers here. In clingo they depend on the order in which it finds answers, and it warns about that.
 - **Dropping settled atoms while an external one is open.** Between two calls, clingo drops atoms that it has found to be false. Here that waits until all external atoms are released, since what is settled may depend on them. So a statement such as `#external e : s.` may still find `s` here.
+- **Changing a control from inside.** A `@` function, an observer, a logger or a propagator's `init` may read its control, but not add to it, ground or solve: that gives an error. Clingo allows some of this, and crashes for the rest. During a search, `add` and what only the next call needs work as in clingo.
 - **The form of `--text`.** Choices are printed one atom at a time, and aggregates where they are used, not as `#delayed`.
 - **Clingo's C++ classes** behind the C interface, such as `libgringo` and `libclasp`. Programs that link with these directly need the original.
 - **Platforms** other than macOS on Apple silicon.

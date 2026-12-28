@@ -817,7 +817,7 @@ impl Control {
 }
 
 /// Whether `source` starts with an ASPIF header (`asp <digits> ...`) rather than an ASP predicate named `asp`.
-pub(crate) fn is_aspif_header(source: &str) -> bool {
+pub fn is_aspif_header(source: &str) -> bool {
     source
         .strip_prefix("asp ")
         .is_some_and(|rest| rest.trim_start_matches(' ').starts_with(|c: char| c.is_ascii_digit()))

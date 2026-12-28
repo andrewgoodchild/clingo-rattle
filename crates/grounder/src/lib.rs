@@ -1327,6 +1327,12 @@ impl Grounder {
         self.atoms[id].is_possible
     }
 
+    /// The name of an atom and its arguments, unless it has no name.
+    pub fn parts_of(&self, id: usize) -> Option<(&str, &[u32])> {
+        let it = &self.atoms[id];
+        if it.pred() >= THEORY { None } else { Some((&self.preds.names[it.pred()].0, self.tables[it.pred()].row(it.row))) }
+    }
+
     /// An atom as a term, unless it has no name.
     pub fn value_of(&mut self, id: usize) -> Option<u32> {
         let it = &self.atoms[id];

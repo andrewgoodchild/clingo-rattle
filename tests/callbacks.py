@@ -145,5 +145,133 @@ class Externals(unittest.TestCase):
         self.assertEqual(sorted(sorted(it.split()) for it in found), [["k", "s"], ["s"]])
 
 
+class Inside(unittest.TestCase):
+    """Functions that are called while the control is in the middle of something, and that call it back.
+
+    Clingo itself crashes for some of these. Here a change is refused, or waits for the end of the search."""
+
+    CHANGES = {
+        "ground": lambda control: control.ground([("more", [])]),
+        "solve": lambda control: control.solve(),
+        "assign": lambda control: control.assign_external(clingo.Function("e"), True),
+        "release": lambda control: control.release_external(clingo.Function("e")),
+        "backend": lambda control: control.backend().__enter__(),
+    }
+    LOOKS = {
+        "atoms": lambda control: [str(it.symbol) for it in control.symbolic_atoms],
+        "find": lambda control: control.symbolic_atoms[clingo.Function("new", [clingo.Number(77)])],
+        "theory": lambda control: list(control.theory_atoms),
+        "constant": lambda control: control.get_const("n"),
+        "cleanup": lambda control: control.cleanup(),
+    }
+
+    def run_from(self, place, act):
+        """Calls this once from inside, and then checks that the control still works."""
+        control = clingo.Control(["0"], logger=lambda *_: fire("logger"))
+        seen = []
+
+        def fire(where):
+            if where == place and not seen:
+                seen.append(None)
+                try:
+                    act(control)
+                    seen[0] = "done"
+                except RuntimeError as error:
+                    seen[0] = str(error)
+
+        class Observer:
+            def rule(self, *_):
+                fire("observer")
+
+        class Propagator:
+            def init(self, init):
+                for it in init.symbolic_atoms:
+                    init.add_watch(init.solver_literal(it.literal))
+                fire("init")
+
+            def propagate(self, control, changes):
+                fire("propagate")
+
+            def check(self, control):
+                fire("check")
+
+        class Context:
+            def f(self, it):
+                fire("function")
+                return it
+
+        if place == "observer":
+            control.register_observer(Observer())
+        if place in ("init", "propagate", "check"):
+            control.register_propagator(Propagator())
+        control.add("base", [], "#const n = 3. {a(1..n)}. #external e. b(@f(X)) :- X = 1..3. c :- not unknown.")
+        control.add("more", [], "{d(1..100)}.")
+        control.ground([("base", [])], context=Context())
+        control.solve(on_model=lambda _: fire("model"), on_finish=lambda _: fire("finish"), on_statistics=lambda *_: fire("statistics"))
+        self.assertEqual(len(seen), 1, place)
+        found = []
+        control.solve(on_model=lambda it: found.append(str(it)))
+        self.assertEqual(len(set(found)), 8)
+        return seen[0]
+
+    PLACES = ("function", "logger", "observer", "init", "propagate", "check", "model", "finish", "statistics")
+
+    def test_changes(self):
+        for place in self.PLACES:
+            for name, act in self.CHANGES.items():
+                with self.subTest(place=place, act=name):
+                    self.assertIn("the control must not be changed" if place in self.PLACES[:4] else "not supported while solving", self.run_from(place, act))
+
+    def test_looks(self):
+        for place in self.PLACES:
+            for name, act in self.LOOKS.items():
+                with self.subTest(place=place, act=name):
+                    self.assertEqual(self.run_from(place, act), "done")
+
+    def test_later(self):
+        """What only the next call needs is allowed while a search goes on."""
+        control = clingo.Control(["0"])
+        control.add("base", [], "{a; b}. #minimize{1 : a}.")
+        control.ground([("base", [])])
+        with control.solve(yield_=True) as handle:
+            for _ in handle:
+                control.add("more", [], "c.")
+                control.remove_minimize()
+        control.ground([("more", [])])
+        found = []
+        control.solve(on_model=lambda it: found.append(it.cost))
+        self.assertEqual(found, [[]] * 4)
+
+    def test_handle(self):
+        """A search can't wait for itself."""
+        for is_async in (False, True):
+            control = clingo.Control(["0"])
+            control.add("base", [], "{a(1..3)}.")
+            control.ground([("base", [])])
+            handles, seen = [], []
+
+            def on_finish(_):
+                if handles:
+                    handles[0].cancel()
+                    handles[0].wait()
+                    seen.append(str(handles[0].get()))
+
+            handles.append(control.solve(yield_=True, async_=is_async, on_finish=on_finish))
+            with handles[0] as handle:
+                self.assertEqual(len(list(handle)), 8)
+            self.assertEqual(seen, ["SAT"])
+
+    def test_lookups_beside_search(self):
+        control = clingo.Control(["0"])
+        control.add("base", [], "{a(f(1..9))}.")
+        control.ground([("base", [])])
+        with control.solve(async_=True, on_model=lambda it: it.symbols(atoms=True)) as handle:
+            count = 0
+            while not handle.wait(0):
+                count += 1
+                self.assertIsNone(control.symbolic_atoms[clingo.Function("none", [clingo.Number(count)])])
+                self.assertEqual(len([str(it.symbol) for it in control.symbolic_atoms]), 9)
+
+
 if __name__ == "__main__":
     unittest.main()

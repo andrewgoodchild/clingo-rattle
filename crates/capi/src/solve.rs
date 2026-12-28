@@ -2,7 +2,7 @@
 //! doesn't want to wait.
 
 use crate::app;
-use crate::control::{Ctl, ctl};
+use crate::control::{Busy, Ctl, ctl};
 use crate::crew::Threads;
 use crate::glue::*;
 use crate::propagate::{Adapter, taken};
@@ -93,6 +93,10 @@ pub struct Handle {
     core: Vec<i32>,
     bits: u32,
     is_over: AtomicBool,
+    /// The user was told of the end, too.
+    is_told: AtomicBool,
+    /// Without a thread, whether the search goes on now.
+    is_stepping: AtomicBool,
     is_cancelled: AtomicBool,
     /// The user wants no more models.
     is_enough: bool,
@@ -122,6 +126,15 @@ impl Handle {
         self.is_over.load(Ordering::Acquire)
     }
 
+    pub fn is_told(&self) -> bool {
+        self.is_told.load(Ordering::Acquire)
+    }
+
+    /// Whether this call comes from a function that the search itself has called.
+    pub fn is_inside(&self) -> bool {
+        if self.monitor.is_null() { self.is_stepping.load(Ordering::SeqCst) } else { unsafe { glue_thread_is_own(self.monitor) } }
+    }
+
     fn is_cancelled(&self) -> bool {
         self.is_cancelled.load(Ordering::Acquire)
     }
@@ -144,6 +157,12 @@ impl Handle {
 
     /// Searches for the next model. Once there is none, the search is over.
     fn step(&mut self) {
+        self.is_stepping.store(true, Ordering::SeqCst);
+        self.advance();
+        self.is_stepping.store(false, Ordering::SeqCst);
+    }
+
+    fn advance(&mut self) {
         self.model = None;
         if self.is_over() {
             return;
@@ -225,6 +244,13 @@ impl Handle {
         if self.is_over() {
             return;
         }
+        let was_stepping = self.is_stepping.swap(true, Ordering::SeqCst);
+        self.end();
+        self.is_stepping.store(was_stepping, Ordering::SeqCst);
+        self.is_told.store(true, Ordering::Release);
+    }
+
+    fn end(&mut self) {
         let outcome = self.run.solving().outcome;
         if outcome.is_exhausted {
             self.bits |= EXHAUSTED;
@@ -306,6 +332,9 @@ impl Handle {
 
     /// Without a thread, searches until there is a model to see or the search is over.
     fn wait(&mut self) {
+        if self.is_inside() {
+            return;
+        }
         if self.monitor.is_null() {
             if self.model.is_none() && !self.is_over() {
                 self.step();
@@ -323,6 +352,9 @@ impl Handle {
     }
 
     fn resume(&mut self) {
+        if self.is_inside() {
+            return;
+        }
         if self.monitor.is_null() {
             self.pass();
             return;
@@ -348,6 +380,10 @@ impl Handle {
         self.is_cancelled.store(true, Ordering::Release);
         if !self.is_over() {
             self.ctl().stop.store(true, Ordering::Relaxed);
+        }
+        if self.is_inside() {
+            // The search ends once it goes on.
+            return;
         }
         if self.monitor.is_null() {
             self.pass();
@@ -426,9 +462,31 @@ impl Ctl {
     }
 
     fn solve(&mut self, mode: u32, assumptions: &[i32], notify: u64, data: u64) -> Done<*mut Handle> {
-        if self.is_solving() {
-            return wrong("solve must not be called during solving");
+        self.check_idle()?;
+        self.catch_up();
+        let it = self.during(Busy::Starting, |it| it.start(mode, assumptions, notify, data))?;
+        self.handle = it;
+        let handle = unsafe { &mut *it };
+        if mode & ASYNC != 0 {
+            handle.monitor = glue_monitor_new();
+            let f: unsafe extern "C" fn(u64) = run_thread();
+            handle.has_thread = !handle.monitor.is_null() && unsafe { glue_thread_start(handle.monitor, std::mem::transmute(f), it as u64) };
+            if !handle.has_thread {
+                handle.is_over.store(true, Ordering::Release);
+                handle.is_told.store(true, Ordering::Release);
+                handle.is_ready = true;
+                handle.error = Some(Fail { code: RUNTIME, text: "a thread could not be started".to_string() });
+            }
+        } else if mode & YIELD == 0 {
+            while !handle.is_over() {
+                handle.step();
+                handle.pass();
+            }
         }
+        Ok(it)
+    }
+
+    fn start(&mut self, mode: u32, assumptions: &[i32], notify: u64, data: u64) -> Done<*mut Handle> {
         let mut request = Request::default();
         for it in assumptions.iter() {
             // An atom that isn't there is false.
@@ -488,6 +546,8 @@ impl Ctl {
             core: Vec::new(),
             bits: 0,
             is_over: AtomicBool::new(false),
+            is_told: AtomicBool::new(false),
+            is_stepping: AtomicBool::new(false),
             is_cancelled: AtomicBool::new(self.is_replaced || !app::is_solving(self.app)),
             is_enough: self.is_replaced || !app::is_solving(self.app),
             error: None,
@@ -508,23 +568,6 @@ impl Ctl {
             let search = &mut (*it).run.solving().search;
             search.simplify();
             self.fixed = search.settled().cloned().unwrap_or_default();
-        }
-        self.handle = it;
-        let handle = unsafe { &mut *it };
-        if mode & ASYNC != 0 {
-            handle.monitor = glue_monitor_new();
-            let f: unsafe extern "C" fn(u64) = run_thread();
-            handle.has_thread = !handle.monitor.is_null() && unsafe { glue_thread_start(handle.monitor, std::mem::transmute(f), it as u64) };
-            if !handle.has_thread {
-                handle.is_over.store(true, Ordering::Release);
-                handle.is_ready = true;
-                handle.error = Some(Fail { code: RUNTIME, text: "a thread could not be started".to_string() });
-            }
-        } else if mode & YIELD == 0 {
-            while !handle.is_over() {
-                handle.step();
-                handle.pass();
-            }
         }
         Ok(it)
     }
@@ -574,6 +617,10 @@ pub unsafe extern "C" fn clingo_solve_handle_get(it: *mut Handle, out: *mut u32)
 pub unsafe extern "C" fn clingo_solve_handle_wait(it: *mut Handle, timeout: f64, out: *mut bool) {
     let it = unsafe { &mut *it };
     unsafe { *out = true };
+    if it.is_inside() {
+        unsafe { *out = it.is_over() };
+        return;
+    }
     if it.monitor.is_null() {
         return it.wait();
     }
@@ -648,6 +695,9 @@ pub unsafe extern "C" fn clingo_solve_handle_cancel(it: *mut Handle) -> bool {
 #[inline(never)]
 pub unsafe extern "C" fn clingo_solve_handle_close(it: *mut Handle) -> bool {
     unsafe {
+        if (*it).is_inside() {
+            return done(wrong("a search can't be closed from inside"));
+        }
         (*it).cancel();
         if (*it).has_thread {
             glue_thread_join((*it).monitor);
@@ -655,11 +705,19 @@ pub unsafe extern "C" fn clingo_solve_handle_close(it: *mut Handle) -> bool {
         if !(*it).monitor.is_null() {
             glue_monitor_free((*it).monitor);
         }
-        ctl((*it).ctl).handle = std::ptr::null_mut();
-        // What interrupted this call isn't about the next one, unless the time is up. An interruption between two is.
-        ctl((*it).ctl).stop.store(app::is_late(ctl((*it).ctl).app), Ordering::Relaxed);
-        ctl((*it).ctl).next_step();
+        let place = (*it).ctl;
+        // Another call may have come after one that is over.
+        let is_last = ctl(place).handle == it;
+        if is_last {
+            ctl(place).handle = std::ptr::null_mut();
+            // What interrupted this call isn't about the next one, unless the time is up. An interruption between two is.
+            ctl(place).stop.store(app::is_late(ctl(place).app), Ordering::Relaxed);
+            ctl(place).next_step();
+        }
         drop(Box::from_raw(it));
+        if is_last {
+            ctl(place).catch_up();
+        }
     }
     true
 }
@@ -761,8 +819,7 @@ pub unsafe extern "C" fn clingo_model_contains(it: *const Found, symbol: Symbol,
         let it = &*it;
         let ctl = it.ctl();
         *out = tag(symbol) == crate::symbols::FUN && {
-            let value = ctl.value(symbol);
-            ctl.engine.grounder.find(value).is_some_and(|atom| it.model.has(atom))
+            ctl.find(symbol).is_some_and(|atom| it.model.has(atom))
         };
     }
     true

@@ -90,7 +90,8 @@ void glue_list_free(void *data) {
 typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t changed;
-    pthread_t thread;
+    pthread_t thread, own;
+    int has_own;
     W run, data;
 } Monitor;
 
@@ -144,6 +145,8 @@ bool glue_wait(void *data, double seconds) {
 
 static void *run(void *data) {
     Monitor *it = data;
+    it->own = pthread_self();
+    __atomic_store_n(&it->has_own, 1, __ATOMIC_RELEASE);
     ((void (*)(W))it->run)(it->data);
     return NULL;
 }
@@ -159,6 +162,12 @@ bool glue_thread_start(void *data, W f, W argument) {
     int result = pthread_create(&it->thread, &options, run, it);
     pthread_attr_destroy(&options);
     return result == 0;
+}
+
+// Whether the caller is that thread.
+bool glue_thread_is_own(void *data) {
+    Monitor *it = data;
+    return __atomic_load_n(&it->has_own, __ATOMIC_ACQUIRE) && pthread_equal(pthread_self(), it->own);
 }
 
 void glue_thread_join(void *data) { pthread_join(((Monitor *)data)->thread, NULL); }
