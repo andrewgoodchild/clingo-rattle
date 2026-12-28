@@ -61,6 +61,7 @@ pub(crate) struct Way<'a> {
     pub(crate) was_forced: bool,
     pub(crate) restarts: usize,
     pub(crate) until_restart: usize,
+    pub(crate) until_trade: usize,
     /// How long its next turn is.
     pub(crate) turn: usize,
     /// How many conflicts there are before the first restart, and whether each next one takes half as many again. Otherwise
@@ -342,6 +343,7 @@ impl<'a> Way<'a> {
             deriver: None,
             restarts: 0,
             until_restart: 100,
+            until_trade: team::TRADE,
             turn: if has_costs { TURN } else { team::ALONE },
             pace: 100,
             is_slowing: !has_costs,
@@ -611,6 +613,7 @@ impl<'a> Way<'a> {
             if let Some(conflict) = self.settle() {
                 self.resolve(conflict);
                 self.until_restart = self.until_restart.saturating_sub(1);
+                self.until_trade = self.until_trade.saturating_sub(1);
                 continue;
             }
             if self.solver.is_closed {
@@ -625,11 +628,18 @@ impl<'a> Way<'a> {
                 }
                 return Event::Pause;
             }
-            if self.until_restart == 0 || self.is_slowing && self.solver.is_full() {
-                if self.until_restart == 0 {
-                    self.restarts += 1;
-                    self.until_restart = if self.is_slowing { slow(self.pace, self.restarts) } else { self.pace * luby(self.restarts) };
-                }
+            if self.until_trade == 0 {
+                self.trade();
+                continue;
+            }
+            if self.until_restart != 0 && self.solver.is_full() {
+                // Going back each time would lose too much.
+                self.solver.forget();
+                continue;
+            }
+            if self.until_restart == 0 {
+                self.restarts += 1;
+                self.until_restart = if self.is_slowing { slow(self.pace, self.restarts) } else { self.pace * luby(self.restarts) };
                 self.solver.undo(0);
                 self.trade();
                 self.solver.forget();

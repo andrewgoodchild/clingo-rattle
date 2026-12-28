@@ -333,7 +333,7 @@ impl Costs {
     /// Denies enough of the literals that were counted while the trail was no longer than this. `more` comes first unless
     /// it is `NONE`.
     fn blame(&self, low: &[i64], at: usize, more: Lit, length: usize) -> Vec<Lit> {
-        let mut clause = Vec::new();
+        let mut clause = Vec::with_capacity(self.counted.len() + 2);
         if more != NONE {
             clause.push(more);
         }

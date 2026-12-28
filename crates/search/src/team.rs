@@ -30,13 +30,17 @@ pub const ALONE: usize = if IS_HASTY { 3 } else { 3_000_000 };
 const ROUND: usize = if IS_HASTY { 15 } else { 3_000_000 };
 const LONGEST: usize = 60_000_000;
 
+/// How many conflicts there are before a thread trades clauses with the others again.
+pub const TRADE: usize = if IS_HASTY { 3 } else { 100 };
+
 /// How many conflicts there are before the first restart, for one thread after the other.
 const PACE: [usize; 4] = [100, 50, 200, 400];
 
 /// Whether the thread with this number restarts ever later. It keeps the clauses that are often of use then. That is better
-/// for most hard problems without costs, and worse for most with costs, so one thread after the other does the other thing.
+/// for most hard problems without costs, and worse for most with costs. One thread in four does the other thing, for the
+/// problems that are different.
 pub fn is_slowing(number: usize, has_costs: bool) -> bool {
-    (number % 2 == 1) == has_costs
+    (number % 4 == 3) == has_costs
 }
 
 /// How the thread with this number searches, in words.
@@ -174,16 +178,19 @@ impl<'a> Search<'a> {
         self.ways[0].turn = ALONE;
     }
 
-    /// Has the ways pass on what they have learned. All of them go back to the start for that.
+    /// Has the ways pass on what they have learned. If answers have costs, all of them go back to the start for that, since
+    /// the bound is new.
     fn exchange(&mut self) {
         // Once the least cost is known, the search for all answers goes on with one that has a tag. It may only have learned
         // what holds without the costs.
         let is_tagged = |it: &Way| it.tag != crate::NONE;
         let has_tag = self.ways.iter().any(is_tagged);
         for way in self.ways.iter_mut() {
-            way.finish();
-            if let Some(clause) = way.pending.take() {
-                way.solver.remind(clause);
+            if has_tag || way.goal.is_optimum() {
+                way.finish();
+                if let Some(clause) = way.pending.take() {
+                    way.solver.remind(clause);
+                }
             }
             let may_give = !has_tag || is_tagged(way);
             if let Some(seat) = &mut way.seat {
@@ -212,7 +219,7 @@ impl<'a> Way<'a> {
         self.pace = PACE[number % PACE.len()];
     }
 
-    /// Passes on what it has learned since the last time. Only level 0 may be open, here and in `take`.
+    /// Passes on what it has learned since the last time.
     fn give(&mut self) {
         let Some(seat) = &self.seat else { return };
         let news = self.solver.give_out(self.shared);
@@ -221,22 +228,31 @@ impl<'a> Way<'a> {
         }
     }
 
-    /// Learns what the others have passed on.
+    /// Learns what the others have passed on, up to a clause that is false now.
     fn take(&mut self) {
         let Some(seat) = &mut self.seat else { return };
+        if self.pending.is_some() {
+            return;
+        }
         for (i, it) in seat.all.iter().enumerate().filter(|it| it.0 != seat.own) {
             let news: Vec<Arc<Vec<Lit>>> = {
                 let all = it.lock().unwrap();
                 all[seat.read[i]..].to_vec()
             };
-            seat.read[i] += news.len();
-            news.iter().for_each(|it| self.solver.take_in(it));
+            for it in news.iter() {
+                seat.read[i] += 1;
+                self.pending = self.solver.take_in(it);
+                if self.pending.is_some() {
+                    return;
+                }
+            }
         }
     }
 
+    /// Trades clauses with the others. The search goes on where it is.
     pub(crate) fn trade(&mut self) {
+        self.until_trade = TRADE;
         if self.seat.is_some() {
-            self.finish();
             self.give();
             self.take();
         }

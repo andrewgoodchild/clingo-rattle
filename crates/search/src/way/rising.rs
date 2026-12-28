@@ -116,7 +116,9 @@ impl<'a> Way<'a> {
         if self.solver.log.is_some() {
             self.meanings.push(Meaning::Tally(named, least));
         }
-        let var = self.solver.add_fixed();
+        // Decisions about how many are true help a lot. While all of the best answers are listed, there are none: an output may
+        // be true with fewer, if it costs nothing any more, and then the same answer would come twice.
+        let var = if self.goal.is_optimum() { self.solver.add_var() } else { self.solver.add_fixed() };
         self.counters.tallies.add_output(group, var);
         var
     }

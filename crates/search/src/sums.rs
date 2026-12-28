@@ -231,14 +231,16 @@ impl Sums {
         // What it came to at least and at most then.
         let (mut low, mut high) = (sum.base, sum.base);
         for (it, amount) in sum.items.iter() {
-            if is_known(*it) {
+            let value = solver.value(*it);
+            if value == Value::Open || solver.place(*it) >= length {
+                high += *amount;
+            } else if value == Value::True {
                 low += *amount;
-            }
-            if !is_known(negate(*it)) {
                 high += *amount;
             }
         }
-        let mut clause = vec![lit];
+        let mut clause = Vec::with_capacity(sum.items.len() + 2);
+        clause.push(lit);
         if lit / 2 < self.owners.len() && self.owners[lit / 2] == which {
             let number = sum.tops.iter().find(|it| it.1 == lit / 2).map_or(0, |it| it.0);
             if lit % 2 == 0 {
