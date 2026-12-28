@@ -2,12 +2,14 @@
 //! With `--text`, it prints the ground program instead. With `--proof FILE`, it writes why there are no more answers.
 //! If answers have costs, it looks for a cheapest one, or for all of these with `--opt-mode=optN`.
 
+mod crew;
 mod watch;
 
+use crew::Threads;
 use engine::aspif::{Cursor, Reifier};
 use engine::options::{Options, Output};
 use engine::printer::{Format, Printer};
-use engine::{Control, Crew, Job, Outcome, Request, Solving};
+use engine::{Control, Outcome, Request, Solving};
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -43,30 +45,6 @@ impl Out {
         let done = std::io::stdout().write_all(self.text.as_bytes()).map_err(|error| format!("can't write: {error}"));
         self.text.clear();
         done
-    }
-}
-
-/// Threads for the search.
-struct Threads {
-    began: Instant,
-}
-
-impl Crew for Threads {
-    fn run<'a>(&self, jobs: Vec<Job<'a>>) {
-        std::thread::scope(|scope| {
-            let mut jobs = jobs.into_iter();
-            let own = jobs.next();
-            for job in jobs {
-                scope.spawn(move || job());
-            }
-            if let Some(job) = own {
-                job();
-            }
-        });
-    }
-
-    fn now(&self) -> f64 {
-        self.began.elapsed().as_secs_f64()
     }
 }
 
@@ -110,7 +88,7 @@ impl App {
         let lemmas = self.control.lemma_writer(&prepared.shown)?;
         let names = prepared.names();
         let is_alone = self.is_single_shot || (!self.control.is_incremental && !self.control.grounder.has_open_externals());
-        let request = Request { stop: Some(self.watch.stop.clone()), crew: Some(Arc::new(Threads { began: self.began })), is_proving: self.proof.is_some(), lemmas, is_alone, ..Request::default() };
+        let request = Request { stop: Some(self.watch.stop.clone()), crew: Some(Arc::new(Threads::new(self.began))), is_proving: self.proof.is_some(), lemmas, is_alone, ..Request::default() };
         let mut solving = Solving::new(&prepared, &names, &self.control.config, request)?;
         self.control.write_inner(&mut solving.search)?;
         for it in solving.doubts.iter().filter(|_| !self.is_quiet) {
@@ -120,7 +98,7 @@ impl App {
             if self.printer.first.is_none() {
                 self.printer.first = Some(began.elapsed().as_secs_f64());
             }
-            let atoms = self.control.shown(&prepared, &model);
+            let atoms = if self.printer.has_models() { self.control.shown(&prepared, &model) } else { Vec::new() };
             self.printer.now = self.began.elapsed().as_secs_f64();
             self.out.push(&self.printer.model(&model, &atoms))?;
             // An answer that is only the best so far is worth seeing at once.

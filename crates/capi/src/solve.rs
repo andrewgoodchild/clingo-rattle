@@ -113,12 +113,13 @@ pub struct Handle {
     first: f64,
     /// With a thread, what guards all this. The thread has it while it searches only if nobody waits for anything.
     monitor: *mut c_void,
-    /// The thread has a model to show, or is done.
-    is_ready: bool,
+    /// The thread has a model to show, or is done. This and the next are atomic although the monitor guards them: while
+    /// one thread waits, a compiler could otherwise take it that nothing else writes them, and never look again.
+    is_ready: AtomicBool,
     /// Whether the caller has waited for what is ready. Before that, it can't know of a model, so `resume` doesn't drop it.
-    is_seen: bool,
+    is_seen: AtomicBool,
     /// The thread may go on.
-    may_go: bool,
+    may_go: AtomicBool,
     has_thread: bool,
 }
 
@@ -345,10 +346,10 @@ impl Handle {
         }
         unsafe {
             glue_lock(self.monitor);
-            while !self.is_ready {
+            while !self.is_ready.load(Ordering::Acquire) {
                 glue_wait(self.monitor, -1.0);
             }
-            self.is_seen = true;
+            self.is_seen.store(true, Ordering::Release);
             glue_unlock(self.monitor);
         }
     }
@@ -363,11 +364,11 @@ impl Handle {
         }
         unsafe {
             glue_lock(self.monitor);
-            if self.is_ready && self.is_seen && !self.is_over() {
+            if self.is_ready.load(Ordering::Acquire) && self.is_seen.load(Ordering::Acquire) && !self.is_over() {
                 self.pass();
-                self.is_ready = false;
-                self.is_seen = false;
-                self.may_go = true;
+                self.is_ready.store(false, Ordering::Release);
+                self.is_seen.store(false, Ordering::Release);
+                self.may_go.store(true, Ordering::Release);
                 glue_signal(self.monitor);
             }
             glue_unlock(self.monitor);
@@ -395,10 +396,10 @@ impl Handle {
         unsafe {
             loop {
                 glue_lock(self.monitor);
-                while !self.is_ready {
+                while !self.is_ready.load(Ordering::Acquire) {
                     glue_wait(self.monitor, -1.0);
                 }
-                self.is_seen = true;
+                self.is_seen.store(true, Ordering::Release);
                 let is_over = self.is_over();
                 glue_unlock(self.monitor);
                 if is_over {
@@ -436,14 +437,14 @@ unsafe extern "C" fn run(it: u64) {
                 continue;
             }
             glue_lock(it.monitor);
-            it.is_ready = true;
-            it.may_go = false;
+            it.is_ready.store(true, Ordering::Release);
+            it.may_go.store(false, Ordering::Release);
             glue_signal(it.monitor);
             if it.is_over() {
                 glue_unlock(it.monitor);
                 return;
             }
-            while !it.may_go {
+            while !it.may_go.load(Ordering::Acquire) {
                 glue_wait(it.monitor, -1.0);
             }
             glue_unlock(it.monitor);
@@ -484,7 +485,7 @@ impl Ctl {
             if !handle.has_thread {
                 handle.is_over.store(true, Ordering::Release);
                 handle.is_told.store(true, Ordering::Release);
-                handle.is_ready = true;
+                handle.is_ready.store(true, Ordering::Release);
                 handle.error = Some(Fail { code: RUNTIME, text: "a thread could not be started".to_string() });
             }
         } else if mode & YIELD == 0 {
@@ -538,7 +539,7 @@ impl Ctl {
             request.helpers.push(Box::new(Adapter::new(it.clone(), place, failure.clone())));
         }
         request.stop = Some(self.stop.clone());
-        request.crew = Some(Arc::new(Threads));
+        request.crew = Some(Arc::new(Threads::default()));
         request.clauses = self.blocked.clone();
         if !self.propagators.is_empty() {
             self.numbers.start(prepared.count);
@@ -588,9 +589,9 @@ impl Ctl {
             cpu,
             first: 0.0,
             monitor: std::ptr::null_mut(),
-            is_ready: false,
-            is_seen: false,
-            may_go: false,
+            is_ready: AtomicBool::new(false),
+            is_seen: AtomicBool::new(false),
+            may_go: AtomicBool::new(false),
             has_thread: false,
         }));
         unsafe {
@@ -656,16 +657,16 @@ pub unsafe extern "C" fn clingo_solve_handle_wait(it: *mut Handle, timeout: f64,
     unsafe {
         let end = glue_time() + timeout;
         glue_lock(it.monitor);
-        while !it.is_ready {
+        while !it.is_ready.load(Ordering::Acquire) {
             let rest = if timeout < 0.0 { -1.0 } else { end - glue_time() };
             if timeout >= 0.0 && rest <= 0.0 {
                 break;
             }
             glue_wait(it.monitor, rest);
         }
-        *out = it.is_ready;
+        *out = it.is_ready.load(Ordering::Acquire);
         // As in clingo, just asking with a timeout of 0 isn't waiting.
-        it.is_seen |= it.is_ready && timeout != 0.0;
+        it.is_seen.fetch_or(it.is_ready.load(Ordering::Acquire) && timeout != 0.0, Ordering::AcqRel);
         glue_unlock(it.monitor);
     }
 }

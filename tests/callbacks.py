@@ -29,6 +29,26 @@ class Callbacks(unittest.TestCase):
         control.solve(on_model=on_model)
         return found
 
+    def test_rounds(self):
+        """Several threads that work for many rounds, in one control after the other call, and with a search that is left."""
+        text = "{ in(P,H) : H = 1..n } = 1 :- P = 1..n+e. :- in(P,H), in(Q,H), P < Q. #external e(1). #show in/2."
+        counts = []
+        for threads in ("1", "4"):
+            hard = clingo.Control(["1", "-t", threads, "-c", "n=8", "-c", "e=1"])
+            hard.add("base", [], text)
+            hard.ground([("base", [])])
+            self.assertTrue(hard.solve().unsatisfiable)
+            self.assertTrue(hard.solve().unsatisfiable)
+            many = clingo.Control(["0", "-t", threads, "-c", "n=5", "-c", "e=0"])
+            many.add("base", [], text)
+            many.ground([("base", [])])
+            with many.solve(yield_=True) as handle:
+                self.assertEqual(len([it for it, _ in zip(handle, range(3))]), 3)
+            found = []
+            many.solve(on_model=lambda it: found.append(tuple(sorted(map(str, it.symbols(shown=True))))))
+            counts.append((len(found), len(set(found))))
+        self.assertEqual(counts, [(120, 120)] * 2)
+
     def test_several_clauses(self):
         for threads in (1, 3):
             for count in (3, 4, 5, 6):
@@ -258,15 +278,16 @@ class Inside(unittest.TestCase):
 
     def test_nested(self):
         """A search that its caller holds goes on after another was refused, but tells no one any more."""
-        for mode in ({"yield_": True}, {"async_": True}):
-            control = clingo.Control(["0"])
-            control.add("base", [], "{a(1..3)}.")
-            control.ground([("base", [])])
-            with control.solve(on_model=lambda _: None, **mode) as handle:
-                with self.assertRaisesRegex(RuntimeError, "Program updates not supported"):
-                    control.solve()
-                self.assertTrue(handle.get().satisfiable)
-            self.assertTrue(control.solve().exhausted)
+        # With `async_`, the first search may be telling its caller of something right then, which no library can take back.
+        control = clingo.Control(["0"])
+        control.add("base", [], "{a(1..3)}.")
+        control.ground([("base", [])])
+        with control.solve(on_finish=lambda _: self.fail("nobody listens any more"), yield_=True) as handle:
+            next(iter(handle))
+            with self.assertRaisesRegex(RuntimeError, "Program updates not supported"):
+                control.solve()
+            self.assertEqual(len(list(handle)), 7)
+        self.assertTrue(control.solve().exhausted)
 
     def test_settled(self):
         """What is false for good is dropped, even if other external atoms are open."""
