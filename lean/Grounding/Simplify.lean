@@ -989,10 +989,44 @@ def AFGround.aggCount (F : AFGround) : Nat :=
 def AFGround.size (F : AFGround) : Nat × Nat × Nat × Nat :=
   (F.aggCount, F.rules.length, F.forbidden.length, F.counts.length)
 
-/-- Leaves out the rules whose bodies a constraint forbids, such as those of a choice with bounds that can't be met. -/
+abbrev ABody := List GLit × List ALit
+
+/-- The constraints by one of their literals, and those without any by one of their aggregates. It is the one that the
+fewest constraints have, so that few have to be tried for a rule. Nothing is proved of this table, nor has to be. -/
+def rarest (xs : List ABody) : Std.HashMap GLit (List ABody) × Std.HashMap ALit (List ABody) :=
+  let least {α} [BEq α] [Hashable α] (n : Std.HashMap α Nat) : List α → Option α
+    | [] => none
+    | y :: ys => some (ys.foldl (fun a b => if n.getD b 0 < n.getD a 0 then b else a) y)
+  let add {α} [BEq α] [Hashable α] (n : Std.HashMap α Nat) (y : α) := n.insert y (n.getD y 0 + 1)
+  let lits := xs.foldl (fun n x => x.1.foldl add n) ∅
+  let aggs := xs.foldl (fun n x => if x.1.isEmpty then x.2.foldl add n else n) ∅
+  xs.foldl (fun m x => match least lits x.1, least aggs x.2 with
+    | some l, _ => (m.1.insert l (x :: m.1.getD l []), m.2)
+    | none, some a => (m.1, m.2.insert a (x :: m.2.getD a []))
+    | none, none => m) (∅, ∅)
+
+/-- Whether a constraint in `X` forbids this body, since all that it needs is there. -/
+def isForbidden (X : Std.HashSet ABody) (by' : Std.HashMap GLit (List ABody) × Std.HashMap ALit (List ABody)) (x : ABody) : Bool :=
+  let covers (y : ABody) := y.1.all x.1.contains && y.2.all x.2.contains && X.contains y
+  X.contains ([], []) || X.contains x || x.1.any (fun l => (by'.1.getD l []).any covers) ||
+    x.2.any fun a => (by'.2.getD a []).any covers
+
+theorem isForbidden_spec {F : List ABody} {by' : Std.HashMap GLit (List ABody) × Std.HashMap ALit (List ABody)} {x : ABody}
+    (h : isForbidden (Std.HashSet.ofList F) by' x = true) : ∃ y ∈ F, (∀ l ∈ y.1, l ∈ x.1) ∧ ∀ a ∈ y.2, a ∈ x.2 := by
+  simp only [isForbidden, Bool.or_eq_true, List.any_eq_true, Bool.and_eq_true, List.all_eq_true, Std.HashSet.contains_ofList,
+    List.contains_iff_mem] at h
+  rcases h with ((h | h) | ⟨_, _, y, _, h⟩) | ⟨_, _, y, _, h⟩
+  · exact ⟨_, h, by simp, by simp⟩
+  · exact ⟨x, h, fun _ h => h, fun _ h => h⟩
+  · exact ⟨y, h.2, h.1.1, h.1.2⟩
+  · exact ⟨y, h.2, h.1.1, h.1.2⟩
+
+/-- Leaves out the rules whose bodies a constraint forbids, such as those of a choice with bounds that can't be met. If its
+elements have conditions, then the constraint has only a part of such a body. -/
 def dropForbidden (F : AFGround) : AFGround :=
   let X := Std.HashSet.ofList F.forbidden
-  { F with rules := F.rules.filter fun r => !(X.contains ([], []) || X.contains (r.1.body, r.2)) }
+  let by' := rarest F.forbidden
+  { F with rules := F.rules.filter fun r => !isForbidden X by' (r.1.body, r.2) }
 
 theorem dropForbidden_stable (F : AFGround) (I : Model) : F.Stable I ↔ (dropForbidden F).Stable I := by
   have rules : (∀ b, (F.read I I).forbidden b → ¬ Holds I b) → ∀ S : Model, (∀ a, S a → I a) →
@@ -1004,10 +1038,10 @@ theorem dropForbidden_stable (F : AFGround) (I : Model) : F.Stable I ↔ (dropFo
     · intro cl r xs hr hx hb
       refine cl r xs (List.mem_filter.2 ⟨hr, ?_⟩) hx hb
       rw [Bool.not_eq_true', ← Bool.not_eq_true]
-      simp only [Bool.or_eq_true, Std.HashSet.contains_ofList, List.contains_iff_mem]
-      rintro (h | h)
-      · exact no [] ⟨[], h, allMet_nil⟩ (by simp [Holds])
-      · exact no _ ⟨xs, h, allMet_whole hx⟩ (holdsAt_same.1 (hb.mono hS))
+      intro h
+      obtain ⟨y, hy, lits, aggs⟩ := isForbidden_spec h
+      exact no y.1 ⟨y.2, hy, fun a ha => allMet_whole hx a (aggs a ha)⟩
+        (holdsAt_same.1 fun l hl => hb.mono hS l (lits l hl))
   constructor
   · intro st
     exact ⟨(rules st.allowed I fun _ h => h).1 st.closed,
