@@ -1,9 +1,9 @@
 #!/bin/bash
 # Builds our fork of the Rattle compiler, natively on Apple silicon. The fork is beside this project, in ../rattle, or where
-# RATTLE_FORK says. If it isn't there, this makes it from the project that it comes from and rattle.patch. The rest follows
+# RATTLE_FORK says. If it isn't there, this clones it, at the commit in base.sh. The rest follows
 # rattle/bootstrap/macos/README.md there, "Building From Scratch". JOBS sets how many run at once.
-# After a change to the fork's sources, its rattle/bootstrap/macos/rebuild_local.py is much faster, and `toolchain/patch.sh`
-# writes rattle.patch anew.
+# After a change to the fork's sources, its rattle/bootstrap/macos/rebuild_local.py is much faster. Once that is pushed and
+# the tests pass with it, put the new commit into base.sh.
 # ANTT names a checker that is already built, for stage 1 to run.
 set -euo pipefail
 if [ -n "${ANTT:-}" ]; then
@@ -13,11 +13,8 @@ fi
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/base.sh"
 if [ ! -e "$fork" ]; then
-  git clone https://github.com/xymoxy/rattle "$fork"
-  git -C "$fork" remote rename origin upstream
-  git -C "$fork" switch -c clingo "$base"
-  git -C "$fork" apply --index "$here/rattle.patch"
-  git -C "$fork" commit -m "Changes for clingo-rattle"
+  git clone https://github.com/andrewgoodchild/rattle "$fork"
+  git -C "$fork" switch -c clingo "$commit"
 fi
 cd "$fork"
 jobs=${JOBS:-4}

@@ -44,7 +44,7 @@ A program with disjunctions such as `a ; b :- c.` goes to `minimal::check(rules,
 - **How aggregates become rules.** The checkers in `stable` and `minimal` know no aggregates. The grounder turns each into ordinary rules over hidden atoms, which `--text` doesn't show. That `#max` is at least 3 says that some element counts whose first term is at least 3, so `#min` and `#max` become a `#count` of such elements that has to be at least 1. `--text` prints them that way, where clingo prints `3<=#max{..}`. `groundcheck` reads both, and `aggWays_spec` in [`Aggregate.lean`](lean/Grounding/Aggregate.lean) proves that they say the same, from the proof in [`Order.lean`](lean/Grounding/Order.lean) that any two terms are in order. For `N = #max{..}` each possible value has such a list, so many values make for a long text: 11 MB for 1,000 of them, whose proof takes 17 seconds to check. Only `groundcheck` with a proof from `--proof` covers this step, since it checks the answers themselves.
 - **What scripts and propagators do.** Atoms of a theory, clauses that a propagator adds and externals that a program sets are taken as they are given. The rules around them are checked as always.
 - **The program around the checker.** `rattle.py build` compiles all of the source without its proofs. The checker in it has the source that is proved, but no theorem covers the executable.
-- **The ARM64 machine code.** Rattle comes from the [`xymoxy/rattle`](https://github.com/xymoxy/rattle) fork, whose ARM64 backend is tested and not proved.
+- **The ARM64 machine code.** It comes from our fork of [`xymoxy/rattle`](https://github.com/xymoxy/rattle), whose ARM64 backend is tested and not proved.
 
 `tests/compare.py` covers these by comparison with official clingo.
 
@@ -275,7 +275,7 @@ Nothing larger, such as the problems of the ASP competitions, was tried.
 This needs an Apple silicon Mac with Rust, Python 3 and Xcode's command line tools.
 
 ```
-toolchain/bootstrap.sh       # makes our fork of Rattle in ../rattle and builds its compiler, which can take hours
+toolchain/bootstrap.sh       # clones our fork of Rattle to ../rattle and builds its compiler, which can take hours
 ./rattle.py build            # compiles build/clingo
 ./rattle.py capi             # compiles build/lib/libclingo.dylib
 ./rattle.py setup            # checks the logic and the library's contracts, once per compiler
@@ -284,7 +284,7 @@ toolchain/bootstrap.sh       # makes our fork of Rattle in ../rattle and builds 
 ./rattle.py verdict          # links these proofs for tests/verified, and runs it
 ```
 
-The fork has its own repository beside this one, with our changes on the branch `clingo`. It starts from [`xymoxy/rattle`](https://github.com/xymoxy/rattle), and [`rattle.patch`](toolchain/rattle.patch) has all that it changes, so that `bootstrap.sh` can make it anew. After a change there, `python3 -B rattle/bootstrap/macos/rebuild_local.py` builds the compiler three times in about seven minutes, each time with the one before, and accepts it only if the last two are the same. `toolchain/patch.sh` then writes the patch.
+The fork is [`andrewgoodchild/rattle`](https://github.com/andrewgoodchild/rattle), which starts from [`xymoxy/rattle`](https://github.com/xymoxy/rattle). [`base.sh`](toolchain/base.sh) has the commit that this project is tested with. After a change there, `python3 -B rattle/bootstrap/macos/rebuild_local.py` builds the compiler three times in about seven minutes, each time with the one before, and accepts it only if the last two are the same.
 
 What the fork adds:
 
