@@ -26,6 +26,11 @@ PROGRAMS = [
     "{a;b}. a :- 1 != #count{1:a;2:b}.",
     "a :- #sum{-1:a;1:b} >= 0. {b}.",
     "{b}. a :- #sum{-1:a;1:b} <= 0.",
+    # Many totals of the first items say the same here, and few of the atoms change from one answer to the next.
+    "{a(1..7)}. b(X) :- X = 9..40, #sum{Y*Y*Y,Y : a(Y)} >= X*X. :- #sum{Y*Y*Y,Y : a(Y)} > 700.",
+    "{a(1..6)}. b :- #sum{-7:a(1);20:a(2);-30:not a(3);55:a(4);55,x:a(5);90:not a(6)} >= 41. :- b, a(1), a(2).",
+    # What was derived in one way has to be derived in another once that is gone.
+    "{a(1..6)}. b(X) :- a(X). b(X) :- b(X-1), X < 7. b(X) :- b(X+1), X > 0. c :- not b(3). b(9) :- c. b(8) :- b(9), not a(2).",
     "p :- #count{1:p} != 1.",
     "#minimize{}. a.",
     "#minimize{1,X:p(X)}. {q}.",

@@ -138,6 +138,9 @@ pub struct Grounder {
     written: Vec<(usize, totals::Body)>,
     /// Some aggregate needed atoms for `not` of its items, which no proof covers.
     has_false: bool,
+    /// Whether one atom may stand for several numbers that a sum's first items come to at least, if these say the same. A
+    /// proof goes by the numbers alone, so it needs all of them.
+    pub is_merging: bool,
     sum_ids: HashMap<u64, Vec<usize>>,
     /// While this looks which atoms are still possible, those that are.
     kept: Option<HashSet<usize>>,
@@ -285,6 +288,7 @@ impl Grounder {
             asked: Vec::new(),
             written: Vec::new(),
             has_false: false,
+            is_merging: true,
             sum_ids: HashMap::new(),
             kept: None,
             again: HashMap::new(),

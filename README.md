@@ -142,7 +142,7 @@ For problems with costs, these are seconds of CPU time. Clingo has two strategie
 
 The grounder turns each sum in a body into rules about what its first items come to. If that takes more than ten atoms for each item, then the search does without these rules. `crates/search/src/sums.rs` works out the least and the most that the sum can still come to, and the proof gives clauses about the whole sum, which `totalOk_sound` covers. Once there is an answer, the search fills in the atoms that it left out, so the checker in `stable` still sees all the rules. This made the knapsack about 7 times faster without a proof (16.3 to 2.2 seconds). With few atoms the rules are better: 13 pigeons in 4 holes that hold 3 each take 0.3 seconds with them, and over 15 without. The limit of ten comes from a few problems, so others may do better with another one.
 
-Knapsacks are still slower than with clingo, and one with 36 items took more than 15 seconds with both. The rules are still written, so grounding a sum of many large numbers takes as long as before.
+Knapsacks are still slower than with clingo, and one with 36 items took more than 15 seconds with both. The rules are still written, so grounding a sum of many large numbers takes about as long as before. Unless `--proof` is given, numbers with no possible total between them share an atom.
 
 With disjunctions, each candidate also needs a proof that no smaller set will do. The first two problems here are random ones of the kind "is there an x for which something holds for every y":
 
@@ -266,7 +266,7 @@ Clingo's default isn't its best for each problem. On 16 random problems with thr
 
 With `-t 4`, four of these random problems take 0.13 to 1.8 seconds by the clock instead of 0.22 to 3.2, which is 1.7 to 2.5 times faster, and 10 pigeons in 9 holes take 0.35 instead of 0.46. Clingo gains more, since it starts from more: 0.10 to 1.8 seconds instead of 0.8 to 41, and 0.29 instead of 0.62 for the pigeons. On 13 problems with costs, most of which take less than half a second, four threads are only 1.4 times faster than one here, and clingo's four take about 40% of that time.
 
-Listing a great many answers takes slightly less time than in clingo: 3.9 seconds instead of 5.0 for 426,880 answers of about 110 atoms, and 0.7 instead of 1.4 if they are only counted, with `-q`. Clingo is faster for small answers, as in the table. Each answer goes through the proved checker, so it is worst with large sums: 380,663 answers of a program with three `#sum`s take 2.2 seconds instead of 0.14. The memory hardly grows with their number, unless `--proof` is given.
+Listing a great many answers takes slightly less time than in clingo: 3.9 seconds instead of 5.0 for 426,880 answers of about 110 atoms, and 0.7 instead of 1.4 if they are only counted, with `-q`. Clingo is faster for small answers, as in the table. Each answer goes through the proved checker, so it is worst with large sums: 380,663 answers of a program with three `#sum`s take 1.2 seconds instead of 0.14. The memory hardly grows with their number, unless `--proof` is given.
 
 Nothing larger, such as the problems of the ASP competitions, was tried.
 

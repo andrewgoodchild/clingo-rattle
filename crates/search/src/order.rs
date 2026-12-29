@@ -90,9 +90,9 @@ impl Deriver {
 
 /// Finds out what differs from one answer to the next, for the check that only looks at that.
 pub struct Follower {
-    /// By rule.
-    pos: Lists,
-    neg: Lists,
+    /// By rule: what it needs, with those that have to be false at the end, how many come before these, and the heads.
+    body: Lists,
+    split: Vec<u32>,
     heads: Lists,
     /// By atom: the rules whose body needs it or needs it to be false, and those that can derive it.
     users: Lists,
@@ -100,12 +100,63 @@ pub struct Follower {
     model: Vec<bool>,
     /// The same, with 64 atoms to a word.
     bits: Vec<u64>,
+    /// `NONE` for what is false.
     supports: Vec<u32>,
-    /// One more than the highest rank of what the supporting rule needs.
+    /// These are higher than those of what the supporting rule needs. What is false has the rank that it had last.
     ranks: Vec<u32>,
+    backing: Backing,
     /// Atoms that have no support yet.
     is_open: Vec<bool>,
     open: Vec<u32>,
+    /// Atoms that nothing with support rests on, so that they can get any rank.
+    is_free: Vec<bool>,
+}
+
+const NONE: u32 = u32::MAX;
+
+/// For each atom, those of the rules that need it, or need it to be false, that support something now. These are far fewer
+/// than all that mention it. Each place in a rule's body has links to the one before it and the one after it.
+struct Backing {
+    /// How many atoms each rule supports.
+    counts: Vec<u32>,
+    first: Vec<u32>,
+    links: Vec<(u32, u32)>,
+    /// The rule that each place belongs to.
+    rules: Vec<u32>,
+}
+
+impl Backing {
+    fn add(&mut self, rule: usize, body: &Lists) {
+        self.counts[rule] += 1;
+        if self.counts[rule] > 1 {
+            return;
+        }
+        for (place, &atom) in body.places(rule).zip(body.of(rule)) {
+            let next = std::mem::replace(&mut self.first[atom as usize], place as u32);
+            self.links[place] = (NONE, next);
+            if next != NONE {
+                self.links[next as usize].0 = place as u32;
+            }
+        }
+    }
+
+    fn remove(&mut self, rule: usize, body: &Lists) {
+        self.counts[rule] -= 1;
+        if self.counts[rule] > 0 {
+            return;
+        }
+        for (place, &atom) in body.places(rule).zip(body.of(rule)) {
+            let (last, next) = self.links[place];
+            if last == NONE {
+                self.first[atom as usize] = next;
+            } else {
+                self.links[last as usize].1 = next;
+            }
+            if next != NONE {
+                self.links[next as usize].0 = last;
+            }
+        }
+    }
 }
 
 impl Follower {
@@ -115,10 +166,9 @@ impl Follower {
             Head::Atom(atom) => vec![*atom],
             Head::Among(choice) => choice.atoms.clone(),
         };
-        let (mut pos, mut neg, mut heads) = (Lists::new(), Lists::new(), Lists::new());
+        let (mut body, mut heads) = (Lists::new(), Lists::new());
         for rule in rules.iter() {
-            pos.push(rule.pos.iter().copied());
-            neg.push(rule.neg.iter().copied());
+            body.push(rule.pos.iter().chain(rule.neg.iter()).copied());
             heads.push(heads_of(rule).into_iter());
         }
         let users = Lists::from(atoms, |add| {
@@ -133,32 +183,43 @@ impl Follower {
                 heads.of(i).iter().for_each(|atom| add(*atom as usize, i));
             }
         });
+        let of_places: Vec<u32> = (0..rules.len()).flat_map(|i| body.places(i).map(move |_| i as u32)).collect();
+        let backing = Backing { counts: vec![0; rules.len()], first: vec![NONE; atoms], links: vec![(NONE, NONE); of_places.len()], rules: of_places };
         Follower {
-            pos,
-            neg,
+            body,
+            split: rules.iter().map(|it| it.pos.len() as u32).collect(),
             heads,
             users,
             makers,
             model: vec![false; atoms],
             bits: vec![0; atoms.div_ceil(64)],
-            supports: vec![0; atoms],
+            supports: vec![NONE; atoms],
             ranks: vec![0; atoms],
+            backing,
             is_open: vec![false; atoms],
             open: Vec::new(),
+            is_free: vec![true; atoms],
         }
+    }
+
+    /// Whether the rule applies in this model.
+    fn applies(&self, rule: usize) -> bool {
+        let (pos, neg) = self.body.of(rule).split_at(self.split[rule] as usize);
+        pos.iter().all(|it| self.model[*it as usize]) && !neg.iter().any(|it| self.model[*it as usize])
     }
 
     /// Whether the rule applies, and the rank that this gives its head. What has no support yet doesn't count.
     fn rank(&self, rule: usize) -> Option<u32> {
+        let (pos, neg) = self.body.of(rule).split_at(self.split[rule] as usize);
         let mut rank = 0;
-        for &it in self.pos.of(rule).iter() {
+        for &it in pos.iter() {
             let it = it as usize;
             if !self.model[it] || self.is_open[it] {
                 return None;
             }
             rank = rank.max(self.ranks[it] + 1);
         }
-        if self.neg.of(rule).iter().any(|it| self.model[*it as usize]) { None } else { Some(rank) }
+        if neg.iter().any(|it| self.model[*it as usize]) { None } else { Some(rank) }
     }
 
     fn reopen(&mut self, atom: usize) {
@@ -168,15 +229,31 @@ impl Follower {
         }
     }
 
-    /// The true atoms that one of these rules supports.
+    fn support(&mut self, atom: usize, rule: u32) {
+        let old = std::mem::replace(&mut self.supports[atom], rule);
+        if old == rule {
+            return;
+        }
+        if old != NONE {
+            self.backing.remove(old as usize, &self.body);
+        }
+        if rule != NONE {
+            self.backing.add(rule as usize, &self.body);
+        }
+    }
+
+    /// The true atoms that a rule supports which mentions this atom.
     fn backed(&self, atom: usize, out: &mut Vec<(usize, usize)>) {
-        for &rule in self.users.of(atom).iter() {
+        let mut place = self.backing.first[atom];
+        while place != NONE {
+            let rule = self.backing.rules[place as usize];
             for &head in self.heads.of(rule as usize).iter() {
                 let head = head as usize;
-                if self.model[head] && self.supports[head] == rule && !self.is_open[head] {
+                if self.supports[head] == rule && !self.is_open[head] {
                     out.push((head, rule as usize));
                 }
             }
+            place = self.backing.links[place as usize].1;
         }
     }
 
@@ -198,6 +275,8 @@ impl Follower {
             if self.model[atom] {
                 self.reopen(atom);
             } else {
+                self.support(atom, NONE);
+                self.is_free[atom] = true;
                 out.push(Change { atom, is_true: false, support: 0, rank: 0 });
             }
         }
@@ -206,12 +285,18 @@ impl Follower {
         for &atom in changed.iter() {
             self.backed(atom as usize, &mut near);
             while let Some((head, rule)) = near.pop() {
-                if !self.is_open[head] && self.rank(rule).is_none_or(|it| it > self.ranks[head]) {
+                if !self.is_open[head] && !self.applies(rule) {
                     self.reopen(head);
                 }
             }
         }
-        // And what rests on that. If another rule does as well, then nothing else changes.
+        // If another rule derives it with the rank that it had, then what rests on it can stay as it is. Nothing rests on
+        // what was false.
+        self.close(&mut out);
+        if self.open.is_empty() {
+            return out;
+        }
+        // Otherwise that has to be derived anew.
         let mut at = 0;
         while at < self.open.len() {
             let atom = self.open[at] as usize;
@@ -221,22 +306,52 @@ impl Follower {
                 self.reopen(head);
             }
         }
+        // Nothing that has support rests on these now, so their ranks are free.
+        self.open.iter().for_each(|it| self.is_free[*it as usize] = true);
+        self.close(&mut out);
+        // No rule has this number, so that the check fails.
+        out.extend(self.open.iter().map(|it| Change { atom: *it as usize, is_true: true, support: usize::MAX, rank: 0 }));
+        out
+    }
+
+    /// Finds support for what has none. What is left has none that fits its rank.
+    fn close(&mut self, out: &mut Vec<Change>) {
         let mut open = std::mem::take(&mut self.open);
+        // Those for which no rule was found, and how many rules there are to look at for them.
+        let (mut waiting, mut size): (Vec<u32>, usize) = (Vec::new(), 0);
         while let Some(atom) = open.pop() {
             let atom = atom as usize;
             if !self.is_open[atom] {
                 continue;
             }
-            let Some((rule, rank)) = self.makers.of(atom).iter().find_map(|it| self.rank(*it as usize).map(|rank| (*it, rank))) else { continue };
+            let (makers, old) = (self.makers.of(atom), self.ranks[atom]);
+            let most = if self.is_free[atom] { u32::MAX } else { old };
+            let Some((rule, rank)) = makers.iter().find_map(|it| self.rank(*it as usize).filter(|rank| *rank <= most).map(|rank| (*it, rank))) else {
+                size += makers.len() + 1;
+                waiting.push(atom as u32);
+                continue;
+            };
+            // It keeps a higher rank, since the next answers may need that again. But loops mustn't raise it forever.
+            let rank = if old as usize <= self.model.len() { rank.max(old) } else { rank };
             self.is_open[atom] = false;
+            self.is_free[atom] = false;
             out.push(Change { atom, is_true: true, support: rule as usize, rank: rank as usize });
-            (self.supports[atom], self.ranks[atom]) = (rule, rank);
-            for &user in self.users.of(atom).iter() {
-                open.extend(self.heads.of(user as usize).iter().filter(|it| self.is_open[**it as usize]));
+            self.support(atom, rule);
+            self.ranks[atom] = rank;
+            // One of those that wait may have a rule now. So either all are looked at again, or those that need this atom.
+            let users = self.users.of(atom);
+            if users.len() > size {
+                open.append(&mut waiting);
+                size = 0;
+            } else {
+                for &user in users.iter() {
+                    open.extend(self.heads.of(user as usize).iter().filter(|it| self.is_open[**it as usize]));
+                }
             }
         }
-        open.clear();
-        self.open = open;
-        out
+        waiting.retain(|it| self.is_open[*it as usize]);
+        waiting.sort_unstable();
+        waiting.dedup();
+        self.open = waiting;
     }
 }

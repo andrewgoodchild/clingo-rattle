@@ -182,6 +182,7 @@ fn run() -> Result<i32, String> {
         options.files.push("-".to_string());
     }
     let mut control = Control::new();
+    control.grounder.is_merging = options.proof.is_none();
     control.config = options.config;
     control.asked = options.asked;
     control.loader.is_ground = options.is_ground;

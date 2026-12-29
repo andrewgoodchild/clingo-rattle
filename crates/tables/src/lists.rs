@@ -43,6 +43,11 @@ impl Lists {
         &self.items[self.starts[list] as usize..self.starts[list + 1] as usize]
     }
 
+    /// Where the items of a list are among those of all lists.
+    pub fn places(&self, list: usize) -> std::ops::Range<usize> {
+        self.starts[list] as usize..self.starts[list + 1] as usize
+    }
+
     pub fn len(&self) -> usize {
         self.starts.len() - 1
     }

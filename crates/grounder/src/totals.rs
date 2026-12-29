@@ -50,6 +50,8 @@ pub struct Sum {
     /// The least and the greatest total of the first items, for each number of them.
     low: Vec<i64>,
     high: Vec<i64>,
+    /// What the first items can come to, in order, for each number of them up to some. It is empty until it is needed.
+    totals: Vec<Vec<i64>>,
     /// For each item, an atom and whether it has to be true.
     signs: Vec<(usize, bool)>,
     atoms: HashMap<(usize, i64), usize>,
@@ -66,6 +68,18 @@ impl Sum {
         self.others.retain(|_, it| *it < first);
         if self.signs.iter().any(|it| it.0 >= first) {
             self.signs.clear();
+        }
+    }
+
+    /// The least total from this one on that so many of the first items can come to, as far as that is known. To come to
+    /// at least one is the same as to come to at least the other, so one atom is enough for both.
+    fn reachable(&mut self, count: usize, least: i64) -> i64 {
+        if self.totals.is_empty() {
+            self.totals = totals(&self.items);
+        }
+        match self.totals.get(count) {
+            Some(all) => all.get(all.partition_point(|it| *it < least)).copied().unwrap_or(least),
+            None => least,
         }
     }
 
@@ -117,6 +131,8 @@ pub type Seen = HashMap<(usize, Vec<u32>), (i64, usize)>;
 
 const MOST_ATOMS: usize = 20_000_000;
 const MOST_TOTALS: usize = 1_000_000;
+/// So many totals of a sum's first items are looked at to find atoms that say the same.
+const MOST_REACHABLE: usize = 20_000;
 
 impl Grounder {
     pub fn add_hidden(&mut self, hidden: Hidden) -> usize {
@@ -400,6 +416,7 @@ impl Grounder {
             items,
             low,
             high,
+            totals: Vec::new(),
             signs: Vec::new(),
             atoms: HashMap::new(),
             others: HashMap::new(),
@@ -444,6 +461,8 @@ impl Grounder {
         if self.sums[sum].high[count] < least {
             return !is_true;
         }
+        // The whole sum keeps its number, since that is shown.
+        let least = if self.is_merging && count < self.sums[sum].items.len() { self.sums[sum].reachable(count, least) } else { least };
         let id = match self.sums[sum].atoms.get(&(count, least)) {
             Some(it) => *it,
             None => {
@@ -683,6 +702,29 @@ impl Grounder {
         }
         Ok(all.into_iter().map(|it| self.values.add(Value::Num(it))).collect())
     }
+}
+
+/// What the first items can come to, for each number of them until there are too many totals.
+fn totals(items: &[Item]) -> Vec<Vec<i64>> {
+    let mut out = vec![vec![0]];
+    // If all numbers are 1, then each total can be reached.
+    if items.iter().all(|it| it.weight.abs() <= 1) {
+        return out;
+    }
+    let mut size = 1;
+    for item in items.iter() {
+        let last = &out[out.len() - 1];
+        if size + 2 * last.len() > MOST_REACHABLE {
+            break;
+        }
+        // Both halves are in order.
+        let mut all: Vec<i64> = last.iter().copied().chain(last.iter().map(|it| it.saturating_add(item.weight))).collect();
+        all.sort();
+        all.dedup();
+        size += all.len();
+        out.push(all);
+    }
+    out
 }
 
 /// Hashes `(fold, items)` so `sum_ids` can deduplicate sums without cloning every `Vec<Item>`.
