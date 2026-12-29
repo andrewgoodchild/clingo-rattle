@@ -122,7 +122,7 @@ The theorems are `checkAnswers_optimum` and `checkAnswers_optima` in [`Certifica
 
 Inside the solver and the checker, `:~ body. [W@P,T]` is a rule for a hidden atom `#cost(W,P,T)`. So the checker in `stable` covers which costs an answer pays, with no change to it or to its proof. `Cost.lean` proves that these atoms change nothing else.
 
-There are two searches for the best answer, which take turns and share the best one so far. One looks for ever cheaper answers. The other assumes that nothing that costs more is true, and finds small groups of literals of which at least one has to be, as clingo does with `--opt-strategy=usc`. Each group raises what an answer costs at least. New variables count how many of a group are true, so that no cost is lost. The proof says what these variables count, and which costs they stand for. The checker works out what that adds up to, and `costOk_sound` proves that this is never more than an answer costs.
+There are two searches for the best answer, which take turns and share the best one so far. One looks for ever cheaper answers. The other assumes that nothing that costs more is true, and finds small groups of literals of which at least one has to be, as clingo does with `--opt-strategy=usc`. Each group raises what an answer costs at least. It begins with the literals that cost the most, and adds cheaper ones once there is an answer without these. New variables count how many of a group are true, so that no cost is lost. The proof says what these variables count, and which costs they stand for. The checker works out what that adds up to, and `costOk_sound` proves that this is never more than an answer costs.
 
 ## Speed and earlier work
 
@@ -134,11 +134,11 @@ For problems with costs, these are seconds of CPU time. Clingo has two strategie
 |---|---|---|---|---|
 | Smallest cover of a graph with 60 nodes | 0.01 | 0.01 | 0.4 | 0.01 |
 | Largest independent set, 200 nodes | 0.01 | 0.01 | over 20 | 0.01 |
-| Tour of 12 cities | 0.07 | 0.03 | 0.04 | 0.05 |
-| Tour of 16 cities | 6.3 | 0.5 | 5.5 | 0.09 |
-| Clauses of which as few as possible are broken | 1.8 | 1.6 | 0.3 | 0.4 |
-| Schedule with two priorities | 4.5 | 2.5 | 0.7 | over 20 |
-| Knapsack with 30 items | 3.0 | 1.5 | 0.4 | over 20 |
+| Tour of 12 cities | 0.05 | 0.04 | 0.05 | 0.05 |
+| Tour of 16 cities | 0.5 | 0.3 | 3.4 | 0.12 |
+| Clauses of which as few as possible are broken | 0.4 | 0.5 | 0.2 | 0.4 |
+| Schedule with two priorities | 2.0 | 3.0 | 0.2 | over 20 |
+| Knapsack with 30 items | 0.4 | 1.7 | 0.3 | over 20 |
 
 The grounder turns each sum in a body into rules about what its first items come to. If that takes more than ten atoms for each item, then the search does without these rules. `crates/search/src/sums.rs` works out the least and the most that the sum can still come to, and the proof gives clauses about the whole sum, which `totalOk_sound` covers. Once there is an answer, the search fills in the atoms that it left out, so the checker in `stable` still sees all the rules. This made the knapsack about 7 times faster without a proof (16.3 to 2.2 seconds). With few atoms the rules are better: 13 pigeons in 4 holes that hold 3 each take 0.3 seconds with them, and over 15 without. The limit of ten comes from a few problems, so others may do better with another one.
 
@@ -243,7 +243,7 @@ As with the command, every answer that the library gives has passed the proved c
 
 ### Speed and memory next to clingo
 
-Seconds of CPU time and memory at the peak, the best of three runs on a busy computer, with one thread and without `--proof`. These and all other times in this README are with the usual compiler, and not with the [second one](#building):
+Seconds of CPU time and memory at the peak, the best of three runs on a busy computer, with one thread and without `--proof`. These and all other times in this README are with the usual compiler, unless they say that they are with the [second one](#building):
 
 | Problem | This | clingo 5.8 |
 |---|---|---|
@@ -252,7 +252,7 @@ Seconds of CPU time and memory at the peak, the best of three runs on a busy com
 | 3 colours for 500 nodes and 1,100 edges | 0.03 s, 10 MB | 0.01 s, 12 MB |
 | 60 queens | 0.02 s, 23 MB | 0.04 s, 15 MB |
 | Cover of 100 nodes and 250 edges | 0.00 s, 7 MB | over 40 s, 31 MB |
-| Knapsack with 26 items | 0.12 s, 17 MB | 0.13 s, 11 MB |
+| Knapsack with 26 items | 0.11 s, 15 MB | 0.13 s, 11 MB |
 | 9 pigeons in 8 holes | 0.11 s, 8 MB | 0.12 s, 10 MB |
 | 10 pigeons in 9 holes | 0.44 s, 9 MB | 0.61 s, 12 MB |
 | All 14,200 ways to place 12 queens | 0.88 s, 10 MB | 1.36 s, 17 MB |
@@ -260,11 +260,11 @@ Seconds of CPU time and memory at the peak, the best of three runs on a busy com
 | Reachability among 400 nodes, only grounding | 0.31 s, 44 MB | 0.45 s, 30 MB |
 | 400,000 pairs, only grounding | 0.27 s, 49 MB | 0.34 s, 63 MB |
 
-This solver uses two ways to the least cost, in turns. That is why the cover is so much faster here, but on a knapsack one of the ways is of no use. While a way is still far from the best answer, it gets less and less of the time. The compiler matters too: with `rustc`, the same source takes 19% less time on 16 hard problems together.
+This solver uses two ways to the least cost, in turns. That is why the cover is so much faster here, but on a knapsack one of the ways is of no use. While a way is still far from the best answer, it gets less and less of the time. The compiler matters too: with `rustc`, the same source takes 19% less time on 16 hard problems together. The second compiler typically saves 6% on such problems, and 20% on those with costs.
 
-Clingo's default isn't its best for each problem. On 16 random problems with three literals in each constraint, most of which have no answer, clingo's default takes 2.6 times as long as this solver, and clingo with `--configuration=frumpy` 10% less than this solver. Like that one, this solver restarts ever later if answers have no costs, and keeps the clauses that are often of use. A knapsack with 30 items takes 0.45 seconds, 1.09 with clingo's default, and 0.20 with `frumpy`. Of 25 problems with costs, three are covers that clingo doesn't finish in ten seconds with either setting, and this solver does in 0.1. On the other 22 together, clingo's default takes 76% of this solver's time, and `frumpy` 57%.
+Clingo's default isn't its best for each problem. On 16 random problems with three literals in each constraint, most of which have no answer, clingo's default takes 2.6 times as long as this solver, and clingo with `--configuration=frumpy` 10% less than this solver. Like that one, this solver restarts ever later if answers have no costs, and keeps the clauses that are often of use. A knapsack with 30 items takes 0.45 seconds, 1.09 with clingo's default, and 0.20 with `frumpy`. Of 25 problems with costs, three are covers that clingo doesn't finish in ten seconds with either setting, and this solver does in 0.1. On the other 22, clingo's default typically takes 84% of this solver's time, and `frumpy` 64%. These are geometric means, and which solver is faster depends on the kind. On 48 more random problems of 12 kinds, with the second compiler here, this solver takes a seventh of the time of clingo's default for assignments, a sixth for tours, and far less for covers. For schedules, colourings and penalties at two priorities it takes 1.2 to 1.6 times as long.
 
-With `-t 4`, four of these random problems take 0.13 to 1.8 seconds by the clock instead of 0.22 to 3.2, which is 1.7 to 2.5 times faster, and 10 pigeons in 9 holes take 0.35 instead of 0.46. Clingo gains more, since it starts from more: 0.10 to 1.8 seconds instead of 0.8 to 41, and 0.29 instead of 0.62 for the pigeons. On 13 problems with costs, most of which take less than half a second, four threads are 1.8 times faster than one here, and clingo's four take about half of that time.
+With `-t 4`, four of these random problems take 0.13 to 1.8 seconds by the clock instead of 0.22 to 3.2, which is 1.7 to 2.5 times faster, and 10 pigeons in 9 holes take 0.35 instead of 0.46. Clingo gains more, since it starts from more: 0.10 to 1.8 seconds instead of 0.8 to 41, and 0.29 instead of 0.62 for the pigeons. On 13 problems with costs, most of which take less than half a second, four threads are 2.2 times faster than one here, and clingo's four take a bit more than half of that time.
 
 Listing a great many answers takes slightly less time than in clingo: 3.9 seconds instead of 5.0 for 426,880 answers of about 110 atoms, and 0.7 instead of 1.4 if they are only counted, with `-q`. Clingo is faster for small answers, as in the table. Each answer goes through the proved checker, so it is worst with large sums: 380,663 answers of a program with three `#sum`s take 1.2 seconds instead of 0.14. The memory hardly grows with their number, unless `--proof` is given.
 

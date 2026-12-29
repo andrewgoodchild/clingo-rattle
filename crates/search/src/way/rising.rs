@@ -4,8 +4,14 @@ use crate::proof::{Meaning, Why};
 use crate::solver::{Lit, NONE, Value, negate};
 use super::Way;
 
-/// How many conflicts it may take to make a core smaller.
-const SHRINKING: usize = 1000;
+/// How much work it may take to make a core smaller: this many hundredths of what it took to find the core, and a little more.
+const SHRINKING: usize = 50;
+const LEAST_SHRINKING: usize = 20_000;
+
+/// If this is the most that a literal costs, then those that cost at least a quarter of it are assumed.
+fn floor_of(amount: i64) -> i64 {
+    (amount - 1) / 4 + 1
+}
 
 impl<'a> Way<'a> {
     /// Assumes one more literal. If one is false, then this learns why. It gives `false` if all are true.
@@ -21,8 +27,15 @@ impl<'a> Way<'a> {
                     return false;
                 }
             };
-            let open = self.counters.costs.at(level).iter().filter(|it| self.solver.value(**it) == Value::Open);
-            self.assumed = open.map(|it| negate(*it)).collect();
+            let costs = &self.counters.costs;
+            let open: Vec<Lit> = costs.at(level).iter().copied().filter(|it| self.solver.value(*it) == Value::Open).collect();
+            let most = open.first().map_or(1, |it| costs.amount(*it));
+            let floor = match self.floor {
+                Some((of, floor)) if of == level && floor <= most => floor,
+                _ => floor_of(most),
+            };
+            self.floor = Some((level, floor));
+            self.assumed = open.iter().filter(|it| costs.amount(**it) >= floor).map(|it| negate(*it)).collect();
             self.checked = 0;
         }
         while self.checked < self.assumed.len() {
@@ -37,6 +50,7 @@ impl<'a> Way<'a> {
                 Value::False => {
                     let (clause, id) = self.solver.core(lit, &self.counters);
                     let (clause, id) = self.shrink(lit, clause, id);
+                    self.cored = self.solver.work;
                     self.solver.undo(0);
                     if !self.solver.is_closed && (clause.len() == 1 || clause.iter().all(|it| self.solver.value(*it) == Value::Open)) {
                         self.relax(clause, id);
@@ -48,19 +62,33 @@ impl<'a> Way<'a> {
         false
     }
 
+    /// Assumes cheaper literals too from now on. Only level 0 may be open. It tells whether there are any.
+    pub(crate) fn lower_floor(&mut self) -> bool {
+        let Some((level, floor)) = self.floor else { return false };
+        let costs = &self.counters.costs;
+        let next = costs.at(level).iter().find(|it| self.solver.value(**it) == Value::Open && costs.amount(**it) < floor);
+        match next {
+            Some(it) => {
+                self.floor = Some((level, floor_of(costs.amount(*it))));
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Leaves out literals that a clause can do without, as far as that is quick to see. `last` is the assumption that was
     /// found false.
     fn shrink(&mut self, last: Lit, mut clause: Vec<Lit>, mut id: usize) -> (Vec<Lit>, usize) {
         // These contradict each other only with the last one, so they are needed.
         let mut needed = vec![last];
-        let mut left = SHRINKING;
+        let end = self.solver.work + (self.solver.work - self.cored) * SHRINKING / 100 + LEAST_SHRINKING;
         loop {
             let mut order = needed.clone();
             order.extend(self.assumed.iter().filter(|it| clause.contains(&negate(**it)) && !needed.contains(it)));
             if order.len() == needed.len() {
                 return (clause, id);
             }
-            let found = match self.contradiction(&order, &mut left) {
+            let found = match self.contradiction(&order, end) {
                 Some(it) => it,
                 None => return (clause, id),
             };
@@ -72,21 +100,16 @@ impl<'a> Way<'a> {
         }
     }
 
-    /// Assumes these in turn, and gives the first that is false then. It gives up if that takes more conflicts than are
-    /// left.
-    fn contradiction(&mut self, lits: &[Lit], left: &mut usize) -> Option<Lit> {
+    /// Assumes these in turn, and gives the first that is false then. It gives up once this much work is done.
+    fn contradiction(&mut self, lits: &[Lit], end: usize) -> Option<Lit> {
         self.solver.undo(0);
         self.checked = 0;
         loop {
             if let Some(conflict) = self.settle() {
-                if *left == 0 {
-                    return None;
-                }
-                *left -= 1;
                 self.resolve(conflict);
                 continue;
             }
-            if self.solver.is_closed {
+            if self.solver.is_closed || self.solver.work > end {
                 return None;
             }
             while self.checked < lits.len() && self.solver.value(lits[self.checked]) == Value::True {

@@ -54,8 +54,9 @@ use way::{Way, luby};
 /// time.
 const TURN: usize = if team::IS_HASTY { 4 } else { 500_000 };
 
-/// A least cost is far from the best answer if it would take more turns like the last one than this, or more groups.
-const FAR: i64 = 20;
+/// A least cost is far from the best answer if it would take more turns like the last one than this, or more groups, and if
+/// no fewer literals may still raise it than at first.
+const FAR: i64 = 8;
 /// How many times as much work the other way may do then. This doubles each time that it is still far, up to the second.
 const SHARE: usize = 4;
 const MOST_SHARE: usize = 64;
@@ -165,6 +166,8 @@ pub struct Search<'a> {
     /// answer.
     rose: Vec<i64>,
     is_far: bool,
+    /// A priority, and how many literals might raise its least cost at first.
+    open: Option<(usize, usize)>,
     /// How many times as much work the other way may do then.
     share: usize,
     threads: usize,
@@ -224,6 +227,7 @@ impl<'a> Search<'a> {
             is_stopped: false,
             rose: Vec::new(),
             is_far: false,
+            open: None,
             share: SHARE,
             threads,
             crew,
@@ -358,9 +362,16 @@ impl<'a> Search<'a> {
         let costs = &self.ways[0].counters.costs;
         let now = costs.least();
         let level = (0..now.len()).find(|it| now[*it] != best[*it]).unwrap_or(0);
+        // If each group has many literals, then few are left soon, however bad the best answer still is.
+        let open = costs.at(level).len();
+        let first = match self.open {
+            Some((of, first)) if of == level => first,
+            _ => open,
+        };
+        self.open = Some((level, first));
         if let (Some(before), Some(step)) = (self.rose.get(level), costs.last_step()) {
             let gap = best[level] - now[level];
-            self.is_far = gap > FAR * (now[level] - before).max(step);
+            self.is_far = gap > FAR * (now[level] - before).max(step) && open >= first;
             self.share = if self.is_far { (2 * self.share).min(MOST_SHARE) } else { SHARE };
         }
         self.rose = now.to_vec();
