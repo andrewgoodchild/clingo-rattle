@@ -110,6 +110,10 @@ E|s(1..2). p(X..X+1) : s(X) ; q.
 A|{a;b;c} > 1. :- a.
 A|1 < {a;b;c} != 3.
 A|{a(1..3)} = 2. :- {a(1..2)} > 1.
+A|{c;a}. {b : a} > 1 :- c. :- not c, not a.
+A|{c;a;d}. 2 {a : d; b} 0 :- c. :- a, d.
+A|{d;c;a}. 2 {b : a} 0 :- c. b :- d. :- not c, not b.
+A|{a;b;c}. u :- not not b. 2 {v : not not x; x; x : c, not v} 0 :- u. {x; x : a; v : not not b, not c} 1 :- b.
 A|2 #sum{X : a(X) : X = 1..3; 2 : b} 4.
 A|#max{X : a(X) : X = 1..3} = 2.
 A|{a;b}. not a ; b. not not a :- b.
