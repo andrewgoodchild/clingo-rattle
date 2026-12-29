@@ -512,8 +512,11 @@ impl Options {
 /// How each thread goes about its search.
 pub fn portfolio(threads: usize) -> String {
     let mut out = "# How the threads of clingo-rattle search. These aren't clingo's configurations, and can't be read by it.\n".to_string();
-    for it in 0..threads.max(8) {
-        out.push_str(&format!("[thread.{it}]: {}\n", search::manner(it)));
+    for has_costs in [false, true] {
+        out.push_str(if has_costs { "# If answers have costs:\n" } else { "# If they have none:\n" });
+        for it in 0..threads.max(8) {
+            out.push_str(&format!("[thread.{it}]: {}\n", search::manner(it, has_costs)));
+        }
     }
     out
 }

@@ -168,7 +168,7 @@ A choice can have any bounds, as in `1 < {a; b; c} != 3.`, and a head can also b
 
 Clingo's options are there as well: brave and cautious consequences, projection, all modes for costs, `--stats`, JSON and the other formats for answers, time limits, and the output as text, `aspif`, reified facts or `smodels`. `build/clingo --help` lists them. Options about how clingo searches, such as `--configuration`, are accepted and change nothing, but a value that clingo refuses is refused here too.
 
-`-t 4` searches with four threads, which trade short clauses that they have learned whenever one restarts. `--print-portfolio` shows how each one searches. With `--proof`, one thread does all the work.
+`-t 4` searches with four threads, which trade short clauses that they have learned whenever one restarts. If answers have costs, one thread in four raises the least cost that is still possible, and the others look for better answers. `--print-portfolio` shows how each one searches. With `--proof`, one thread does all the work.
 
 `--lemma-out` writes what a search has learned, and `--lemma-in` reads it again.
 
@@ -264,7 +264,7 @@ This solver uses two ways to the least cost, in turns. That is why the cover is 
 
 Clingo's default isn't its best for each problem. On 16 random problems with three literals in each constraint, most of which have no answer, clingo's default takes 2.6 times as long as this solver, and clingo with `--configuration=frumpy` 10% less than this solver. Like that one, this solver restarts ever later if answers have no costs, and keeps the clauses that are often of use. A knapsack with 30 items takes 0.45 seconds, 1.09 with clingo's default, and 0.20 with `frumpy`. Of 25 problems with costs, three are covers that clingo doesn't finish in ten seconds with either setting, and this solver does in 0.1. On the other 22 together, clingo's default takes 76% of this solver's time, and `frumpy` 57%.
 
-With `-t 4`, four of these random problems take 0.13 to 1.8 seconds by the clock instead of 0.22 to 3.2, which is 1.7 to 2.5 times faster, and 10 pigeons in 9 holes take 0.35 instead of 0.46. Clingo gains more, since it starts from more: 0.10 to 1.8 seconds instead of 0.8 to 41, and 0.29 instead of 0.62 for the pigeons. On 13 problems with costs, most of which take less than half a second, four threads are only 1.4 times faster than one here, and clingo's four take about 40% of that time.
+With `-t 4`, four of these random problems take 0.13 to 1.8 seconds by the clock instead of 0.22 to 3.2, which is 1.7 to 2.5 times faster, and 10 pigeons in 9 holes take 0.35 instead of 0.46. Clingo gains more, since it starts from more: 0.10 to 1.8 seconds instead of 0.8 to 41, and 0.29 instead of 0.62 for the pigeons. On 13 problems with costs, most of which take less than half a second, four threads are 1.8 times faster than one here, and clingo's four take about half of that time.
 
 Listing a great many answers takes slightly less time than in clingo: 3.9 seconds instead of 5.0 for 426,880 answers of about 110 atoms, and 0.7 instead of 1.4 if they are only counted, with `-q`. Clingo is faster for small answers, as in the table. Each answer goes through the proved checker, so it is worst with large sums: 380,663 answers of a program with three `#sum`s take 1.2 seconds instead of 0.14. The memory hardly grows with their number, unless `--proof` is given.
 

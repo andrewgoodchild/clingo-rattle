@@ -26,6 +26,8 @@ pub const IS_HASTY: bool = cfg!(feature = "hasty");
 
 /// How many clauses the first thread looks at before the others start.
 pub const ALONE: usize = if IS_HASTY { 3 } else { 3_000_000 };
+/// The same if answers have costs, where two ways take turns already and more of them help sooner.
+pub const TOGETHER: usize = if IS_HASTY { 3 } else { 300_000 };
 /// How many each looks at in the first round, and at most in any.
 const ROUND: usize = if IS_HASTY { 15 } else { 3_000_000 };
 const LONGEST: usize = 60_000_000;
@@ -43,13 +45,27 @@ pub fn is_slowing(number: usize, has_costs: bool) -> bool {
     (number % 4 == 3) == has_costs
 }
 
+/// For a problem with costs: whether the thread with this number raises the least cost that is possible, where the others
+/// look for better answers, and which one of those that do the same it is. One in four is enough for that. It helps the
+/// others only if it gets as far as the best answer.
+fn role(thread: usize) -> (bool, usize) {
+    if thread % 4 == 0 { (true, thread / 4) } else { (false, thread - thread / 4 - 1) }
+}
+
 /// How the thread with this number searches, in words.
-pub fn manner(number: usize) -> String {
+pub fn manner(thread: usize, has_costs: bool) -> String {
+    if !has_costs {
+        return variation(thread, false);
+    }
+    let (is_rising, number) = role(thread);
+    format!("{}, {}", if is_rising { "raises the bound" } else { "improves answers" }, variation(number, true))
+}
+
+fn variation(number: usize, has_costs: bool) -> String {
     let signs = if crate::solver::is_flipped(number) { ", the other sign first" } else { "" };
     let keep = crate::heap::KEEP[number % crate::heap::KEEP.len()];
-    let (slowing, luby) = ("ever later", "by Luby's sequence");
-    let (plain, costs) = if is_slowing(number, false) { (slowing, luby) } else { (luby, slowing) };
-    format!("restarts {plain}, or {costs} if answers have costs, first after {}, activity kept {keep}{signs}", PACE[number % PACE.len()])
+    let when = if is_slowing(number, has_costs) { "ever later" } else { "by Luby's sequence" };
+    format!("restarts {when}, first after {}, activity kept {keep}{signs}", PACE[number % PACE.len()])
 }
 
 /// What a thread has passed on in this round.
@@ -85,8 +101,12 @@ impl<'a> Search<'a> {
         let first = self.ways.len();
         let halt = Arc::new(AtomicBool::new(false));
         for i in first..self.threads {
-            let mut way = self.ways[i % first].clone();
-            way.vary(i / first);
+            let (from, number) = match (first, role(i)) {
+                (2, (is_rising, number)) => (!is_rising as usize, number),
+                _ => (i % first, i / first),
+            };
+            let mut way = self.ways[from].clone();
+            way.vary(number);
             way.solver.recount();
             way.restarts = 0;
             self.ways.push(way);

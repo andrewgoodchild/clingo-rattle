@@ -343,7 +343,7 @@ impl<'a> Search<'a> {
             if !stays {
                 self.now = 1 - self.now;
             }
-            if self.may_team() && self.ways.iter().map(|it| it.solver.work).sum::<usize>() > team::ALONE {
+            if self.may_team() && self.ways.iter().map(|it| it.solver.work).sum::<usize>() > team::TOGETHER {
                 self.start_team();
             }
         }
