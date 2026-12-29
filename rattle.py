@@ -10,6 +10,9 @@
     ./rattle.py test [SUITE]    run the suites in tests/, or only this one, all at once
     ./rattle.py verdict         link all these theorems for tests/verified, compile it and run it
 
+`build` uses the fork's second, optimizing compiler if rattle/bootstrap/macos/optimizing/build.py there has built it. All
+else uses build/rattle, as `build --quick` does, and all steps use the compiler that RATTLE names, if it is set.
+
 It passes the steps what Bazel's rules in the fork's rattle/bazel would.
 """
 
@@ -29,6 +32,9 @@ if not (TOOLCHAIN / "rattle" / "library").exists():
     sys.exit(f"{TOOLCHAIN} isn't there; toolchain/bootstrap.sh makes it")
 RATTLE = Path(os.environ.get("RATTLE", TOOLCHAIN / "build" / "rattle")).resolve()
 LIBRARY = TOOLCHAIN / "rattle" / "library"
+# The fork's second compiler makes faster programs, but no libraries for C. RATTLE names the only one to use.
+OPTIMIZING = TOOLCHAIN / "rattle" / "bootstrap" / "macos" / "optimizing"
+HAS_OPTIMIZING = "RATTLE" not in os.environ and (TOOLCHAIN / "build" / "optimizing" / "rattle").exists()
 OUT = HERE / "build" / "proofs"
 
 sys.path.insert(0, str(TOOLCHAIN / "rattle" / "bootstrap" / "macos"))
@@ -72,6 +78,31 @@ def run(words):
     print(f"{words[1]} {words[words.index('--crate-name') + 1]}: {time.monotonic() - began:.1f}s", flush=True)
 
 
+def hasty_search():
+    """A copy of the crate `search` with its feature `hasty` on, since the second compiler's script takes no features."""
+    folder = HERE / "build" / "hasty" / "search"
+    shutil.rmtree(folder, ignore_errors=True)
+    shutil.copytree(HERE / "crates" / "search" / "src", folder / "src")
+    file, feature = folder / "src" / "team.rs", 'cfg!(feature = "hasty")'
+    text = file.read_text()
+    if text.count(feature) != 1:
+        sys.exit(f"crates/search/src/team.rs should have `{feature}` once")
+    file.write_text(text.replace(feature, "true"))
+    return folder
+
+
+def build_optimized(args, output):
+    crates = []
+    for name, (below, root) in OURS.items():
+        folder = hasty_search() if args.hasty and name == "search" else HERE / "crates" / name
+        crates.append(",".join([f"{name}={folder}/src/{root}", "core", "os", "std", *below]))
+    began = time.monotonic()
+    done = subprocess.run([sys.executable, "-B", str(OPTIMIZING / "compile.py"), "-j", str(args.jobs), str(output), *crates])
+    if done.returncode != 0:
+        sys.exit(f"{OPTIMIZING / 'compile.py'} failed with status {done.returncode}")
+    print(f"build cli with the optimizing compiler: {time.monotonic() - began:.1f}s", flush=True)
+
+
 def build(args):
     names = list(LIBRARY_CRATES)
     crates = [",".join([f"{name}={LIBRARY / name}/src/lib.rt", *below]) for name, (below, _) in LIBRARY_CRATES.items()]
@@ -79,6 +110,10 @@ def build(args):
         crates.append(",".join([f"{name}={HERE}/crates/{name}/src/{root}", "core", "os", "std", *below]))
     output = HERE / "build" / ("clingo-hasty" if args.hasty else "clingo")
     output.parent.mkdir(exist_ok=True)
+    if HAS_OPTIMIZING and not args.quick:
+        return build_optimized(args, output)
+    if "RATTLE" not in os.environ and not args.quick:
+        print(f"{OPTIMIZING / 'build.py'} makes a compiler whose programs are faster; this uses the usual one", flush=True)
     options = [] if args.quick else ["-O3"]
     if args.hasty:
         options += ["--feature", "search/hasty"]

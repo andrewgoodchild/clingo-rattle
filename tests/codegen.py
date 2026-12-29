@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Checks the code that our fork of the Rattle compiler makes, with random programs.
+"""Checks the code that the compilers of our fork of Rattle make, with random programs.
 
     tests/codegen.py [COMPILER] [--random N] [--seed S] [--jobs N]
 
-COMPILER is the one of our fork of Rattle if it isn't given. The fork has a part that gives registers to variables and
-shortens the code, and a mistake there could make any program wrong. Each program here is valid Rust too, so what it prints
-has to be the same as with `rustc`, which has to be installed. Programs that differ are kept in build/codegen.
+Without COMPILER, it checks the fork's usual compiler, and also the second, optimizing one if that is built. Both have a
+part that gives registers to variables and shortens the code, and a mistake there could make any program wrong. Each program
+here is valid Rust too, so what it prints has to be the same as with `rustc`, which has to be installed. Programs that
+differ are kept in build/codegen.
 """
 import argparse
 import os
@@ -20,6 +21,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent.parent
 FORK = Path(os.environ.get("RATTLE_FORK", HERE.parent / "rattle")).resolve()
 LIBRARY = FORK / "rattle" / "library"
+OPTIMIZING = FORK / "build" / "optimizing" / "rattle"
 CRATES = {"core": "", "os": ",core", "global": ",core", "access": ",core,os", "alloc": ",core,global",
           "heap": ",core,os,access,alloc", "std": ",core,os,access,heap,global,alloc"}
 T = ['u8', 'u16', 'u32', 'u64', 'i8', 'i16', 'i32', 'i64', 'usize', 'u128', 'i128']
@@ -120,11 +122,14 @@ def compare(seed, args):
         "ours": [args.compiler, "build", "--unproved", "--target", "arm64-macos", "-O3", "--crate-name", "app", "--output", folder / "ours",
                  "--library-crates", ",".join(CRATES), *(f"{name}={LIBRARY}/{name}/src/lib.rt{below}" for name, below in CRATES.items()),
                  f"app={main},core,os,std"],
-        "rustc": ["rustc", "-O", "-Coverflow-checks=off", "-o", folder / "rustc", main],
     }
-    said = []
+    if args.has_optimizing:
+        script = FORK / "rattle" / "bootstrap" / "macos" / "optimizing" / "compile.py"
+        builds["optimizing"] = [sys.executable, "-B", script, "-j", "2", folder / "optimizing", f"app={main},core,os,std"]
     # `rustc` is first, since a program that takes long with it says nothing about ours.
-    for name, words in reversed(builds.items()):
+    builds = {"rustc": ["rustc", "-O", "-Coverflow-checks=off", "-o", folder / "rustc", main], **builds}
+    expected = None
+    for name, words in builds.items():
         built = subprocess.run(words, capture_output=True, text=True)
         if built.returncode != 0:
             return f"{name} can't build {main}: {built.stderr[-600:]}"
@@ -135,21 +140,25 @@ def compare(seed, args):
                 shutil.rmtree(folder)
                 return None
             return f"{main} takes too long with {name}"
-        said.append((ran.returncode, ran.stdout))
-    if said[0] != said[1]:
-        return f"{main} differs"
+        said = (ran.returncode, ran.stdout)
+        if name == "rustc":
+            expected = said
+        elif said != expected:
+            return f"{main} differs with {name}"
     shutil.rmtree(folder)
     return None
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("compiler", nargs="?", type=Path, default=FORK / "build" / "rattle")
+    parser.add_argument("compiler", nargs="?", type=Path)
     parser.add_argument("--random", type=int, default=20)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--functions", type=int, default=20, help="how many each program has")
     parser.add_argument("-j", "--jobs", type=int, default=4)
     args = parser.parse_args()
+    args.has_optimizing = args.compiler is None and OPTIMIZING.exists()
+    args.compiler = args.compiler or FORK / "build" / "rattle"
     args.out = HERE / "build" / "codegen"
     args.out.mkdir(parents=True, exist_ok=True)
     wrong = 0
@@ -158,7 +167,7 @@ def main():
             if problem:
                 wrong += 1
                 print(problem, flush=True)
-    print(f"{args.random} programs: {wrong} wrong")
+    print(f"{args.random} programs with {'both compilers' if args.has_optimizing else 'one compiler'}: {wrong} wrong")
     sys.exit(wrong != 0)
 
 

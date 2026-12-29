@@ -44,7 +44,7 @@ A program with disjunctions such as `a ; b :- c.` goes to `minimal::check(rules,
 - **How aggregates become rules.** The checkers in `stable` and `minimal` know no aggregates. The grounder turns each into ordinary rules over hidden atoms, which `--text` doesn't show. That `#max` is at least 3 says that some element counts whose first term is at least 3, so `#min` and `#max` become a `#count` of such elements that has to be at least 1. `--text` prints them that way, where clingo prints `3<=#max{..}`. `groundcheck` reads both, and `aggWays_spec` in [`Aggregate.lean`](lean/Grounding/Aggregate.lean) proves that they say the same, from the proof in [`Order.lean`](lean/Grounding/Order.lean) that any two terms are in order. For `N = #max{..}` each possible value has such a list, so many values make for a long text: 11 MB for 1,000 of them, whose proof takes 17 seconds to check. Only `groundcheck` with a proof from `--proof` covers this step, since it checks the answers themselves.
 - **What scripts and propagators do.** Atoms of a theory, clauses that a propagator adds and externals that a program sets are taken as they are given. The rules around them are checked as always.
 - **The program around the checker.** `rattle.py build` compiles all of the source without its proofs. The checker in it has the source that is proved, but no theorem covers the executable.
-- **The ARM64 machine code.** It comes from our fork of [`xymoxy/rattle`](https://github.com/xymoxy/rattle), whose ARM64 backend is tested and not proved.
+- **The ARM64 machine code.** It comes from one of the two compilers in our fork of [`xymoxy/rattle`](https://github.com/xymoxy/rattle), as [Building](#building) says. What both write is tested and not proved.
 
 `tests/compare.py` covers these by comparison with official clingo.
 
@@ -243,7 +243,7 @@ As with the command, every answer that the library gives has passed the proved c
 
 ### Speed and memory next to clingo
 
-Seconds of CPU time and memory at the peak, the best of three runs on a busy computer, with one thread and without `--proof`:
+Seconds of CPU time and memory at the peak, the best of three runs on a busy computer, with one thread and without `--proof`. These and all other times in this README are with the usual compiler, and not with the [second one](#building):
 
 | Problem | This | clingo 5.8 |
 |---|---|---|
@@ -276,6 +276,7 @@ This needs an Apple silicon Mac with Rust, Python 3 and Xcode's command line too
 
 ```
 toolchain/bootstrap.sh       # clones our fork of Rattle to ../rattle and builds its compiler, which can take hours
+../rattle/rattle/bootstrap/macos/optimizing/build.py   # optional: builds a second compiler, for a faster build/clingo
 ./rattle.py build            # compiles build/clingo
 ./rattle.py capi             # compiles build/lib/libclingo.dylib
 ./rattle.py setup            # checks the logic and the library's contracts, once per compiler
@@ -286,11 +287,14 @@ toolchain/bootstrap.sh       # clones our fork of Rattle to ../rattle and builds
 
 The fork is [`andrewgoodchild/rattle`](https://github.com/andrewgoodchild/rattle), which starts from [`xymoxy/rattle`](https://github.com/xymoxy/rattle). [`base.sh`](toolchain/base.sh) has the commit that this project is tested with. After a change there, `python3 -B rattle/bootstrap/macos/rebuild_local.py` builds the compiler three times in about seven minutes, each time with the one before, and accepts it only if the last two are the same.
 
-What the fork adds:
+The fork has two compilers. The usual one builds `libclingo` and checks the proofs. The second is [roscopeco's](https://github.com/roscopeco/rattle), whose programs are often faster, but C can't call them. If it is there, `./rattle.py build` uses it for `build/clingo` and `build/clingo-hasty`, and if not, the usual one. `./rattle.py build --quick` always uses the usual one, without `-O3`, and `RATTLE=../rattle/build/rattle ./rattle.py build` uses it with `-O3`.
+
+What the fork adds to the usual one:
 
 - It optimizes libraries, which Rattle doesn't yet.
-- It makes better code for Apple silicon: variables stay in registers where Rattle keeps them in memory, also in functions with large frames and for pairs of small numbers. What was loaded or tested before isn't loaded or tested again, a division by a power of two is a shift, and what a failed check needs is out of the way. The last passes over the code run on several cores, with the same result, so compiling takes about 13 seconds.
-- It writes the names of functions into programs and libraries, so that profilers and crash reports can show them.
+- It makes better code for Apple silicon: variables stay in registers where Rattle keeps them in memory, also in functions with large frames and for pairs of small numbers. What was loaded or tested before isn't loaded or tested again, a division by a power of two is a shift, and what a failed check needs is out of the way. The last passes over the code run on several cores, with the same result, so compiling `build/clingo` takes about 13 seconds.
+- It writes the names of functions into programs and libraries, so that profilers and crash reports can show them. The second compiler doesn't, so use the usual one to profile `build/clingo`.
+- Rattle code can call C's function pointers, and pass on pointers to C's own functions. Nothing here uses that yet.
 - On a Mac, programs free the stack of each thread that has ended. Without that, a search with `-t 4` that has many short rounds once grew to 1.9 GB, and takes 7 MB now.
 
 No proof depends on any of this.
@@ -340,7 +344,7 @@ These also compare with clingo's command, on random input:
 
 `tests/sanitize.py` isn't part of `tests/all.py`. It compiles the same source with `rustc` and its address sanitizer, and runs programs, clingo's Python tests and `callbacks.py` with that. `tests/sanitize.py thread` does the same with the thread sanitizer and searches by several threads, which start at once and have short rounds there.
 
-`tests/codegen.py` checks our fork's compiler, by comparing what random programs print with the same programs from `rustc`. A mistake there could make any program wrong, and no proof covers it.
+`tests/codegen.py` checks our fork's usual compiler, and the second one if it is built, by comparing what random programs print with the same programs from `rustc`. A mistake there could make any program wrong, and no proof covers it.
 
 `tests/speed.py CLINGO` gives [the table above](#speed-and-memory-next-to-clingo).
 
@@ -356,7 +360,7 @@ These also compare with clingo's command, on random input:
 | `tables` | Compact tables and lists that others use |
 | `engine` | Puts these together: files, options, solving in steps, and all formats |
 | `cli` | The command |
-| `capi` | The library with clingo's C interface. A small part is in C, since Rattle can't call function pointers |
+| `capi` | The library with clingo's C interface. A small part is in C, from when Rattle couldn't call C's function pointers |
 
 ## License
 
