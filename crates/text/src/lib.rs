@@ -174,6 +174,8 @@ pub struct Member {
     pub tuple: Vec<Term>,
     /// It is from `{a; b}`, and the tuple's second term is an atom.
     pub is_atom: bool,
+    /// It counts an atom that the rule itself may choose, which is the first one of the condition.
+    pub is_chosen: bool,
     pub condition: Vec<Literal>,
 }
 
@@ -197,6 +199,9 @@ pub enum Head {
         lower: Option<Term>,
         elements: Vec<Element>,
         upper: Option<Term>,
+        /// What has to hold in place of bounds, for a head like `#sum{..} > 5`. A constraint says so too. Here it is only
+        /// for finding out whether there is anything to choose.
+        limit: Option<Aggregate>,
     },
     /// `a : c ; b`, with at least two elements or a condition.
     Either(Vec<Element>),

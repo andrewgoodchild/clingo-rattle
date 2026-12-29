@@ -12,7 +12,7 @@ use crate::{
     Rel, Rule, SHOW, Script, Span, Term,
 };
 use std::sync::Arc;
-use chains::{apart, conditional, has_many, not_all, opposite, shared_variables};
+use chains::{apart, conditional, has_many, has_pool, not_all, opposite, shared_variables};
 
 /// Reads a file that a text includes. It gets the part that the text is in, the part that the text started in, and the
 /// program. It returns whether it read the file now.
@@ -343,7 +343,12 @@ impl Lower<'_, '_> {
         }
         body.extend(reading.body);
         if let Some((lower, upper)) = reading.choice {
-            let head = Head::Choice { lower, elements: reading.elements, upper };
+            // Each value of a pool would have a limit of its own, so then there is none.
+            let limit = match &reading.against {
+                Some(Literal::Aggregate(it)) if !it.guards.iter().any(|it| has_pool(&it.1)) => Some(Aggregate { nots: 0, ..it.clone() }),
+                _ => None,
+            };
+            let head = Head::Choice { lower, elements: reading.elements, upper, limit };
             self.push(line, place.clone(), head, body.clone());
             if let Some(it) = reading.against {
                 body.push(it);
@@ -465,7 +470,7 @@ impl Lower<'_, '_> {
                     let more = self.literals(it.condition);
                     for (tuple, mut condition) in heads {
                         condition.extend(more.iter().cloned());
-                        members.extend(apart(condition).into_iter().map(|condition| Member { place: Place::default(), tuple: tuple.clone(), is_atom, condition }));
+                        members.extend(apart(condition).into_iter().map(|condition| Member { place: Place::default(), tuple: tuple.clone(), is_atom, is_chosen: false, condition }));
                     }
                 }
             }
@@ -474,7 +479,7 @@ impl Lower<'_, '_> {
                     let place = tuple.first().map_or(Place::default(), |it| self.place(it.at));
                     let tuple: Vec<Term> = tuple.into_iter().map(|it| self.term(it)).collect();
                     let condition = self.literals(condition);
-                    members.extend(apart(condition).into_iter().map(|condition| Member { place: place.clone(), tuple: tuple.clone(), is_atom: false, condition }));
+                    members.extend(apart(condition).into_iter().map(|condition| Member { place: place.clone(), tuple: tuple.clone(), is_atom: false, is_chosen: false, condition }));
                 }
             }
             Members::Head(_) => {}

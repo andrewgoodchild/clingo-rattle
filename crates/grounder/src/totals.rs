@@ -337,7 +337,7 @@ impl Grounder {
         self.extremes.len() - 1
     }
 
-    fn is_better(&self, is_max: bool, a: u32, b: u32) -> bool {
+    pub(crate) fn is_better(&self, is_max: bool, a: u32, b: u32) -> bool {
         self.values.compare(a, b) == if is_max { Ordering::Greater } else { Ordering::Less }
     }
 
@@ -365,7 +365,7 @@ impl Grounder {
         self.threshold((0, sum), 1, is_true, mode, body)
     }
 
-    fn tuple(&mut self, all: &[Expr], binding: &[u32]) -> Option<Vec<u32>> {
+    pub(crate) fn tuple(&mut self, all: &[Expr], binding: &[u32]) -> Option<Vec<u32>> {
         let mut out = Vec::new();
         for it in all.iter() {
             out.push(eval(it, binding, &mut self.values)?);

@@ -82,6 +82,7 @@ fn alternatives(it: &Aggregate) -> Vec<Vec<Literal>> {
                         place: member.place.clone(),
                         tuple,
                         is_atom: member.is_atom,
+                        is_chosen: member.is_chosen,
                         condition: condition.clone(),
                     });
                 }

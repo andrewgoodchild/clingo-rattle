@@ -195,7 +195,7 @@ impl Lower<'_, '_> {
             for (own, mut all) in self.counted(literals, members.len()) {
                 all.extend(condition.iter().cloned());
                 let tuple = if is_set { own } else { tuple.clone() };
-                members.extend(apart(all).into_iter().map(|condition| Member { place: Place::default(), tuple: tuple.clone(), is_atom: false, condition }));
+                members.extend(apart(all).into_iter().map(|condition| Member { place: Place::default(), tuple: tuple.clone(), is_atom: false, is_chosen: false, condition }));
             }
         }
         let mut guards = Vec::new();
@@ -215,7 +215,7 @@ impl Lower<'_, '_> {
                 condition.push(Literal::Atom(0, atom.clone()));
                 condition.extend(element.condition.iter().cloned());
                 let tuple = if is_set { vec![Term::Num(0), atom] } else { tuple.clone() };
-                members.extend(apart(condition).into_iter().map(|condition| Member { place: place.clone(), tuple: tuple.clone(), is_atom: is_set, condition }));
+                members.extend(apart(condition).into_iter().map(|condition| Member { place: place.clone(), tuple: tuple.clone(), is_atom: is_set, is_chosen: true, condition }));
             }
             if let (Fold::Sum | Fold::SumPlus, Some(it), true) = (fold, tuple.first(), is_single || !is_plain) {
                 if !matches!(it, Term::Num(_)) {

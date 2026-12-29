@@ -132,7 +132,17 @@ pub struct Compiled {
     pub body: Vec<Cond>,
     pub totals: Vec<Total>,
     pub theories: Vec<TheoryUse>,
+    /// What the atoms that are chosen have to meet, if that isn't in the target. One of these is enough, and without any
+    /// there is no limit.
+    pub limits: Vec<Limit>,
     pub vars: Vec<String>,
+}
+
+/// An aggregate about atoms that a rule may choose. If it can't hold, there is nothing to choose.
+pub struct Limit {
+    pub total: Total,
+    /// For each member, the atom that is chosen, which isn't among its conditions.
+    pub chosen: Vec<Option<Pattern>>,
 }
 
 /// The predicates, by name and arity.
@@ -292,19 +302,29 @@ impl<'a> Compiler<'a> {
                     lower,
                     elements,
                     upper,
+                    limit,
                 } => {
                     let all = unpool_elements(elements);
+                    let limit: Vec<Literal> = limit.iter().map(|it| Literal::Aggregate(it.clone())).collect();
+                    // A `!=` gives two.
+                    let limits: Vec<Literal> = if limit.is_empty() { limit } else { unpool_literals(&limit).into_iter().flatten().collect() };
                     if lower.is_none() && upper.is_none() {
                         for (atom, condition) in all.iter() {
                             self.vars.clear();
                             let mut conds = Vec::new();
                             self.literals(&body, &mut conds)?;
-                            let totals = self.totals()?;
+                            self.literals(&limits, &mut conds)?;
+                            let mut totals = self.totals()?;
+                            let last = totals.split_off(totals.len() - limits.len());
+                            let own = limits.iter().zip(last).map(|(given, it)| self.limit(given, it)).collect();
                             // An aggregate in the body may have a local variable of the same name.
                             let mut parts = self.parts(&[(atom.clone(), condition.clone())])?;
                             if let Some(mut part) = parts.pop() {
                                 conds.append(&mut part.conds);
                                 self.add(Target::Free(part.atom), conds, totals, out)?;
+                                if let Some(it) = out.last_mut() {
+                                    it.limits = own;
+                                }
                             }
                         }
                         continue;
@@ -317,6 +337,21 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Takes the atoms that are chosen out of the conditions of this aggregate, which is what `given` is compiled to.
+    fn limit(&self, given: &Literal, mut total: Total) -> Limit {
+        let mut chosen = Vec::new();
+        if let Literal::Aggregate(all) = given {
+            for (member, own) in all.members.iter().zip(total.members.iter_mut()) {
+                let at = own.conds.iter().position(|it| member.is_chosen && matches!(it, Cond::Pos(_)));
+                chosen.push(match at.map(|it| own.conds.remove(it)) {
+                    Some(Cond::Pos(it)) => Some(it),
+                    _ => None,
+                });
+            }
+        }
+        Limit { total, chosen }
     }
 
     fn bounded(
@@ -386,7 +421,7 @@ impl<'a> Compiler<'a> {
 
     fn add(&mut self, target: Target, mut body: Vec<Cond>, totals: Vec<Total>, out: &mut Vec<Compiled>) -> Result<(), String> {
         let theories = self.uses(&mut body)?;
-        out.push(Compiled { line: self.line, place: self.place.clone(), target, body, totals, theories, vars: self.vars.clone() });
+        out.push(Compiled { line: self.line, place: self.place.clone(), target, body, totals, theories, limits: Vec::new(), vars: self.vars.clone() });
         Ok(())
     }
 

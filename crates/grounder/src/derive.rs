@@ -234,6 +234,23 @@ impl Grounder {
                 Head::Atom(id)
             }
             Target::Free(atom) => {
+                let (mut at, mut may_choose) = (0, rule.limits.is_empty() || self.is_gathering());
+                for (i, it) in rule.limits.iter().enumerate() {
+                    let own = &plans[at..at + it.total.members.len()];
+                    at += it.total.members.len();
+                    // All bindings with the same values of these variables share what was found.
+                    let key = (usize::MAX - i, it.total.uses.iter().map(|it| binding[*it]).collect::<Vec<u32>>());
+                    let known = seen.get(&key).map(|it| it.0 == 1);
+                    let holds = match known {
+                        Some(it) => it,
+                        None => self.may_choose(it, own, binding),
+                    };
+                    seen.insert(key, (holds as i64, 0));
+                    may_choose = may_choose || holds;
+                }
+                if !may_choose {
+                    return Ok(());
+                }
                 let at = match self.arguments(atom, binding) {
                     Some(it) => it,
                     None => return Ok(()),
@@ -390,6 +407,9 @@ impl Grounder {
             total_plans.push(own);
         }
         let mut plans = Vec::new();
+        for member in rule.limits.iter().flat_map(|it| it.total.members.iter()) {
+            plans.push(plan(&member.conds, &[], &mut bound.clone(), &mut self.tables, &self.values));
+        }
         if let Target::Bounded(_, all, _) | Target::Either(all) = &rule.target {
             for part in all.iter() {
                 let mut local = bound.clone();
@@ -512,10 +532,10 @@ pub(crate) fn modes(rule: &Compiled, is_here: &dyn Fn(usize) -> bool) -> Vec<Mod
     out
 }
 
-/// The predicates in a rule's aggregates.
+/// The predicates in a rule's aggregates, and in what limits its head.
 pub(crate) fn total_preds(rule: &Compiled) -> Vec<usize> {
     let mut out = Vec::new();
-    for it in rule.totals.iter() {
+    for it in rule.totals.iter().chain(rule.limits.iter().map(|it| &it.total)) {
         for member in it.members.iter() {
             body_preds(&member.conds, &mut out);
         }

@@ -135,7 +135,10 @@ pub fn without_unnamed(rule: &Rule) -> Option<(Rule, Vec<Rule>)> {
     work.literals(&mut out.body);
     match &mut out.head {
         Head::Constraint | Head::Atom(_) => {}
-        Head::Choice { elements, .. } => work.elements(elements),
+        Head::Choice { elements, limit, .. } => {
+            work.elements(elements);
+            limit.iter_mut().flat_map(|it| it.members.iter_mut()).for_each(|it| work.member(it));
+        }
         Head::Either(elements) => {
             elements.iter_mut().for_each(|it| work.term(&mut it.atom));
             work.elements(elements);

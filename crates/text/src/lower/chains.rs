@@ -27,7 +27,7 @@ pub(super) fn against(mut all: Vec<Literal>, out: &mut Vec<Literal>) -> Result<(
 
 /// `not` of these comparisons together, as a count of one that holds if they do.
 pub(super) fn not_all(all: Vec<Literal>) -> Literal {
-    let members = vec![Member { place: Place::default(), tuple: vec![Term::Sym(CHAIN.to_string())], is_atom: false, condition: all }];
+    let members = vec![Member { place: Place::default(), tuple: vec![Term::Sym(CHAIN.to_string())], is_atom: false, is_chosen: false, condition: all }];
     Literal::Aggregate(Aggregate { nots: 1, fold: Fold::Count, members, guards: vec![(Rel::Ge, Term::Num(1))], split: Vec::new() })
 }
 
@@ -102,7 +102,7 @@ pub(super) fn conditional(literal: Vec<Literal>, condition: Vec<Literal>) -> Lit
     for (first, all) in [(1, condition), (0, both)] {
         let mut tuple = vec![Term::Num(first)];
         tuple.extend(names.iter().map(|it| Term::Var(it.clone())));
-        members.extend(apart(all).into_iter().map(|condition| Member { place: Place::default(), tuple: tuple.clone(), is_atom: false, condition }));
+        members.extend(apart(all).into_iter().map(|condition| Member { place: Place::default(), tuple: tuple.clone(), is_atom: false, is_chosen: false, condition }));
     }
     Literal::Aggregate(Aggregate { nots: 0, fold: Fold::All, members, guards: Vec::new(), split: Vec::new() })
 }

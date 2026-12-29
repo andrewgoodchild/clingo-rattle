@@ -4,13 +4,15 @@
 //! sum, and the disjunction gives that or another head. A choice with bounds becomes `{a} :- c.` for each of its elements,
 //! and constraints about how many there are with a condition that holds.
 
-use crate::compile::{Expr, Part};
+use crate::compile::{Expr, Limit, Part};
 use crate::join::{Join, Plan, eval};
 use crate::totals::{Body, Item, Mode};
 use crate::values::Value;
 use crate::Grounder;
 use stable::{Choice, Head, Rule};
-use text::Fold;
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use text::{Fold, Rel};
 
 /// A head, with its condition.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,18 +67,104 @@ impl Grounder {
         out
     }
 
-    /// Whether the bound can be met, and the least or greatest number that it allows.
-    fn bound(&mut self, expr: &Option<Expr>, binding: &[u32], is_lower: bool) -> Option<(bool, Option<i64>)> {
-        let expr = match expr {
-            Some(it) => it,
-            None => return Some((true, None)),
+    /// Whether something from `low` to `high` meets all of these. As in clingo, there is something between any two values, so
+    /// `1 < #count{..} < 2` can be met.
+    fn can_meet(&self, low: u32, high: u32, guards: &[(Rel, u32)]) -> bool {
+        // The ends of what is left, and whether they are out themselves.
+        let (mut floor, mut ceiling) = ((low, false), (high, false));
+        for (rel, value) in guards.iter() {
+            let is_out = matches!(rel, Rel::Gt | Rel::Lt);
+            if matches!(rel, Rel::Ge | Rel::Gt | Rel::Eq) {
+                match self.values.compare(*value, floor.0) {
+                    Ordering::Greater => floor = (*value, is_out),
+                    Ordering::Equal => floor.1 = floor.1 || is_out,
+                    Ordering::Less => {}
+                }
+            }
+            if matches!(rel, Rel::Le | Rel::Lt | Rel::Eq) {
+                match self.values.compare(*value, ceiling.0) {
+                    Ordering::Less => ceiling = (*value, is_out),
+                    Ordering::Equal => ceiling.1 = ceiling.1 || is_out,
+                    Ordering::Greater => {}
+                }
+            }
+        }
+        match self.values.compare(floor.0, ceiling.0) {
+            Ordering::Less => true,
+            Ordering::Equal => !floor.1 && !ceiling.1,
+            Ordering::Greater => false,
+        }
+    }
+
+    /// Whether more atoms may turn out to be possible that a rule's head has conditions on. Then its bounds rule nothing out
+    /// yet: in `2 {b; a : b}`, only `b` is possible at first, and it is what makes `a` possible. Clingo misses that, and
+    /// loses the answer with both.
+    pub(crate) fn is_gathering(&self) -> bool {
+        self.is_trying && self.kept.is_none()
+    }
+
+    /// Whether atoms can be chosen so that this limit is met, as far as is known now of what is possible.
+    pub(crate) fn may_choose(&mut self, limit: &Limit, plans: &[Plan], binding: &[u32]) -> bool {
+        let total = &limit.total;
+        let mut guards = Vec::new();
+        for (rel, it) in total.guards.iter() {
+            match eval(it, binding, &mut self.values) {
+                Some(it) => guards.push((*rel, it)),
+                None => return false,
+            }
+        }
+        // Each tuple counts once. This tells which do in every answer.
+        let mut tuples: HashMap<Vec<u32>, bool> = HashMap::new();
+        for (i, member) in total.members.iter().enumerate() {
+            let mut join = Join::new(&self.tables, &self.atoms, &mut self.values, binding.to_vec());
+            join.run(&plans[i].steps);
+            let found = join.found;
+            for local in found.chunks(binding.len().max(1)) {
+                let Some(cond) = self.body(&member.conds, local) else { continue };
+                let Some(tuple) = self.tuple(&member.tuple, local) else { continue };
+                let is_chosen = match &limit.chosen[i] {
+                    Some(it) => match self.arguments(it, local) {
+                        Some(at) => self.tables[it.pred].find(&at).is_none_or(|it| !self.atoms[it].is_fact),
+                        None => continue,
+                    },
+                    None => false,
+                };
+                let is_sure = !is_chosen && cond.0.is_empty() && cond.1.is_empty();
+                let it = tuples.entry(tuple).or_insert(false);
+                *it = *it || is_sure;
+            }
+        }
+        let (low, high) = if matches!(total.fold, Fold::Min | Fold::Max) {
+            // The best term of those that are there in every answer, and of all.
+            let is_max = total.fold == Fold::Max;
+            let none = self.values.add(if is_max { Value::Inf } else { Value::Sup });
+            let (mut sure, mut best) = (none, none);
+            for (tuple, is_sure) in tuples.iter() {
+                let Some(first) = tuple.first() else { continue };
+                if self.is_better(is_max, *first, best) {
+                    best = *first;
+                }
+                if *is_sure && self.is_better(is_max, *first, sure) {
+                    sure = *first;
+                }
+            }
+            if is_max { (sure, best) } else { (best, sure) }
+        } else {
+            let (mut low, mut high) = (0i64, 0i64);
+            for (tuple, is_sure) in tuples.iter() {
+                let weight = match total.fold {
+                    Fold::Count => 1,
+                    _ => tuple.first().and_then(|it| self.values.number(*it)).unwrap_or(0),
+                };
+                if weight < 0 && total.fold == Fold::SumPlus {
+                    continue;
+                }
+                low = low.saturating_add(if *is_sure { weight } else { weight.min(0) });
+                high = high.saturating_add(if *is_sure { weight } else { weight.max(0) });
+            }
+            (self.values.add(Value::Num(low)), self.values.add(Value::Num(high)))
         };
-        let value = eval(expr, binding, &mut self.values)?;
-        Some(match self.values.number(value) {
-            Some(it) => (true, Some(it)),
-            // `#inf` is less than any number, and all others are greater.
-            None => (matches!(self.values.get(value), Value::Inf) == is_lower, None),
-        })
+        self.can_meet(low, high, &guards)
     }
 
     /// The term that looks like this atom.
@@ -98,14 +186,29 @@ impl Grounder {
         is_trying: bool,
     ) -> Result<(), String> {
         // Without a value for a bound there is no such rule.
-        let ((can_reach, lower), (can_stay, upper)) = match (self.bound(lower, binding, true), self.bound(upper, binding, false)) {
-            (Some(lower), Some(upper)) => (lower, upper),
-            _ => return Ok(()),
-        };
-        let lower = lower.unwrap_or(0).max(0);
-        // No number of atoms is within the bounds. The choice stays, since each atom that may be true needs a rule.
-        let is_hopeless = !can_reach || !can_stay || upper.is_some_and(|it| it < 0);
+        let mut guards = Vec::new();
+        for (rel, expr) in [(Rel::Ge, lower), (Rel::Le, upper)] {
+            if let Some(it) = expr {
+                match eval(it, binding, &mut self.values) {
+                    Some(it) => guards.push((rel, it)),
+                    None => return Ok(()),
+                }
+            }
+        }
         let given = self.given(parts, plans, binding);
+        let count = given.chunk_by(|a, b| a.atom == b.atom).count() as i64;
+        let sure = given.iter().filter(|it| it.is_plain() && self.atoms[it.atom].is_fact).count() as i64;
+        let (low, high) = (self.values.add(Value::Num(sure)), self.values.add(Value::Num(count)));
+        if !self.is_gathering() && !self.can_meet(low, high, &guards) {
+            // No number of atoms is within the bounds. As in clingo, this rule makes none of them possible then.
+            if !is_trying {
+                self.rules.push(Rule { head: Head::Constraint, pos, neg });
+            }
+            return Ok(());
+        }
+        // What isn't a number is `#inf` as the lower bound here, or something above all numbers as the upper one.
+        let number = |of: Rel| guards.iter().find(|it| it.0 == of).and_then(|it| self.values.number(it.1));
+        let (lower, upper) = (number(Rel::Ge).unwrap_or(0).max(0), number(Rel::Le));
         let is_plain = given.iter().all(|it| it.is_plain());
         let is_against = |it: &Given| it.cond.0.iter().any(|it| neg.contains(it)) || it.cond.1.iter().any(|it| pos.contains(it));
         for it in given.iter() {
@@ -118,7 +221,7 @@ impl Grounder {
         }
         let mut atoms: Vec<usize> = given.iter().filter(|it| it.is_plain()).map(|it| it.atom).collect();
         atoms.dedup();
-        if is_plain && !is_hopeless {
+        if is_plain {
             let head = Head::Among(Choice {
                 atoms,
                 lower: lower as usize,
@@ -144,12 +247,6 @@ impl Grounder {
             self.rules.push(Rule { head, pos: body.0, neg: body.1 });
         }
 
-        let count = given.chunk_by(|a, b| a.atom == b.atom).count() as i64;
-        let sure = given.iter().filter(|it| it.is_plain() && self.atoms[it.atom].is_fact).count() as i64;
-        if is_hopeless || lower > count || upper.is_some_and(|it| it < lower || it < sure) {
-            self.rules.push(Rule { head: Head::Constraint, pos, neg });
-            return Ok(());
-        }
         let mut settled = 0;
         let mut items: Vec<Item> = Vec::new();
         for same in given.chunk_by(|a, b| a.atom == b.atom) {

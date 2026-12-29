@@ -20,6 +20,7 @@ from pathlib import Path
 
 OURS = Path(__file__).resolve().parent.parent / "build" / "clingo"
 RELATIONS = {"!=": operator.ne, "=": operator.eq, "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
+CHOICE = re.compile(r"(\d*) ?\{(.*)\} ?(\d*)$")
 AGGREGATE = re.compile(r"(not not |not )?(#?\w*\+?)\{(.*)\} (\S+) (-?\d+)$")
 
 
@@ -48,10 +49,15 @@ def pick_program(seed):
     atoms = "abcd"[: rng.randint(2, 4)]
     lines = []
     for _ in range(rng.randint(2, 6)):
-        kind = rng.choice(["atom"] * 6 + ["choice"] * 2 + ["either", "constraint", "condition", "conditions"])
+        kind = rng.choice(["atom"] * 6 + ["choice"] * 2 + ["bounds"] * 2 + ["either", "constraint", "condition", "conditions"])
         head = rng.choice(atoms)
         if kind == "choice":
             head = f"{{{head}}}"
+        elif kind == "bounds":
+            # What one element's condition needs may be what another one chooses.
+            parts = [rng.choice(atoms) + rng.choice(["", f" : {pick_literal(rng, atoms)}"]) for _ in range(rng.randint(1, 3))]
+            low, high = rng.choice([(1, ""), (2, ""), (3, ""), ("", 0), ("", 1), (1, 1), (1, 2), (2, 2), (2, 1)])
+            head = f"{low} {{{'; '.join(parts)}}} {high}".strip()
         elif kind == "either":
             head = f"{head} ; {rng.choice(atoms)}"
         elif kind == "constraint":
@@ -130,8 +136,13 @@ def split_body(text):
 
 
 def head_holds(text, inside, answer):
-    if text.startswith("{"):
-        return text[1:-1] in inside or text[1:-1] not in answer
+    found = CHOICE.match(text)
+    if found:
+        low, parts, high = found.groups()
+        parts = [it.partition(" : ")[::2] for it in parts.split("; ")]
+        count = len({atom for atom, condition in parts if atom in answer and all_hold(condition, answer, answer)})
+        is_within = int(low or 0) <= count <= int(high or count)
+        return is_within and all(atom in inside or atom not in answer or not all_hold(condition, inside, answer) for atom, condition in parts)
 
     def one(part):
         # As clingo reads it, a head with a condition gives the head only, and only while the condition holds.

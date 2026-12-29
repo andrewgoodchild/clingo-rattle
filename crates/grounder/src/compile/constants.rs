@@ -231,6 +231,7 @@ impl Constants {
                 place: member.place.clone(),
                 tuple,
                 is_atom: member.is_atom,
+                is_chosen: member.is_chosen,
                 condition: self.in_literals(&member.condition),
             });
         }
@@ -262,11 +263,13 @@ impl Constants {
                 lower,
                 elements,
                 upper,
+                limit,
             } => {
                 Head::Choice {
                     lower: lower.as_ref().map(|it| self.replace(it)),
                     elements: self.in_elements(elements),
                     upper: upper.as_ref().map(|it| self.replace(it)),
+                    limit: limit.as_ref().map(|it| self.in_aggregate(it)),
                 }
             }
             Head::Either(elements) => Head::Either(self.in_elements(elements)),
