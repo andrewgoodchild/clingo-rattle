@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Builds clingo's own program, Python module and C++ tests against build/lib, and runs clingo's own tests with them.
 
-    tests/upstream.py CLINGO_SOURCE [--lua LUA_SOURCE] [--limit SECONDS] [--jobs N]
+    tests/upstream.py CLINGO_SOURCE [--lua LUA_SOURCE] [--limit SECONDS] [--jobs N] [--build]
 
 CLINGO_SOURCE is a checkout of https://github.com/potassco/clingo at v5.8.0 with its submodules. LUA_SOURCE is an unpacked
 and compiled Lua 5.4. Without it, tests that need Lua are left out. Run `./rattle.py capi` first. The Python that runs
-this needs the package `cffi`. All that is built goes to build/upstream, and stays there for the next time.
+this needs the package `cffi`. All that is built goes to build/upstream, and stays there for the next time. With --build,
+it only builds.
 """
 
 import argparse
@@ -133,9 +134,12 @@ def main():
     parser.add_argument("--lua", type=Path)
     parser.add_argument("--limit", type=float, default=60)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--build", action="store_true")
     args = parser.parse_args()
     args.source = args.source.resolve()
     build(args)
+    if args.build:
+        return
     env = dict(os.environ, PYTHONPATH=str(OUT / "py"))
     is_good = True
     with ThreadPoolExecutor(args.jobs) as pool:
