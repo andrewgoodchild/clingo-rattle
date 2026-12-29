@@ -26,26 +26,46 @@ pub const IS_HASTY: bool = cfg!(feature = "hasty");
 
 /// How many clauses the first thread looks at before the others start.
 pub const ALONE: usize = if IS_HASTY { 3 } else { 3_000_000 };
+/// The same if answers have costs, where two ways take turns already and more of them help sooner.
+pub const TOGETHER: usize = if IS_HASTY { 3 } else { 300_000 };
 /// How many each looks at in the first round, and at most in any.
 const ROUND: usize = if IS_HASTY { 15 } else { 3_000_000 };
 const LONGEST: usize = 60_000_000;
+
+/// How many conflicts there are before a thread trades clauses with the others again.
+pub const TRADE: usize = if IS_HASTY { 3 } else { 100 };
 
 /// How many conflicts there are before the first restart, for one thread after the other.
 const PACE: [usize; 4] = [100, 50, 200, 400];
 
 /// Whether the thread with this number restarts ever later. It keeps the clauses that are often of use then. That is better
-/// for most hard problems without costs, and worse for most with costs, so one thread after the other does the other thing.
+/// for most hard problems without costs, and worse for most with costs. One thread in four does the other thing, for the
+/// problems that are different.
 pub fn is_slowing(number: usize, has_costs: bool) -> bool {
-    (number % 2 == 1) == has_costs
+    (number % 4 == 3) == has_costs
+}
+
+/// For a problem with costs: whether the thread with this number raises the least cost that is possible, where the others
+/// look for better answers, and which one of those that do the same it is. One in four is enough for that. It helps the
+/// others only if it gets as far as the best answer.
+fn role(thread: usize) -> (bool, usize) {
+    if thread % 4 == 0 { (true, thread / 4) } else { (false, thread - thread / 4 - 1) }
 }
 
 /// How the thread with this number searches, in words.
-pub fn manner(number: usize) -> String {
+pub fn manner(thread: usize, has_costs: bool) -> String {
+    if !has_costs {
+        return variation(thread, false);
+    }
+    let (is_rising, number) = role(thread);
+    format!("{}, {}", if is_rising { "raises the bound" } else { "improves answers" }, variation(number, true))
+}
+
+fn variation(number: usize, has_costs: bool) -> String {
     let signs = if crate::solver::is_flipped(number) { ", the other sign first" } else { "" };
     let keep = crate::heap::KEEP[number % crate::heap::KEEP.len()];
-    let (slowing, luby) = ("ever later", "by Luby's sequence");
-    let (plain, costs) = if is_slowing(number, false) { (slowing, luby) } else { (luby, slowing) };
-    format!("restarts {plain}, or {costs} if answers have costs, first after {}, activity kept {keep}{signs}", PACE[number % PACE.len()])
+    let when = if is_slowing(number, has_costs) { "ever later" } else { "by Luby's sequence" };
+    format!("restarts {when}, first after {}, activity kept {keep}{signs}", PACE[number % PACE.len()])
 }
 
 /// What a thread has passed on in this round.
@@ -81,8 +101,12 @@ impl<'a> Search<'a> {
         let first = self.ways.len();
         let halt = Arc::new(AtomicBool::new(false));
         for i in first..self.threads {
-            let mut way = self.ways[i % first].clone();
-            way.vary(i / first);
+            let (from, number) = match (first, role(i)) {
+                (2, (is_rising, number)) => (!is_rising as usize, number),
+                _ => (i % first, i / first),
+            };
+            let mut way = self.ways[from].clone();
+            way.vary(number);
             way.solver.recount();
             way.restarts = 0;
             self.ways.push(way);
@@ -123,6 +147,7 @@ impl<'a> Search<'a> {
         }
         crew.run(jobs);
         let mut answers: Vec<(usize, Answer)> = Vec::new();
+        let mut was_stopped = false;
         self.helped += events[1..].iter().map(|it| it.1).sum::<f64>();
         for (i, (event, _)) in events.into_iter().enumerate() {
             match event {
@@ -131,14 +156,17 @@ impl<'a> Search<'a> {
                     (self.now, self.winner) = (i, i);
                     return Outcome::Done;
                 }
-                Event::Stopped => return Outcome::Stopped,
+                Event::Stopped => was_stopped = true,
                 Event::Pause => {}
             }
         }
-        if answers.is_empty() {
-            return Outcome::Nothing;
+        if !answers.is_empty() {
+            return Outcome::Answer(self.settle_answers(answers));
         }
-        Outcome::Answer(self.settle_answers(answers))
+        if was_stopped {
+            return Outcome::Stopped;
+        }
+        Outcome::Nothing
     }
 
     /// Goes on with the way that has found an answer. If a cheaper one is wanted, then the others go on too, and otherwise
@@ -164,21 +192,25 @@ impl<'a> Search<'a> {
         self.spent = Effort { choices: spent.choices - own.choices, conflicts: spent.conflicts - own.conflicts, restarts: spent.restarts - own.restarts, ..spent };
         self.now = 0;
         self.is_team = false;
+        self.ways[0].solver.stop_sharing();
         self.ways[0].halt = None;
         self.ways[0].seat = None;
         self.ways[0].turn = ALONE;
     }
 
-    /// Has the ways pass on what they have learned. All of them go back to the start for that.
+    /// Has the ways pass on what they have learned. If answers have costs, all of them go back to the start for that, since
+    /// the bound is new.
     fn exchange(&mut self) {
         // Once the least cost is known, the search for all answers goes on with one that has a tag. It may only have learned
         // what holds without the costs.
         let is_tagged = |it: &Way| it.tag != crate::NONE;
         let has_tag = self.ways.iter().any(is_tagged);
         for way in self.ways.iter_mut() {
-            way.finish();
-            if let Some(clause) = way.pending.take() {
-                way.solver.remind(clause);
+            if has_tag || way.goal.is_optimum() {
+                way.finish();
+                if let Some(clause) = way.pending.take() {
+                    way.solver.remind(clause);
+                }
             }
             let may_give = !has_tag || is_tagged(way);
             if let Some(seat) = &mut way.seat {
@@ -207,7 +239,7 @@ impl<'a> Way<'a> {
         self.pace = PACE[number % PACE.len()];
     }
 
-    /// Passes on what it has learned since the last time. Only level 0 may be open, here and in `take`.
+    /// Passes on what it has learned since the last time.
     fn give(&mut self) {
         let Some(seat) = &self.seat else { return };
         let news = self.solver.give_out(self.shared);
@@ -216,22 +248,31 @@ impl<'a> Way<'a> {
         }
     }
 
-    /// Learns what the others have passed on.
+    /// Learns what the others have passed on, up to a clause that is false now.
     fn take(&mut self) {
         let Some(seat) = &mut self.seat else { return };
+        if self.pending.is_some() {
+            return;
+        }
         for (i, it) in seat.all.iter().enumerate().filter(|it| it.0 != seat.own) {
             let news: Vec<Arc<Vec<Lit>>> = {
                 let all = it.lock().unwrap();
                 all[seat.read[i]..].to_vec()
             };
-            seat.read[i] += news.len();
-            news.iter().for_each(|it| self.solver.take_in(it));
+            for it in news.iter() {
+                seat.read[i] += 1;
+                self.pending = self.solver.take_in(it);
+                if self.pending.is_some() {
+                    return;
+                }
+            }
         }
     }
 
+    /// Trades clauses with the others. The search goes on where it is.
     pub(crate) fn trade(&mut self) {
+        self.until_trade = TRADE;
         if self.seat.is_some() {
-            self.finish();
             self.give();
             self.take();
         }

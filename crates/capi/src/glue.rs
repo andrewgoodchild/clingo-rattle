@@ -22,10 +22,12 @@ unsafe extern "C" {
     pub unsafe fn glue_wait(data: *mut c_void, seconds: f64) -> bool;
     pub unsafe fn glue_thread_start(data: *mut c_void, f: u64, argument: u64) -> bool;
     pub unsafe fn glue_thread_join(data: *mut c_void);
+    pub unsafe fn glue_thread_is_own(data: *mut c_void) -> bool;
     pub unsafe fn glue_environment(name: *const u8) -> *const u8;
     pub safe fn glue_time() -> f64;
     pub safe fn glue_cpu_time() -> f64;
-    pub unsafe fn glue_alarm(flag: *const u8, seconds: u32);
+    pub unsafe fn glue_alarm_start(flag: *const u8, seconds: u32) -> *mut c_void;
+    pub unsafe fn glue_alarm_cancel(alarm: *mut c_void);
 }
 
 pub const RUNTIME: i32 = 1;

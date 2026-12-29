@@ -1,9 +1,22 @@
 #!/bin/bash
-# Builds the Rattle compiler from the fork in ./rattle, natively on Apple silicon. It follows
-# rattle/rattle/bootstrap/macos/README.md, "Building From Scratch". JOBS sets how many run at once.
+# Builds our fork of the Rattle compiler, natively on Apple silicon. The fork is beside this project, in ../rattle, or where
+# RATTLE_FORK says. If it isn't there, this clones it, at the commit in base.sh. The rest follows
+# rattle/bootstrap/macos/README.md there, "Building From Scratch". JOBS sets how many run at once.
+# After a change to the fork's sources, its rattle/bootstrap/macos/rebuild_local.py is much faster. Once that is pushed and
+# the tests pass with it, put the new commit into base.sh.
 # ANTT names a checker that is already built, for stage 1 to run.
 set -euo pipefail
-cd "$(dirname "$0")/rattle"
+if [ -n "${ANTT:-}" ]; then
+  ANTT=$(cd "$(dirname "$ANTT")" && printf '%s/%s' "$PWD" "$(basename "$ANTT")")
+  [ -x "$ANTT" ] || { echo "ANTT is not executable: $ANTT" >&2; exit 1; }
+fi
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/base.sh"
+if [ ! -e "$fork" ]; then
+  git clone https://github.com/andrewgoodchild/rattle "$fork"
+  git -C "$fork" switch -c clingo "$commit"
+fi
+cd "$fork"
 jobs=${JOBS:-4}
 step() { echo "== $(date +%H:%M:%S) $*"; }
 

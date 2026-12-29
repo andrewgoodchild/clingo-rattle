@@ -66,8 +66,11 @@ def main():
     wrong = [(it, *both) for it, both in zip(programs, found) if both[0] != both[1] and None not in both]
     for program, ours, real in wrong[: args.show]:
         print(f"--- {program}\n ours {ours}\n real {real}")
-    print(f"{len(programs)} programs, {sum(1 for it in found if it[1])} with errors: {len(wrong)} differ")
-    sys.exit(1 if wrong else 0)
+    slow = [it for it, both in zip(programs, found) if None in both]
+    for program in slow[: args.show]:
+        print(f"--- too slow\n{program}")
+    print(f"{len(programs)} programs, {sum(1 for it in found if it[1])} with errors: {len(wrong)} differ, {len(slow)} took too long")
+    sys.exit(1 if wrong or slow else 0)
 
 
 if __name__ == "__main__":

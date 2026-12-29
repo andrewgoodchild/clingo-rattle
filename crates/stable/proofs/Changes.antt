@@ -1,0 +1,360 @@
+-- Why `Follow` is right, in lemmas that cite no goal: a change leaves each rule as it was that doesn't mention the atom,
+-- and if all rules are fine, then the model is stable.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, has_some
+from Rattle.stable.crate.proofs.Sets use both
+from Rattle.stable.specs use
+    Chosen, Closed, Founded, Grows, Has_head, In, Is_fine, Kept, Marked, Mentions, Noted, Stable, Supported, Within, all_in,
+    applies, are_below, backs, backs_all, count, has, has_all, has_none, head_holds, heads_of, is_fine, number,
+    satisfies, uses_of
+from Rattle.stable.types use Among, Atom, Constraint, Head, Rule
+from native.Bool use eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length, length-set, replicate, set
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub in_front : (it : ℕ) (front back : List ℕ) → In it front → In it (front ++ back)
+in_front it [] back never = elim never [ ]
+in_front it (x ∷ rest) back (inl is) = inl is
+in_front it (x ∷ rest) back (inr later) = inr (in_front it rest back later)
+
+pub in_last : (it : ℕ) (front : List ℕ) → In it (front ++ (it ∷ []))
+in_last it [] = inl refl
+in_last it (x ∷ rest) = inr (in_last it rest)
+
+is_in : (it : ℕ) (all : List ℕ) → In it all ⊎ ¬ (In it all)
+is_in it [] = inr (λ never. never)
+is_in it (x ∷ rest) = go (ℕ_discrete x it) (is_in it rest)
+  where
+    go : Dec (x ≡ it) → In it rest ⊎ ¬ (In it rest) → In it (x ∷ rest) ⊎ ¬ (In it (x ∷ rest))
+    go (yes same) _ = inl (inl same)
+    go (no differ) (inl later) = inl (inr later)
+    go (no differ) (inr never) = inr (elim [ inl is ↦ differ is | inr later ↦ never later ])
+
+mentions : (atom : ℕ) (rule : Rule) → Mentions atom rule ⊎ ¬ (Mentions atom rule)
+mentions atom rule = go (is_in atom rule.pos) (is_in atom rule.neg) (is_in atom (heads_of rule.head))
+  where
+    go : In atom rule.pos ⊎ ¬ (In atom rule.pos)
+        → In atom rule.neg ⊎ ¬ (In atom rule.neg)
+        → In atom (heads_of rule.head) ⊎ ¬ (In atom (heads_of rule.head))
+        → Mentions atom rule ⊎ ¬ (Mentions atom rule)
+    go (inl it) _ _ = inl (inl it)
+    go (inr _) (inl it) _ = inl (inr (inl it))
+    go (inr _) (inr _) (inl it) = inl (inr (inr it))
+    go (inr a) (inr b) (inr c) = inr (elim [ inl it ↦ a it | inr (inl it) ↦ b it | inr (inr it) ↦ c it ])
+
+zeros : (size index : ℕ) → number (replicate size 0) index ≡ 0
+unfolding replicate
+zeros zero index = refl
+zeros (suc size) zero = refl
+zeros (suc size) (suc index) = zeros size index
+
+pub value_at : {A : Type 0} (list : List A) (at : ℕ) (value default : A)
+    → get_elem? list at ≡ some value
+    → get_or list at default ≡ value
+value_at list at value default is =
+    some-injective (get_or list at default) value
+      (sym (get_elem?-eq-get_or list default (at_bound list at is)) ∙ is)
+
+pub marked_first : (size : ℕ) (pending : List ℕ) → Marked (replicate size 0) 1 pending
+marked_first size pending index _ =
+    (omega (zeros size index), λ is. absurd (omega (zeros size index, is)))
+
+-- What the loops do in one turn.
+
+pub grows_by : (uses : List (List ℕ)) (at index : ℕ)
+    → at < length uses
+    → Grows uses (set uses at (uses_of uses at ++ (index ∷ [])))
+      × In index (uses_of (set uses at (uses_of uses at ++ (index ∷ []))) at)
+grows_by uses at index inside =
+    let more = uses_of uses at ++ (index ∷ []) in
+    let here : uses_of (set uses at more) at ≡ more = get_or-set_same uses at more [] inside in
+    ((length-set uses at more, λ atom it is_there. go atom it is_there (ℕ_discrete at atom)),
+     subst (λ all. In index all) (sym here) (in_last index (uses_of uses at)))
+  where
+    go : (atom it : ℕ)
+        → In it (uses_of uses atom)
+        → Dec (at ≡ atom)
+        → In it (uses_of (set uses at (uses_of uses at ++ (index ∷ []))) atom)
+    go atom it is_there (yes same) =
+        subst (λ place. In it (uses_of (set uses at (uses_of uses at ++ (index ∷ []))) place)) same
+          (subst (λ all. In it all) (sym (get_or-set_same uses at (uses_of uses at ++ (index ∷ [])) [] inside))
+            (in_front it (uses_of uses at) (index ∷ [])
+              (subst (λ place. In it (uses_of uses place)) (sym same) is_there)))
+    go atom it is_there (no differ) =
+        subst (λ all. In it all)
+          (sym (get_or-set-ne uses at atom (uses_of uses at ++ (index ∷ [])) [] differ)) is_there
+
+pub marked_by : (marks : List ℕ) (round : ℕ) (pending : List ℕ) (at : ℕ)
+    → at < length marks
+    → Marked marks round pending
+    → Marked (set marks at round) round (pending ++ (at ∷ []))
+marked_by marks round pending at inside marked index below = go (ℕ_discrete at index)
+  where
+    go : Dec (at ≡ index)
+        → (number (set marks at round) index ≤ round)
+          × (number (set marks at round) index ≡ round → In index (pending ++ (at ∷ [])))
+    go (yes same) =
+        let here : number (set marks at round) index ≡ round =
+              subst (λ it. number (set marks at round) it ≡ round) same (get_or-set_same marks at round 0 inside) in
+        (omega here, λ _. subst (λ it. In it (pending ++ (at ∷ []))) same (in_last at pending))
+    go (no differ) =
+        let there : number (set marks at round) index ≡ number marks index = get_or-set-ne marks at index round 0 differ in
+        let was = marked index (subst (λ it. index < it) (length-set marks at round) below) in
+        (omega (there, was.0), λ is. in_front index pending (at ∷ []) (was.1 (sym there ∙ is)))
+
+-- What stays the same if an atom changes that isn't among these.
+
+has_all_same : (model : List Bool) (atom : ℕ) (value : Bool) (atoms : List ℕ)
+    → ¬ (In atom atoms)
+    → has_all (set model atom value) atoms ≡ has_all model atoms
+has_all_same model atom value [] _ = refl
+has_all_same model atom value (x ∷ rest) none =
+    rw (get_or-set-ne model atom x value false (λ is. none (inl (sym is))),
+        has_all_same model atom value rest (λ later. none (inr later))) refl
+
+has_none_same : (model : List Bool) (atom : ℕ) (value : Bool) (atoms : List ℕ)
+    → ¬ (In atom atoms)
+    → has_none (set model atom value) atoms ≡ has_none model atoms
+has_none_same model atom value [] _ = refl
+has_none_same model atom value (x ∷ rest) none =
+    rw (get_or-set-ne model atom x value false (λ is. none (inl (sym is))),
+        has_none_same model atom value rest (λ later. none (inr later))) refl
+
+count_same : (model : List Bool) (atom : ℕ) (value : Bool) (atoms : List ℕ)
+    → ¬ (In atom atoms)
+    → count (set model atom value) atoms ≡ count model atoms
+count_same model atom value [] _ = refl
+count_same model atom value (x ∷ rest) none =
+    rw (get_or-set-ne model atom x value false (λ is. none (inl (sym is))),
+        count_same model atom value rest (λ later. none (inr later))) refl
+
+below_same : (ranks : List ℕ) (atom value rank : ℕ) (atoms : List ℕ)
+    → ¬ (In atom atoms)
+    → are_below (set ranks atom value) rank atoms ≡ are_below ranks rank atoms
+below_same ranks atom value rank [] _ = refl
+below_same ranks atom value rank (x ∷ rest) none =
+    rw (get_or-set-ne ranks atom x value 0 (λ is. none (inl (sym is))),
+        below_same ranks atom value rank rest (λ later. none (inr later))) refl
+
+applies_same : (model : List Bool) (atom : ℕ) (value : Bool) (rule : Rule)
+    → ¬ (In atom rule.pos)
+    → ¬ (In atom rule.neg)
+    → applies (set model atom value) rule ≡ applies model rule
+applies_same model atom value rule pos neg =
+    rw (has_all_same model atom value rule.pos pos, has_none_same model atom value rule.neg neg) refl
+
+head_same : (model : List Bool) (atom : ℕ) (value : Bool) (head : Head)
+    → ¬ (In atom (heads_of head))
+    → head_holds (set model atom value) head ≡ head_holds model head
+head_same model atom value Constraint _ = refl
+head_same model atom value (Atom x) none = get_or-set-ne model atom x value false (λ is. none (inl (sym is)))
+head_same model atom value (Among choice) none = rw (count_same model atom value choice.atoms none) refl
+
+backs_same : (model : List Bool) (supports ranks : List ℕ) (atom : ℕ) (value : Bool) (support rank index : ℕ)
+    (rule : Rule) (atoms : List ℕ)
+    → ¬ (In atom rule.pos)
+    → ¬ (In atom rule.neg)
+    → ¬ (In atom atoms)
+    → backs_all (set model atom value) (set supports atom support) (set ranks atom rank) index rule atoms
+      ≡ backs_all model supports ranks index rule atoms
+backs_same model supports ranks atom value support rank index rule [] _ _ _ = refl
+backs_same model supports ranks atom value support rank index rule (x ∷ rest) pos neg none =
+    let differ : atom ≢ x = λ is. none (inl (sym is)) in
+    rw (get_or-set-ne model atom x value false differ,
+        get_or-set-ne supports atom x support 0 differ,
+        get_or-set-ne ranks atom x rank 0 differ,
+        applies_same model atom value rule pos neg,
+        below_same ranks atom rank (number ranks x) rule.pos pos,
+        backs_same model supports ranks atom value support rank index rule rest pos neg (λ later. none (inr later)))
+      refl
+
+fine_same : (model : List Bool) (supports ranks : List ℕ) (atom : ℕ) (value : Bool) (support rank index : ℕ)
+    (rule : Rule)
+    → ¬ (Mentions atom rule)
+    → is_fine (set model atom value) (set supports atom support) (set ranks atom rank) index rule
+      ≡ is_fine model supports ranks index rule
+fine_same model supports ranks atom value support rank index rule none =
+    let pos : ¬ (In atom rule.pos) = λ it. none (inl it) in
+    let neg : ¬ (In atom rule.neg) = λ it. none (inr (inl it)) in
+    let heads : ¬ (In atom (heads_of rule.head)) = λ it. none (inr (inr it)) in
+    rw (applies_same model atom value rule pos neg,
+        head_same model atom value rule.head heads,
+        backs_same model supports ranks atom value support rank index rule (heads_of rule.head) pos neg heads)
+      refl
+
+-- One change, once the rules that mention the atom are pending.
+pub change_keeps :
+    (rules : List Rule) (uses : List (List ℕ)) (model : List Bool) (supports ranks pending marks : List ℕ) (round : ℕ)
+    (atom : ℕ) (value : Bool) (support rank : ℕ) (pending-2 marks-2 : List ℕ)
+    → Kept rules uses model supports ranks pending marks round
+    → atom < length model
+    → (value ≡ true → (rule : Rule) × (get_elem? rules support ≡ some rule) × In atom (heads_of rule.head))
+    → length marks-2 ≡ length marks
+    → Marked marks-2 round pending-2
+    → ((index : ℕ) → In index pending → In index pending-2)
+    → ((index : ℕ) → In index (uses_of uses atom) → index < length marks → In index pending-2)
+    → Kept rules uses (set model atom value) (set supports atom support) (set ranks atom rank) pending-2 marks-2 round
+change_keeps rules uses model supports ranks pending marks round atom value support rank pending-2 marks-2
+    kept inside derived same_marks marked stays added = record {
+  uses_length = kept.uses_length ∙ sym (length-set model atom value);
+  supports_length = length-set supports atom support ∙ kept.supports_length ∙ sym (length-set model atom value);
+  ranks_length = length-set ranks atom rank ∙ kept.ranks_length ∙ sym (length-set model atom value);
+  marks_length = same_marks ∙ kept.marks_length;
+  noted = kept.noted;
+  marked = marked;
+  supported = supported;
+  fine = fine;
+}
+  where
+    supported : Supported rules (set model atom value) (set supports atom support)
+    supported other is = go (ℕ_discrete atom other)
+      where
+        go : Dec (atom ≡ other)
+            → (rule : Rule)
+              × (get_elem? rules (number (set supports atom support) other) ≡ some rule)
+              × In other (heads_of rule.head)
+        go (yes same) =
+            let here : has (set model atom value) atom ≡ true =
+                  subst (λ it. has (set model atom value) it ≡ true) (sym same) is in
+            let by = derived (sym (get_or-set_same model atom value false inside) ∙ here) in
+            let place : number (set supports atom support) atom ≡ support =
+                  get_or-set_same supports atom support 0 (omega (inside, kept.supports_length)) in
+            subst
+              (λ it. (rule : Rule)
+                × (get_elem? rules (number (set supports atom support) it) ≡ some rule)
+                × In it (heads_of rule.head))
+              same
+              (by.0, ap (λ it. get_elem? rules it) place ∙ by.1, by.2)
+        go (no differ) =
+            let by = kept.supported other (sym (get_or-set-ne model atom other value false differ) ∙ is) in
+            (by.0, ap (λ it. get_elem? rules it) (get_or-set-ne supports atom other support 0 differ) ∙ by.1, by.2)
+
+    fine : (index : ℕ)
+        → index < length rules
+        → Is_fine rules (set model atom value) (set supports atom support) (set ranks atom rank) index
+          ⊎ In index pending-2
+    fine index below = go (has_some rules index below)
+      where
+        go : (rule : Rule) × (get_elem? rules index ≡ some rule)
+            → Is_fine rules (set model atom value) (set supports atom support) (set ranks atom rank) index
+              ⊎ In index pending-2
+        go (rule, at) = by (mentions atom rule) (kept.fine index below)
+          where
+            by : Mentions atom rule ⊎ ¬ (Mentions atom rule)
+                → Is_fine rules model supports ranks index ⊎ In index pending
+                → Is_fine rules (set model atom value) (set supports atom support) (set ranks atom rank) index
+                  ⊎ In index pending-2
+            by (inl it) _ =
+                inr (added index
+                  (kept.noted index rule below at atom it (omega (inside, kept.uses_length)))
+                  (omega (below, kept.marks_length)))
+            by (inr _) (inr waits) = inr (stays index waits)
+            by (inr none) (inl was) = inl (λ other at-2.
+                let same : rule ≡ other = some-injective rule other (sym at ∙ at-2) in
+                subst
+                  (λ it. is_fine (set model atom value) (set supports atom support) (set ranks atom rank) index it ≡ true)
+                  same
+                  (fine_same model supports ranks atom value support rank index rule none ∙ was rule at))
+
+-- If all rules are fine, then the model is stable.
+
+all_satisfied : (model : List Bool) (rules : List Rule)
+    → ((index : ℕ) (rule : Rule)
+        → get_elem? rules index ≡ some rule
+        → (not (applies model rule) || head_holds model rule.head) ≡ true)
+    → satisfies model rules ≡ true
+all_satisfied model [] _ = refl
+all_satisfied model (rule ∷ rest) each =
+    rw (each zero rule refl, all_satisfied model rest (λ index it at. each (suc index) it at)) refl
+
+one_backed : (model : List Bool) (supports ranks : List ℕ) (index : ℕ) (rule : Rule) (atom : ℕ) (atoms : List ℕ)
+    → In atom atoms
+    → backs_all model supports ranks index rule atoms ≡ true
+    → backs model supports ranks index rule atom ≡ true
+one_backed model supports ranks index rule atom [] never all = elim never [ ]
+one_backed model supports ranks index rule atom (x ∷ rest) (inl same) all =
+    subst (λ it. backs model supports ranks index rule it ≡ true) same
+      (both (backs model supports ranks index rule x) (backs_all model supports ranks index rule rest) all).0
+one_backed model supports ranks index rule atom (x ∷ rest) (inr later) all =
+    one_backed model supports ranks index rule atom rest later
+      (both (backs model supports ranks index rule x) (backs_all model supports ranks index rule rest) all).1
+
+all_lower : (model : List Bool) (ranks : List ℕ) (X : ℕ → Bool) (rank : ℕ) (atoms : List ℕ)
+    → ((atom : ℕ) → number ranks atom < rank → has model atom ≡ true → X atom ≡ true)
+    → has_all model atoms ≡ true
+    → are_below ranks rank atoms ≡ true
+    → all_in X atoms ≡ true
+all_lower model ranks X rank [] _ _ _ = refl
+all_lower model ranks X rank (atom ∷ rest) lower has_them below =
+    let there = both (has model atom) (has_all model rest) has_them in
+    let ordered = both (ltb (number ranks atom) rank) (are_below ranks rank rest) below in
+    let less : number ranks atom < rank = grind only (ordered.0) in
+    rw (lower atom less there.0, all_lower model ranks X rank rest lower there.1 ordered.1) refl
+
+chosen_has : (model : List Bool) (X : ℕ → Bool) (atom : ℕ) (atoms : List ℕ)
+    → Chosen model X atoms
+    → In atom atoms
+    → has model atom ≡ true
+    → X atom ≡ true
+chosen_has model X atom [] _ never is = elim never [ ]
+chosen_has model X atom (x ∷ rest) (this, _) (inl same) is =
+    subst (λ it. X it ≡ true) same (this (subst (λ it. has model it ≡ true) (sym same) is))
+chosen_has model X atom (x ∷ rest) (_, others) (inr later) is = chosen_has model X atom rest others later is
+
+head_has : (model : List Bool) (X : ℕ → Bool) (atom : ℕ) (head : Head)
+    → Has_head model X head
+    → In atom (heads_of head)
+    → has model atom ≡ true
+    → X atom ≡ true
+head_has model X atom Constraint this never is = elim never [ ]
+head_has model X atom (Atom x) this (inl same) _ = subst (λ it. X it ≡ true) same this
+head_has model X atom (Atom x) this (inr never) is = elim never [ ]
+head_has model X atom (Among choice) chosen is_there is = chosen_has model X atom choice.atoms chosen is_there is
+
+pub all_fine :
+    (rules : List Rule) (model : List Bool) (supports ranks : List ℕ)
+    → ((index : ℕ) → index < length rules → Is_fine rules model supports ranks index)
+    → Supported rules model supports
+    → Stable rules model
+all_fine rules model supports ranks fine supported =
+    (all_satisfied model rules
+      (λ index rule at.
+        (both (not (applies model rule) || head_holds model rule.head)
+              (backs_all model supports ranks index rule (heads_of rule.head))
+              (fine index (at_bound rules index at) rule at)).0),
+     λ X closed atom is. go X closed (suc (number ranks atom)) atom omega is)
+  where
+    go : (X : ℕ → Bool)
+        → Closed rules model X
+        → (limit atom : ℕ)
+        → number ranks atom < limit
+        → has model atom ≡ true
+        → X atom ≡ true
+    go X closed zero atom below _ = absurd (omega below)
+    go X closed (suc limit) atom below is =
+        let by = supported atom is in
+        let rule = by.0 in
+        let index = number supports atom in
+        let backed = one_backed model supports ranks index rule atom (heads_of rule.head) by.2
+              (both (not (applies model rule) || head_holds model rule.head)
+                    (backs_all model supports ranks index rule (heads_of rule.head))
+                    (fine index (at_bound rules index by.1) rule by.1)).1 in
+        let holds : (applies model rule && are_below ranks (number ranks atom) rule.pos) ≡ true =
+              by_support index backed is in
+        let parts = both (applies model rule) (are_below ranks (number ranks atom) rule.pos) holds in
+        let body = both (has_all model rule.pos) (has_none model rule.neg) parts.0 in
+        let pos = all_lower model ranks X (number ranks atom) rule.pos
+              (λ other less there. go X closed limit other (omega (less, below)) there) body.0 parts.1 in
+        head_has model X atom rule.head (closed index rule by.1 pos body.1) by.2 is
+      where
+        by_support : (index : ℕ) {other : Bool}
+            → (not (has model atom && eqb index index) || other) ≡ true
+            → has model atom ≡ true
+            → other ≡ true
+        by_support index {other} backed is = grind

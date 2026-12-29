@@ -14,19 +14,38 @@ fn is_unnamed(it: &str) -> bool {
 fn has_hole(term: &Term) -> bool {
     match term {
         Term::Var(it) => is_unnamed(it),
-        Term::Fun(_, all) => all.iter().any(has_hole),
+        Term::Fun(_, all) | Term::Pool(all) => all.iter().any(has_hole),
         _ => false,
     }
 }
 
-/// The arguments of the new atom, and with variables instead of all that has no `_`, those of the rule's head and body.
-fn split(term: &Term, count: &mut usize) -> (Term, Term, Term) {
+/// The atoms that this one stands for, if there is a `_` in a pool of it. Other pools stay.
+fn without_pools(term: &Term) -> Vec<Term> {
     match term {
-        Term::Var(it) if is_unnamed(it) => (Term::Sym(HOLE.to_string()), Term::Sym(HOLE.to_string()), term.clone()),
+        Term::Pool(all) if has_hole(term) => all.iter().flat_map(without_pools).collect(),
+        Term::Fun(name, all) if has_hole(term) => {
+            let mut lists: Vec<Vec<Term>> = vec![Vec::new()];
+            for it in all.iter() {
+                let options = without_pools(it);
+                lists = lists.iter().flat_map(|old| options.iter().map(move |it| old.iter().chain([it]).cloned().collect())).collect();
+            }
+            lists.into_iter().map(|it| Term::Fun(name.clone(), it)).collect()
+        }
+        _ => vec![term.clone()],
+    }
+}
+
+/// The arguments of the new atom, and with variables instead of all that has no `_`, those of the rule's head and body.
+fn split(term: &Term, count: &mut usize, holes: &mut usize) -> (Term, Term, Term) {
+    match term {
+        Term::Var(it) if is_unnamed(it) => {
+            *holes += 1;
+            (Term::Sym(HOLE.to_string()), Term::Sym(HOLE.to_string()), Term::Var(format!("_{holes}")))
+        }
         Term::Fun(name, all) if has_hole(term) => {
             let (mut used, mut head, mut body) = (Vec::new(), Vec::new(), Vec::new());
             for it in all.iter() {
-                let (a, b, c) = split(it, count);
+                let (a, b, c) = split(it, count, holes);
                 used.push(a);
                 head.push(b);
                 body.push(c);
@@ -62,7 +81,13 @@ impl<'a> Work<'a> {
         if !has_hole(term) || matches!(term, Term::Var(_)) {
             return;
         }
-        let (used, head, body) = split(term, &mut 0);
+        let mut all = without_pools(term);
+        if all.len() > 1 {
+            all.iter_mut().for_each(|it| self.term(it));
+            *term = Term::Pool(all);
+            return;
+        }
+        let (used, head, body) = split(term, &mut 0, &mut 0);
         *term = renamed(used);
         let rule = Rule {
             line: self.rule.line,
@@ -110,7 +135,10 @@ pub fn without_unnamed(rule: &Rule) -> Option<(Rule, Vec<Rule>)> {
     work.literals(&mut out.body);
     match &mut out.head {
         Head::Constraint | Head::Atom(_) => {}
-        Head::Choice { elements, .. } => work.elements(elements),
+        Head::Choice { elements, limit, .. } => {
+            work.elements(elements);
+            limit.iter_mut().flat_map(|it| it.members.iter_mut()).for_each(|it| work.member(it));
+        }
         Head::Either(elements) => {
             elements.iter_mut().for_each(|it| work.term(&mut it.atom));
             work.elements(elements);

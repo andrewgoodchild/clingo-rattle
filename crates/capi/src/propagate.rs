@@ -115,7 +115,7 @@ impl Helper for Adapter {
         let mut out = first;
         let cell = &mut *self.cell as *mut Cell as u64;
         let place = &mut out as *mut i32 as u64;
-        self.call(DECIDE, view, &[self.cell.threads as u64 - 1, cell, first as u32 as u64, self.it.data, place], false);
+        self.call(DECIDE, view, &[self.cell.threads.saturating_sub(1) as u64, cell, first as u32 as u64, self.it.data, place], false);
         self.cell.numbers(view).inner(out).unwrap_or(usual)
     }
 
@@ -366,7 +366,7 @@ pub unsafe extern "C" fn clingo_propagate_init_solver_literal(it: *const Cell, l
 
 /// The thread that searches.
 unsafe fn last(it: *const Cell) -> u32 {
-    unsafe { (*it).threads as u32 - 1 }
+    unsafe { (*it).threads.saturating_sub(1) as u32 }
 }
 
 unsafe fn watch(it: *const Cell, lit: i32, is_on: bool) -> bool {

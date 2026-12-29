@@ -772,7 +772,7 @@ def main():
                     print(f"--- {name}: {problem}\n{text}\n")
     print(f"{len(jobs)} programs, {answers} answers: {bad} differ, {refused} refused only by ours, {errors} refused by both, {skipped} skipped, "
           f"{alone} where clingo differs from itself once bounds are written out as constraints")
-    sys.exit(bad > 0)
+    sys.exit(bad + refused > 0)
 
 
 if __name__ == "__main__":

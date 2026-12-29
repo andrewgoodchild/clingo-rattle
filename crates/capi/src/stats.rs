@@ -291,7 +291,10 @@ pub unsafe extern "C" fn clingo_control_statistics(it: *const Ctl, out: *mut *co
         return done(fail("statistics not (yet) available"));
     }
     let whole = it.stats.whole();
-    it.whole_stats = Some(Box::new(whole));
+    match &mut it.whole_stats {
+        Some(old) => **old = whole,
+        None => it.whole_stats = Some(Box::new(whole)),
+    }
     if let Some(it) = &it.whole_stats {
         unsafe { *out = &**it };
     }

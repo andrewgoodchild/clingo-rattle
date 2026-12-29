@@ -38,12 +38,19 @@ def string (text : List Char) : List Char → Except String (List Char × List C
   | c :: cs => string (c :: text) cs
   | [] => .error "this string has no end"
 
-/-- What comes after a comment, and how many lines that has. -/
-def comment (lines : Nat) : List Char → Option (Nat × List Char)
-  | '*' :: '%' :: cs => some (lines, cs)
-  | '\n' :: cs => comment (lines + 1) cs
-  | _ :: cs => comment lines cs
+/-- What comes after a comment, and the line that this is on. There are comments of `depth` more around it, and
+`isLine` tells whether a `%` in it hides the rest of its line. -/
+def comment (line depth : Nat) (isLine : Bool) : List Char → Option (Nat × List Char)
   | [] => none
+  | '\n' :: cs => comment (line + 1) depth false cs
+  | '*' :: '%' :: cs =>
+    if isLine then comment line depth true cs
+    else match depth with
+      | 0 => some (line, cs)
+      | depth + 1 => comment line depth false cs
+  | '%' :: '*' :: cs => comment line (if isLine then depth else depth + 1) isLine cs
+  | '%' :: cs => comment line depth true cs
+  | _ :: cs => comment line depth isLine cs
 
 def mark : List Char → Option (Mark × List Char)
   | '<' :: '=' :: '>' :: cs => some (.iff, cs)
@@ -121,7 +128,7 @@ def lex : Nat → Nat → List (Token × Nat) → List Char → Except String (L
     if c = '\n' then lex n (line + 1) out cs
     else if c.isWhitespace then lex n line out cs
     else if c = '%' then match cs with
-      | '*' :: cs => match comment line cs with
+      | '*' :: cs => match comment line 0 false cs with
         | some (line, cs) => lex n line out cs
         | none => error "this comment has no end"
       | cs => lex n line out (cs.dropWhile (· ≠ '\n'))
@@ -438,7 +445,12 @@ def comparison (env : Env) (n : Nat) (sign : Sign) (left : Term) (toks : List To
   match out with
   | [] => if isAtom left then return ([.atom sign (env.atom left)], rest) else fail "expected a comparison" rest
   | [_] => return (out, rest)
-  | _ => if sign = .neg then fail "`not` of a chain of comparisons isn't supported" rest else return (out.reverse, rest)
+  | _ =>
+    if sign = .neg then fail "`not` of a chain of comparisons isn't supported" rest
+    -- Both comparisons of such a term are about the same one of its values.
+    else if out.dropLast.any fun | .cmp a _ _ => !a.isSingle | _ => false then
+      fail "an interval or a pool inside a chain of comparisons isn't supported" rest
+    else return (out.reverse, rest)
 
 def zero : Term := .val (.num 0)
 
@@ -563,7 +575,11 @@ def widePart (env : Env) (n : Nat) (toks : List Token) : Read (List Lit × List 
     | (.neg, toks) => do
       let (left, rest) ← term n toks
       let (out, rest) ← chain env .pos n (env.term left) [] rest
-      if out.length < 2 then .error e else return (([], [notAll out.reverse]), rest)
+      if out.length < 2 then .error e
+      -- Clingo takes one rule for each of a pool's terms, and not one for all.
+      else if out.any fun | .cmp a _ b => !(a.isSingle && b.isSingle) | _ => false then
+        fail "an interval or a pool in `not` of a chain of comparisons isn't supported" rest
+      else return (([], [notAll out.reverse]), rest)
     | _ => .error e
 
 structure Body where
@@ -1012,7 +1028,8 @@ def freshName (toks : List Token) : String :=
 def constants (n : Nat) (out : List (String × Term)) : List Token → Except (String × Nat) (List (String × Term))
   | .directive .const :: toks => do
     let (it, _) ← constant n toks
-    constants n (if out.any (·.1 = it.1) then out else it :: out) toks
+    if out.any (·.1 = it.1) then fail s!"the constant `{it.1}` is defined twice" toks
+    constants n (it :: out) toks
   | _ :: toks => constants n out toks
   | [] => .ok out
 

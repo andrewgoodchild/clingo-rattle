@@ -51,8 +51,18 @@ void *glue_list_new(void) { return calloc(1, sizeof(List)); }
 
 bool glue_list_add(W const *symbols, size_t size, void *data) {
     List *it = data;
-    if (it->size + size > it->room) {
-        size_t room = 2 * (it->size + size);
+    if (size > SIZE_MAX - it->size) {
+        clingo_set_error(3, "bad allocation");
+        return false;
+    }
+    size_t need = it->size + size;
+    if (need > it->room) {
+        size_t max_items = SIZE_MAX / sizeof(W);
+        if (need > max_items) {
+            clingo_set_error(3, "bad allocation");
+            return false;
+        }
+        size_t room = need <= max_items / 2 ? 2 * need : need;
         W *all = realloc(it->all, room * sizeof(W));
         if (!all) {
             clingo_set_error(3, "bad allocation");
@@ -64,7 +74,7 @@ bool glue_list_add(W const *symbols, size_t size, void *data) {
     if (size > 0) {
         memcpy(it->all + it->size, symbols, size * sizeof(W));
     }
-    it->size += size;
+    it->size = need;
     return true;
 }
 
@@ -80,12 +90,16 @@ void glue_list_free(void *data) {
 typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t changed;
-    pthread_t thread;
+    pthread_t thread, own;
+    int has_own;
     W run, data;
 } Monitor;
 
 void *glue_monitor_new(void) {
     Monitor *it = calloc(1, sizeof(Monitor));
+    if (!it) {
+        return NULL;
+    }
     pthread_mutex_init(&it->lock, NULL);
     pthread_cond_init(&it->changed, NULL);
     return it;
@@ -108,15 +122,31 @@ bool glue_wait(void *data, double seconds) {
     if (seconds < 0) {
         return pthread_cond_wait(&it->changed, &it->lock) == 0;
     }
-    struct timeval now;
-    gettimeofday(&now, NULL);
-    double end = (double)now.tv_sec + (double)now.tv_usec / 1e6 + (seconds > 1e8 ? 1e8 : seconds);
-    struct timespec until = {(time_t)end, (long)((end - (double)(time_t)end) * 1e9)};
+    if (seconds > 1e8) {
+        seconds = 1e8;
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    time_t add_sec = (time_t)seconds;
+    long add_nsec = (long)((seconds - (double)add_sec) * 1e9);
+    if (add_nsec < 0) {
+        add_nsec = 0;
+    } else if (add_nsec >= 1000000000L) {
+        add_sec += 1;
+        add_nsec -= 1000000000L;
+    }
+    struct timespec until = {now.tv_sec + add_sec, now.tv_nsec + add_nsec};
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec += 1;
+        until.tv_nsec -= 1000000000L;
+    }
     return pthread_cond_timedwait(&it->changed, &it->lock, &until) == 0;
 }
 
 static void *run(void *data) {
     Monitor *it = data;
+    it->own = pthread_self();
+    __atomic_store_n(&it->has_own, 1, __ATOMIC_RELEASE);
     ((void (*)(W))it->run)(it->data);
     return NULL;
 }
@@ -132,6 +162,12 @@ bool glue_thread_start(void *data, W f, W argument) {
     int result = pthread_create(&it->thread, &options, run, it);
     pthread_attr_destroy(&options);
     return result == 0;
+}
+
+// Whether the caller is that thread.
+bool glue_thread_is_own(void *data) {
+    Monitor *it = data;
+    return __atomic_load_n(&it->has_own, __ATOMIC_ACQUIRE) && pthread_equal(pthread_self(), it->own);
 }
 
 void glue_thread_join(void *data) { pthread_join(((Monitor *)data)->thread, NULL); }
@@ -150,30 +186,69 @@ double glue_cpu_time(void) {
     return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
 }
 
-// Interrupts a search after this long.
+// Interrupts a search after this long, cleanly cancellable when the search ends early.
 typedef struct {
     uint8_t *flag;
     unsigned seconds;
+    pthread_mutex_t lock;
+    pthread_cond_t done;
+    bool cancelled;
+    pthread_t thread;
 } Alarm;
 
 static void *ring(void *data) {
     Alarm *it = data;
-    struct timespec rest = {it->seconds, 0};
-    while (nanosleep(&rest, &rest) != 0 && errno == EINTR) {
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += (time_t)it->seconds;
+    pthread_mutex_lock(&it->lock);
+    while (!it->cancelled) {
+        int rc = pthread_cond_timedwait(&it->done, &it->lock, &until);
+        if (rc == ETIMEDOUT) {
+            if (!it->cancelled) {
+                __atomic_store_n(it->flag, 1, __ATOMIC_RELAXED);
+            }
+            break;
+        }
+        if (rc != 0 && rc != EINTR) {
+            break;
+        }
     }
-    __atomic_store_n(it->flag, 1, __ATOMIC_RELAXED);
-    free(it);
+    pthread_mutex_unlock(&it->lock);
     return NULL;
 }
 
-void glue_alarm(uint8_t *flag, unsigned seconds) {
-    Alarm *it = malloc(sizeof(Alarm));
+void *glue_alarm_start(uint8_t *flag, unsigned seconds) {
+    Alarm *it = calloc(1, sizeof(Alarm));
+    if (!it) {
+        return NULL;
+    }
     it->flag = flag;
     it->seconds = seconds;
-    pthread_t thread;
-    if (pthread_create(&thread, NULL, ring, it) == 0) {
-        pthread_detach(thread);
+    pthread_mutex_init(&it->lock, NULL);
+    pthread_cond_init(&it->done, NULL);
+    if (pthread_create(&it->thread, NULL, ring, it) != 0) {
+        pthread_mutex_destroy(&it->lock);
+        pthread_cond_destroy(&it->done);
+        free(it);
+        return NULL;
     }
+    return it;
+}
+
+void glue_alarm_cancel(void *data) {
+    if (!data) {
+        return;
+    }
+    Alarm *it = data;
+    pthread_mutex_lock(&it->lock);
+    it->cancelled = true;
+    pthread_cond_broadcast(&it->done);
+    pthread_mutex_unlock(&it->lock);
+    pthread_join(it->thread, NULL);
+    pthread_mutex_destroy(&it->lock);
+    pthread_cond_destroy(&it->done);
+    free(it);
 }
 
 // What the nodes of a syntax tree have, by clingo's numbers for kinds and attributes.

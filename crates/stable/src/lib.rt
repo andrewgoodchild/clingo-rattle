@@ -172,3 +172,245 @@ pub fn check(rules: &[Rule], model: &[bool], order: &[usize]) -> bool
 {
     satisfies(rules, model) && is_founded(rules, model, order)
 }
+
+fn rank_of(ranks: &[usize], atom: usize) -> usize
+    ensures { result ≡ specs.number ranks.now atom }
+{
+    if atom < ranks.len() { ranks[atom] } else { 0 }
+}
+
+/// Whether all of these have lower ranks than this one.
+fn are_below(ranks: &[usize], rank: usize, atoms: &[usize]) -> bool
+    ensures { result ≡ specs.are_below ranks.now rank atoms.now }
+{
+    for &atom in atoms {
+        if rank_of(ranks, atom) >= rank {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the rule derives this atom, if it is noted as what does.
+fn backs(rule: &Rule, index: usize, model: &[bool], supports: &[usize], ranks: &[usize], atom: usize) -> bool
+    ensures { result ≡ specs.backs model.now supports.now ranks.now index rule.now atom }
+{
+    if !has(model, atom) || rank_of(supports, atom) != index {
+        return true;
+    }
+    applies(rule, model) && are_below(ranks, rank_of(ranks, atom), &rule.pos)
+}
+
+fn backs_all(rule: &Rule, index: usize, model: &[bool], supports: &[usize], ranks: &[usize], atoms: &[usize]) -> bool
+    ensures { result ≡ specs.backs_all model.now supports.now ranks.now index rule.now atoms.now }
+{
+    for &atom in atoms {
+        if !backs(rule, index, model, supports, ranks, atom) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the model satisfies this rule, and the rule derives all that it is noted to.
+fn is_fine(rule: &Rule, index: usize, model: &[bool], supports: &[usize], ranks: &[usize]) -> bool
+    ensures { result ≡ specs.is_fine model.now supports.now ranks.now index rule.now }
+{
+    if applies(rule, model) && !head_holds(&rule.head, model) {
+        return false;
+    }
+    match &rule.head {
+        Head::Constraint => true,
+        Head::Atom(atom) => backs(rule, index, model, supports, ranks, *atom),
+        Head::Among(choice) => backs_all(rule, index, model, supports, ranks, &choice.atoms),
+    }
+}
+
+fn are_fine(rules: &[Rule], model: &[bool], supports: &[usize], ranks: &[usize], indices: &[usize]) -> bool
+    ensures { result ≡ true → (index : ℕ) → specs.In index indices.now → specs.Is_fine rules.now model.now supports.now ranks.now index }
+{
+    for &index in indices {
+        if index >= rules.len() || !is_fine(&rules[index], index, model, supports, ranks) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_among(atoms: &[usize], atom: usize) -> bool
+    ensures { result ≡ true → specs.In atom atoms.now }
+{
+    for &it in atoms {
+        if it == atom {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_head(head: &Head, atom: usize) -> bool
+    ensures { result ≡ true → specs.In atom (specs.heads_of head.now) }
+{
+    match head {
+        Head::Constraint => false,
+        Head::Atom(it) => *it == atom,
+        Head::Among(choice) => is_among(&choice.atoms, atom),
+    }
+}
+
+/// Notes for these atoms that a rule mentions them.
+fn note(uses: &mut [Vec<usize>], atoms: &[usize], index: usize)
+    ensures {
+        specs.Grows uses.old uses.new ×
+        ((atom : ℕ) → specs.In atom atoms.now → atom < length uses.old → specs.In index (specs.uses_of uses.new atom))
+    }
+{
+    for &atom in atoms {
+        if atom < uses.len() {
+            uses[atom].push(index);
+        }
+    }
+}
+
+fn note_rule(uses: &mut [Vec<usize>], rule: &Rule, index: usize)
+    ensures {
+        specs.Grows uses.old uses.new ×
+        ((atom : ℕ) → specs.Mentions atom rule.now → atom < length uses.old → specs.In index (specs.uses_of uses.new atom))
+    }
+{
+    note(uses, &rule.pos, index);
+    note(uses, &rule.neg, index);
+    match &rule.head {
+        Head::Constraint => {}
+        Head::Atom(atom) => note(uses, &[*atom], index),
+        Head::Among(choice) => note(uses, &choice.atoms, index),
+    }
+}
+
+/// For each of so many atoms, the rules that mention it.
+fn uses_in(rules: &[Rule], atoms: usize) -> Vec<Vec<usize>>
+    ensures { (length result ≡ atoms) × specs.Noted rules.now result (length rules.now) }
+{
+    let mut uses = Vec::new();
+    let mut atom = 0;
+    while atom < atoms {
+        uses.push(Vec::new());
+        atom += 1;
+    }
+    let mut index = 0;
+    while index < rules.len() {
+        note_rule(&mut uses, &rules[index], index);
+        index += 1;
+    }
+    uses
+}
+
+fn all_below(count: usize) -> Vec<usize>
+    ensures { (index : ℕ) → index < count → specs.In index result }
+{
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < count {
+        out.push(index);
+        index += 1;
+    }
+    out
+}
+
+/// Adds these to what is pending, but for those that are marked as being there.
+fn queue(pending: &mut Vec<usize>, marks: &mut [usize], round: usize, indices: &[usize])
+    ensures {
+        specs.Marked marks.old round pending.old →
+        specs.Marked marks.new round pending.new ×
+        ((index : ℕ) → specs.In index pending.old → specs.In index pending.new) ×
+        ((index : ℕ) → specs.In index indices.now → index < length marks.old → specs.In index pending.new)
+    }
+{
+    for &index in indices {
+        if index < marks.len() && marks[index] != round {
+            marks[index] = round;
+            pending.push(index);
+        }
+    }
+}
+
+/// How an atom differs from the last answer. If it is true, then this rule derives it from atoms of lower ranks.
+#[derive(Drop)]
+pub struct Change {
+    pub atom: usize,
+    pub is_true: bool,
+    pub support: usize,
+    pub rank: usize,
+}
+
+/// A model with what shows that it is stable. After some changes, only the rules that mention what has changed have to be
+/// looked at again.
+#[derive(Drop)]
+pub struct Follow<'a> {
+    rules: &'a [Rule],
+    /// For each atom, the rules that mention it.
+    uses: Vec<Vec<usize>>,
+    model: Vec<bool>,
+    supports: Vec<usize>,
+    ranks: Vec<usize>,
+    /// The rules that have yet to be looked at. Those that are marked with this round's number are there.
+    pending: Vec<usize>,
+    marks: Vec<usize>,
+    round: usize,
+    ghost is_kept: { specs.Kept rules.now uses model supports ranks pending marks round },
+}
+
+impl<'a> Follow<'a> {
+    /// All of these atoms are false at first.
+    pub fn new(rules: &'a [Rule], atoms: usize) -> Follow<'a>
+        ensures { (result.rules.now ≡ rules.now) }
+    {
+        Follow {
+            rules,
+            uses: uses_in(rules, atoms),
+            model: vec![false; atoms],
+            supports: vec![0; atoms],
+            ranks: vec![0; atoms],
+            pending: all_below(rules.len()),
+            marks: vec![0; rules.len()],
+            round: 1,
+        }
+    }
+
+    /// Makes a change. If this says no, then it hasn't.
+    pub fn change(&mut self, it: &Change) -> bool
+        ensures { self.new.rules.now ≡ self.old.rules.now }
+    {
+        let atom = it.atom;
+        if atom >= self.model.len() {
+            return false;
+        }
+        if it.is_true && !(it.support < self.rules.len() && has_head(&self.rules[it.support].head, atom)) {
+            return false;
+        }
+        self.model[atom] = it.is_true;
+        self.supports[atom] = it.support;
+        self.ranks[atom] = it.rank;
+        queue(&mut self.pending, &mut self.marks, self.round, &self.uses[atom]);
+        true
+    }
+
+    /// Whether the model is stable after all these changes. If this says no, it may still be, and the changes wrong.
+    pub fn settle(&mut self) -> bool
+        ensures { (self.new.rules.now ≡ self.old.rules.now) × (self.new.model ≡ self.old.model) }
+        ensures stable { result ≡ true → specs.Stable self.new.rules.now self.new.model }
+    {
+        if self.round == usize::MAX || !are_fine(self.rules, &self.model, &self.supports, &self.ranks, &self.pending) {
+            return false;
+        }
+        self.pending.clear();
+        self.round += 1;
+        true
+    }
+
+    pub fn model(&self) -> &[bool]
+        ensures { result.now ≡ self.now.model }
+    {
+        &self.model
+    }
+}

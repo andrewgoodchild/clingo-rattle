@@ -72,7 +72,8 @@ fn add(tag: u64, is_positive: bool, text: &str, args: &[Symbol]) -> Symbol {
             return *it;
         }
         let entry = Box::into_raw(Box::new(Entry { text: text.to_string(), name: terminated(text), is_positive, args: args.to_vec() }));
-        let symbol = (entry as u64) << 3 | tag;
+        debug_assert!((entry as u64) & 7 == 0);
+        let symbol = (entry as u64) | tag;
         store.entries.insert(key, symbol);
         symbol
     })
@@ -100,7 +101,8 @@ pub fn number_of(symbol: Symbol) -> i32 {
 
 /// Only for strings and functions.
 pub fn entry(symbol: Symbol) -> &'static Entry {
-    unsafe { &*((symbol >> 3) as *const Entry) }
+    debug_assert!(matches!(tag(symbol), STR | FUN));
+    unsafe { &*((symbol & !7) as *const Entry) }
 }
 
 pub fn compare(a: Symbol, b: Symbol) -> Ordering {

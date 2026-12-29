@@ -6,7 +6,7 @@
 #![total]
 
 use minimal::{Clause, Either, Inference, Source, Step};
-use stable::{Head, Rule};
+use stable::{Choice, Head, Rule};
 
 fn steps() -> Vec<Step> {
     let without_a = Step {
@@ -41,6 +41,37 @@ fn main() -> u8 {
         return 2;
     }
 
+    // Empty program and empty model.
+    if !stable::check(&[], &[], &[]) {
+        return 3;
+    }
+    // Constraint satisfied vs violated.
+    let constrained = [
+        Rule { head: Head::Atom(0), pos: vec![], neg: vec![] },
+        Rule { head: Head::Constraint, pos: vec![0, 1], neg: vec![] },
+    ];
+    if !stable::check(&constrained, &[true, false], &[0]) {
+        return 4;
+    }
+    if stable::check(&constrained, &[true, true], &[0]) {
+        return 5;
+    }
+    // Choice rule with bounds, including duplicate atom and out-of-range atom in choice.
+    let choice_rules = [Rule {
+        head: Head::Among(Choice { atoms: vec![0, 1], lower: 1, upper: 1 }),
+        pos: vec![],
+        neg: vec![],
+    }];
+    if !stable::check(&choice_rules, &[true, false], &[0]) {
+        return 6;
+    }
+    if stable::check(&choice_rules, &[true, true], &[0]) {
+        return 7;
+    }
+    if stable::check(&choice_rules, &[false, false], &[]) {
+        return 8;
+    }
+
     let eithers = [Either { heads: vec![0, 1], pos: vec![], neg: vec![] }];
     let loops = [
         Rule { head: Head::Atom(0), pos: vec![1], neg: vec![] },
@@ -48,10 +79,31 @@ fn main() -> u8 {
     ];
     let steps = steps();
     if !minimal::check(&loops, &eithers, &[true, true], &steps) {
-        return 3;
+        return 9;
     }
     if minimal::check(&[], &eithers, &[true, true], &steps) {
-        return 4;
+        return 10;
+    }
+    // Empty model for minimal::check.
+    if !minimal::check(&[], &[], &[], &[]) {
+        return 11;
+    }
+    // minimal::check with Source::ByChoice on `{0}. 0 ; 1.`.
+    let with_choice = [Rule {
+        head: Head::Among(Choice { atoms: vec![0], lower: 0, upper: 1 }),
+        pos: vec![],
+        neg: vec![],
+    }];
+    let choice_steps = [Step {
+        clause: Clause { body: vec![], heads: vec![] },
+        inferences: vec![
+            Inference { from: Source::ByChoice(0, 0), atom: 0, is_head: true },
+            Inference { from: Source::ByGoal, atom: 0, is_head: false },
+        ],
+        clash: 0,
+    }];
+    if !minimal::check(&with_choice, &eithers, &[true, false], &choice_steps) {
+        return 12;
     }
     0
 }

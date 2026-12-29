@@ -247,7 +247,7 @@ impl Control {
             *cursor.nodes.entry(value).or_insert(next)
         };
         let mut terms = Vec::new();
-        for it in self.grounder.directives[cursor.directives..].iter() {
+        for (i, it) in self.grounder.directives[cursor.directives..].iter().enumerate() {
             let when = outers(&literals(&it.pos, &it.neg));
             match (it.topic, it.atom) {
                 (Topic::Show, _) => terms.push((it.terms[0], when)),
@@ -255,7 +255,9 @@ impl Control {
                     let ends = (node(it.terms[0], &self.grounder.values), node(it.terms[1], &self.grounder.values));
                     out.push(Statement::Edge(ends.0, ends.1, when));
                 }
-                (Topic::Project, Some(atom)) if self.seen_projections <= cursor.directives => out.push(Statement::Project(vec![number(atom)])),
+                (Topic::Project, Some(atom)) if cursor.directives + i >= self.seen_projections => {
+                    out.push(Statement::Project(vec![number(atom)]));
+                }
                 (Topic::Heuristic, Some(atom)) => {
                     if let Some(it) = self.hint(atom, &it.terms, Vec::new()) {
                         out.push(Statement::Heuristic {
@@ -649,14 +651,33 @@ impl Reifier {
                     edges.entry(*head).or_default().extend(body.iter().filter(|it| **it > 0).map(|it| *it as u32));
                 }
             }
-            let most = edges.keys().copied().chain(edges.values().flatten().copied()).max().unwrap_or(0) as usize;
-            let mut graph = vec![Vec::new(); most + 1];
+            // Compact sparse atom IDs before building the SCC graph so large/sparse IDs never OOM.
+            let mut id_to_node: HashMap<u32, usize> = HashMap::new();
+            let mut node_to_id: Vec<u32> = Vec::new();
+            let mut intern = |atom: u32| -> usize {
+                if let Some(&idx) = id_to_node.get(&atom) {
+                    idx
+                } else {
+                    let idx = node_to_id.len();
+                    node_to_id.push(atom);
+                    id_to_node.insert(atom, idx);
+                    idx
+                }
+            };
             for (from, to) in edges.iter() {
-                graph[*from as usize] = to.iter().map(|it| *it as usize).collect();
+                intern(*from);
+                for &t in to.iter() {
+                    intern(t);
+                }
+            }
+            let mut graph = vec![Vec::new(); node_to_id.len()];
+            for (from, to) in edges.iter() {
+                let u = id_to_node[from];
+                graph[u] = to.iter().map(|it| id_to_node[it]).collect();
             }
             for it in search::components(&graph) {
                 if it.len() > 1 {
-                    it.iter().for_each(|atom| self.fact(&format!("scc({},{atom}", self.components), out));
+                    it.iter().for_each(|node| self.fact(&format!("scc({},{}", self.components, node_to_id[*node]), out));
                     self.components += 1;
                 }
             }
@@ -781,7 +802,8 @@ impl Reader {
     }
 
     fn lit(&mut self, it: i64, control: &mut Control) -> Result<Lit, String> {
-        Ok(2 * self.atom(it.abs(), control)? + (it < 0) as usize)
+        let abs = it.checked_abs().ok_or_else(|| "literal out of range".to_string())?;
+        Ok(2 * self.atom(abs, control)? + (it < 0) as usize)
     }
 
     fn lits(&mut self, all: &[i64], control: &mut Control) -> Result<Vec<Lit>, String> {

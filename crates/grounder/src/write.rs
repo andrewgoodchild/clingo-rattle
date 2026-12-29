@@ -46,7 +46,7 @@ impl Ground {
         let mut opposite: Vec<Option<Vec<usize>>> = vec![None; self.names.len()];
         for rule in self.rules.iter() {
             if let Head::Atom(atom) = &rule.head {
-                if self.names[*atom].is_empty() {
+                if self.names[*atom].is_empty() && rule.pos.is_empty() {
                     opposite[*atom] = Some(rule.neg.clone());
                 }
             }
@@ -59,7 +59,7 @@ impl Ground {
         let mut opposite: Vec<Option<Vec<usize>>> = vec![None; self.names.len()];
         for rule in rules.iter() {
             if let Top::Atom(atom) = rule.head {
-                if self.names[atom].is_empty() {
+                if self.names[atom].is_empty() && rule.pos.is_empty() {
                     opposite[atom] = Some(rule.neg.iter().map(|it| *it as usize).collect());
                 }
             }

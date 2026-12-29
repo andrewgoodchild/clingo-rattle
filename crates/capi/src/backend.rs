@@ -7,6 +7,7 @@ use engine::Control;
 use engine::aspif::{Reifier, Statement, external_number, modifier_number};
 use grounder::{External, GroundElement, GroundTheoryAtom, TheoryValue};
 use search::Modifier;
+use std::sync::Mutex;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -75,7 +76,7 @@ impl Sink {
         std::fs::write(&*file, &*text).map_err(|error| Fail { code: RUNTIME, text: format!("{file}: {error}") })
     }
 
-    pub fn send(&mut self, all: &[Statement], engine: &Control, names: &mut Names) -> Done {
+    pub fn send(&mut self, all: &[Statement], engine: &Control, names: &Mutex<Names>) -> Done {
         let (f, data) = match self {
             Sink::Observer(f, data) => (f, *data),
             Sink::Aspif(_, out) => {
@@ -109,9 +110,9 @@ impl Sink {
                     tell(5, &[*priority as u32 as u64, all.as_ptr() as u64, all.len() as u64, data])?;
                 }
                 Statement::Project(all) => tell(6, &[all.as_ptr() as u64, all.len() as u64, data])?,
-                Statement::OutputAtom(value, atom) => tell(7, &[names.symbol(*value, &engine.grounder.values), *atom as u64, data])?,
+                Statement::OutputAtom(value, atom) => tell(7, &[names.lock().unwrap().symbol(*value, &engine.grounder.values), *atom as u64, data])?,
                 Statement::OutputTerm(value, when) => {
-                    tell(8, &[names.symbol(*value, &engine.grounder.values), when.as_ptr() as u64, when.len() as u64, data])?;
+                    tell(8, &[names.lock().unwrap().symbol(*value, &engine.grounder.values), when.as_ptr() as u64, when.len() as u64, data])?;
                 }
                 Statement::External(atom, value) => tell(9, &[*atom as u64, external_number(*value) as u64, data])?,
                 Statement::Assume(all) => tell(10, &[all.as_ptr() as u64, all.len() as u64, data])?,
@@ -145,6 +146,7 @@ impl Sink {
 impl Ctl {
     /// Does something, of which observers are told in these words.
     fn direct(&mut self, given: Statement, act: impl FnOnce(&mut Ctl) -> Done) -> Done {
+        self.check_idle()?;
         self.begin()?;
         self.publish()?;
         act(self)?;
@@ -177,17 +179,15 @@ fn pairs(all: &[Weighted]) -> Vec<(i32, i32)> {
 pub unsafe extern "C" fn clingo_backend_begin(it: *mut Ctl) -> bool {
     unsafe {
         let it = ctl(it);
-        if it.is_solving() {
-            return done(wrong("backend must not be used while solving"));
-        }
-        done(it.begin())
+        done(it.check_idle().and_then(|_| it.begin()))
     }
 }
 
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn clingo_backend_end(it: *mut Ctl) -> bool {
-    unsafe { done(ctl(it).publish()) }
+    let it = unsafe { ctl(it) };
+    done(it.check_idle().and_then(|_| it.publish()))
 }
 
 #[unsafe(no_mangle)]
@@ -315,6 +315,9 @@ pub unsafe extern "C" fn clingo_backend_acyc_edge(it: *mut Ctl, from: i32, to: i
 pub unsafe extern "C" fn clingo_backend_add_atom(it: *mut Ctl, symbol: *const Symbol, out: *mut u32) -> bool {
     unsafe {
         let it = ctl(it);
+        if let Err(it) = it.check_idle() {
+            return done(Err(it));
+        }
         let atom = if symbol.is_null() {
             Ok(it.engine.grounder.add_nameless())
         } else {
@@ -326,8 +329,8 @@ pub unsafe extern "C" fn clingo_backend_add_atom(it: *mut Ctl, symbol: *const Sy
 }
 
 unsafe fn add_term(it: *mut Ctl, value: TheoryValue, out: *mut u32) -> bool {
-    unsafe { *out = ctl(it).engine.grounder.theory.term(value) };
-    true
+    let it = unsafe { ctl(it) };
+    unsafe { put(out, it.check_idle().map(|_| it.engine.grounder.theory.term(value))) }
 }
 
 #[unsafe(no_mangle)]
@@ -362,6 +365,9 @@ pub unsafe extern "C" fn clingo_backend_theory_term_function(it: *mut Ctl, name:
 pub unsafe extern "C" fn clingo_backend_theory_term_symbol(it: *mut Ctl, symbol: Symbol, out: *mut u32) -> bool {
     unsafe {
         let it = ctl(it);
+        if let Err(it) = it.check_idle() {
+            return done(Err(it));
+        }
         let value = it.value(symbol);
         let grounder = &mut it.engine.grounder;
         *out = grounder.theory.from_value(value, &grounder.values);
@@ -374,6 +380,9 @@ pub unsafe extern "C" fn clingo_backend_theory_term_symbol(it: *mut Ctl, symbol:
 pub unsafe extern "C" fn clingo_backend_theory_element(it: *mut Ctl, tuple: *const u32, terms: usize, when: *const i32, size: usize, out: *mut u32) -> bool {
     unsafe {
         let it = ctl(it);
+        if let Err(it) = it.check_idle() {
+            return done(Err(it));
+        }
         let tuple = slice(tuple, terms).to_vec();
         let element = it.lits(slice(when, size)).map(|when| {
             let condition = when;
@@ -391,6 +400,9 @@ pub unsafe extern "C" fn clingo_backend_theory_element(it: *mut Ctl, tuple: *con
 unsafe fn add_theory_atom(it: *mut Ctl, atom: u32, name: u32, all: &[u32], guard: Option<(String, u32)>, out: *mut u32) -> bool {
     unsafe {
         let it = ctl(it);
+        if let Err(it) = it.check_idle() {
+            return done(Err(it));
+        }
         let mut elements = all.to_vec();
         elements.sort();
         elements.dedup();

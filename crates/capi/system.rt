@@ -7,6 +7,8 @@ use core::operations::{addr, with_addr};
 unsafe extern "C" {
     unsafe fn malloc(size: usize) -> *mut u8;
     unsafe fn calloc(count: usize, size: usize) -> *mut u8;
+    unsafe fn posix_memalign(memptr: *mut *mut u8, alignment: usize, size: usize) -> i32;
+    unsafe fn memset(p: *mut u8, value: i32, size: usize) -> *mut u8;
     unsafe fn realloc(p: *mut u8, size: usize) -> *mut u8;
     unsafe fn free(p: *mut u8);
 }
@@ -18,8 +20,17 @@ unsafe impl Allocator for System {
     fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
         unsafe {
             if size == 0 { return Ok(with_addr(0 as *const u8, align)); }
-            let p = malloc(size);
-            if addr(p) == 0 { Err(AllocError) } else { Ok(p) }
+            if align <= 16 {
+                let p = malloc(size);
+                return if addr(p) == 0 { Err(AllocError) } else { Ok(p) };
+            }
+            let mut p: *mut u8 = 0 as *mut u8;
+            let align = if align < 8 { 8 } else { align };
+            if posix_memalign(&mut p, align, size) != 0 || addr(p) == 0 {
+                Err(AllocError)
+            } else {
+                Ok(p)
+            }
         }
     }
     unsafe fn deallocate(&self, p: *mut u8, size: usize, _align: usize) {
@@ -28,8 +39,13 @@ unsafe impl Allocator for System {
     fn allocate_zeroed(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
         unsafe {
             if size == 0 { return Ok(with_addr(0 as *const u8, align)); }
-            let p = calloc(1, size);
-            if addr(p) == 0 { Err(AllocError) } else { Ok(p) }
+            if align <= 16 {
+                let p = calloc(1, size);
+                return if addr(p) == 0 { Err(AllocError) } else { Ok(p) };
+            }
+            let p = self.allocate(size, align)?;
+            memset(p, 0, size);
+            Ok(p)
         }
     }
 }

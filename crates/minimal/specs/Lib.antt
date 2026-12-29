@@ -3,12 +3,12 @@
 -- `Answer`, what it uses from `stable`'s specs, and the contract of `check` are all that a reader has to trust. The rest
 -- of this file is about the steps that `check` reads.
 
-from Prim.Native.Nat use ℕ, ◌<◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
 from Rattle.minimal.types use Clause, Either, Step
 pub from Rattle.stable.specs use
     Closed, Within, all_in, applies, count, has, has_all, has_none, head_holds, satisfies
 from Rattle.stable.types use Rule
-from native.List use get_elem?
+from native.List use get_elem?, get_or
 from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use some
@@ -70,12 +70,23 @@ Known steps index X =
 abbrev pub lacks : (ℕ → Bool) → ℕ → Bool
 lacks X atom = not (X atom)
 
-abbrev pub Outside : List Bool → (ℕ → Bool) → Type 0
-Outside set X = Within set (lacks X)
+-- Every entry is below this mark, so reusing the array for a new step starts empty.
+abbrev pub mark_at : List ℕ → ℕ → ℕ
+mark_at set atom = get_or set atom 0
 
--- `X` has what is in the first set, and nothing that is in the second.
-abbrev pub Between : (there gone : List Bool) (X : ℕ → Bool) → Type 0
-Between there gone X = Within there X × Outside gone X
+abbrev pub Below : List ℕ → ℕ → Type 0
+Below set bound = (atom : ℕ) → mark_at set atom < bound
+
+-- Every atom marked for this step holds in `X`.
+abbrev pub Marked : List ℕ → ℕ → (ℕ → Bool) → Type 0
+Marked set mark X = (atom : ℕ) → mark_at set atom ≡ mark → X atom ≡ true
+
+abbrev pub Outside : List ℕ → ℕ → (ℕ → Bool) → Type 0
+Outside set mark X = Marked set mark (lacks X)
+
+-- `X` has what is marked in the first array, and nothing that is marked in the second.
+abbrev pub Between : (there gone : List ℕ) (mark : ℕ) (X : ℕ → Bool) → Type 0
+Between there gone mark X = Marked there mark X × Outside gone mark X
 
 -- `X` has all of these but perhaps the one that is skipped.
 abbrev pub Rest : (is_skipping : Bool) (skipped : ℕ) (X : ℕ → Bool) → List ℕ → Type 0

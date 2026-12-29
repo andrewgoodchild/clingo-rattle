@@ -159,11 +159,44 @@ def pass : List GRule → List GRule → Atoms → List GRule × Atoms
   | r :: rs, left, acc =>
     if fires acc r then pass rs left (acc.insert r.head) else pass rs (r :: left) acc
 
+/-- Those of the rules that fire one after another once these atoms are there, by their numbers and in that order. It is
+only a guess, to save passes: `pass` looks at each rule itself. -/
+def firing (acc : Atoms) (rules : Array GRule) : Array Nat := Id.run do
+  let mut uses : Std.HashMap Value (List Nat) := ∅
+  let mut missing : Array Nat := #[]
+  let mut queue : Array Nat := #[]
+  for r in rules, i in [0:rules.size] do
+    let mut count := 0
+    for l in r.body do
+      if isPos l && !acc.contains l.atom then
+        uses := uses.insert l.atom (i :: uses.getD l.atom [])
+        count := count + 1
+    missing := missing.push count
+    if count = 0 then queue := queue.push i
+  for k in [0:rules.size] do
+    let some i := queue[k]? | break
+    let some r := rules[i]? | break
+    for j in uses.getD r.head [] do
+      let count := missing.getD j 0 - 1
+      missing := missing.setIfInBounds j count
+      if count = 0 then queue := queue.push j
+    uses := uses.erase r.head
+  return queue
+
+def inOrder (acc : Atoms) (rs : List GRule) : List GRule :=
+  let rules := rs.toArray
+  (firing acc rules).toList.filterMap (rules[·]?)
+
+theorem mem_inOrder {acc : Atoms} {rs : List GRule} {r : GRule} (h : r ∈ inOrder acc rs) : r ∈ rs := by
+  simp only [inOrder, List.mem_filterMap] at h
+  obtain ⟨i, _, h⟩ := h
+  exact List.mem_toArray.1 (Array.mem_of_getElem? h)
+
 def closure : Nat → List GRule → Atoms → Atoms
   | 0, _, acc => acc
   | n + 1, rs, acc =>
     let (left, acc') := pass rs [] acc
-    if left.length = rs.length then acc' else closure n left.reverse acc'
+    if left.length = rs.length then acc' else closure n (inOrder acc' left) acc'
 
 /-- The heads that these rules derive if one ignores their negative literals. -/
 def derive (rs : List GRule) : Atoms := closure (rs.length + 1) rs ∅
@@ -212,7 +245,7 @@ theorem closure_sound (Q : Value → Prop) (all : List GRule)
     simp only [closure]
     split
     · exact h.2
-    · exact ih _ _ (fun r hx => h.1 r (List.mem_reverse.1 hx)) h.2
+    · exact ih _ _ (fun r hx => h.1 r (mem_inOrder hx)) h.2
 
 /-- What holds for a head whenever it holds for the positive body, holds for all that `derive` finds. -/
 theorem derive_sound {rs : List GRule} {Q : Value → Prop}

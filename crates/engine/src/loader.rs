@@ -22,6 +22,11 @@ pub struct Loader {
     pub variables: Option<Variables>,
 }
 
+/// Whether this may be a program. A pipe is one too, such as the shell's `<(..)`.
+fn is_readable(path: &Path) -> bool {
+    path.exists() && !path.is_dir()
+}
+
 impl Loader {
     pub fn new() -> Loader {
         Loader { seen: HashSet::new(), again: Vec::new(), ground: Vec::new(), is_ground: false, variables: None }
@@ -30,16 +35,16 @@ impl Loader {
     /// The file itself, or the one beside `from`, or in a folder of `CLINGOPATH`.
     pub fn find(file: &str, from: Option<&str>) -> Option<PathBuf> {
         let whole = PathBuf::from(file);
-        if whole.exists() {
+        if is_readable(&whole) {
             return Some(whole);
         }
-        if let Some(near) = from.and_then(|it| Path::new(it).parent()).map(|it| it.join(file)).filter(|it| it.exists()) {
+        if let Some(near) = from.and_then(|it| Path::new(it).parent()).map(|it| it.join(file)).filter(|it| is_readable(it)) {
             return Some(near);
         }
         // An absolute name stays what it is.
         from?;
         let folders = FOLDERS.get()?;
-        folders.split(':').map(|it| Path::new(it).join(file)).find(|it| it.exists())
+        folders.split(':').map(|it| Path::new(it).join(file)).find(|it| is_readable(it))
     }
 
     /// `from` is the file that includes this one, and where it does. What is built in stays in the program's list. This text
@@ -67,7 +72,7 @@ impl Loader {
         if file == "-" {
             name = "-".to_string();
         }
-        if source.starts_with("asp ") {
+        if crate::is_aspif_header(&source) {
             self.ground.push((name, source));
             return Ok(true);
         }

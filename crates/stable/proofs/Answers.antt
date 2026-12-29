@@ -3,17 +3,22 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Answers {𝓁} ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 use Rattle.stable.crate.needs {𝓁} as goal
 from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.stable.crate.proofs.Changes use
+    all_fine, change_keeps, grows_by, in_front, in_last, marked_by, marked_first, value_at
 from Rattle.stable.crate.proofs.Sets use
     count_most, gives_head, none_within, set_within, within_all, within_next
-from Rattle.stable.specs use Has_head, Within, has
+from Rattle.stable.specs use Grows, Has_head, In, Is_fine, Kept, Marked, Stable, Within, has, number, uses_of
 use Rattle.stable.specs as specs
 
-from std.Bool use true
-from std.Logic use inl, inr
-from std.Path use subst, sym, ◌∙◌, ◌≡◌
+from native.List use get_elem?, length, set
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub has-returns : goal.has-returns-goal
 has-returns known = grind with_elements
@@ -77,3 +82,207 @@ pub is_within-returns : goal.is_within-returns-goal
 is_within-returns known _ =
     within_all known.args.a.now known.args.b.now known.loop-atom.atom known.loop-atom.invariant
       (subst (λ it. it ≤ known.loop-atom.atom) known.len.ensures.value known.loop-atom-test.is)
+
+-- How changes are followed.
+
+pub rank_of-returns : goal.rank_of-returns-goal
+rank_of-returns known = grind with_elements
+
+pub note-loop-atom-preserved : goal.note-loop-atom-preserved-goal
+note-loop-atom-preserved known =
+    let at = known.in-Some.field-0.now in
+    let old = known.loop-atom.uses in
+    let first = known.args.uses.old in
+    let index = known.args.index in
+    let before = known.loop-atom.invariant in
+    let step : known.loop-atom.atom-iterator ≡ at ∷ known.borrow-next.new = grind in
+    elim known.if-atom-len.branch [
+      | inl way ↦
+          let new = grows_by old at index (omega (way.if-atom-len.is, known.len.ensures.value)) in
+          let is : known.if-atom-len.uses ≡ set old at (uses_of old at ++ (index ∷ [])) =
+                way.uses-is
+                ∙ ap (λ it. set old at it)
+                    (way.push.ensures.value
+                      ∙ ap (λ it. it ++ (index ∷ [])) (sym (value_at old at way.element-uses.value [] way.element-uses.is))) in
+          let go : (atom : ℕ)
+                  → In atom known.loop-atom.atom-iterator ⊎ In index (uses_of old atom)
+                  → In atom known.borrow-next.new
+                    ⊎ In index (uses_of (set old at (uses_of old at ++ (index ∷ []))) atom) =
+                λ atom. elim [
+                  | inl left ↦ elim (subst (λ it. In atom it) step left) [
+                      | inl same ↦
+                          inr (subst (λ it. In index (uses_of (set old at (uses_of old at ++ (index ∷ []))) it)) same new.1)
+                      | inr later ↦ inl later
+                    ]
+                  | inr there ↦ inr (new.0.1 atom index there)
+                ] in
+          subst
+            (λ it. Grows first it
+              × ((atom : ℕ)
+                → In atom known.args.atoms.now
+                → atom < length first
+                → In atom known.borrow-next.new ⊎ In index (uses_of it atom)))
+            (sym is)
+            ((new.0.0 ∙ before.0.0, λ atom it is_there. new.0.1 atom it (before.0.1 atom it is_there)),
+             λ atom is_there below. go atom (before.1 atom is_there below))
+      | inr way ↦
+          subst
+            (λ it. Grows first it
+              × ((atom : ℕ)
+                → In atom known.args.atoms.now
+                → atom < length first
+                → In atom known.borrow-next.new ⊎ In index (uses_of it atom)))
+            (sym way.uses-is)
+            (before.0,
+             λ atom is_there below. elim (before.1 atom is_there below) [
+               | inl left ↦ elim (subst (λ it. In atom it) step left) [
+                   | inl same ↦ absurd (omega (same, below, way.if-atom-len.is, known.len.ensures.value, before.0.0))
+                   | inr later ↦ inl later
+                 ]
+               | inr there ↦ inr there
+             ])
+    ]
+
+pub all_below-loop-index-preserved : goal.all_below-loop-index-preserved-goal
+all_below-loop-index-preserved known =
+    let before = known.loop-index.invariant in
+    let last = known.loop-index.index in
+    (omega (known.index.is, known.loop-index-test.is),
+     λ index below.
+       subst (λ it. In index it) (sym known.push.ensures.value)
+         (let cases : (index < last) ⊎ (last ≡ index) = omega (below, known.index.is) in
+          elim cases [
+            | inl less ↦ in_front index known.loop-index.out (last ∷ []) (before.1 index less)
+            | inr same ↦ subst (λ it. In it (known.loop-index.out ++ (last ∷ []))) same (in_last last known.loop-index.out)
+          ]))
+
+pub queue-loop-index-preserved : goal.queue-loop-index-preserved-goal
+queue-loop-index-preserved known =
+    let at = known.in-Some.field-0.now in
+    let marks = known.loop-index.marks in
+    let pending = known.loop-index.pending in
+    let round = known.args.round in
+    let before = known.loop-index.invariant in
+    let step : known.loop-index.index-iterator ≡ at ∷ known.borrow-next.new = grind in
+    (omega (known.after-if-index-len.marks-keeps_length, before.0),
+     λ first.
+       let was = before.1 first in
+       elim known.after-if-index-len.branch [
+         | inl way ↦
+             let inside : at < length marks = omega (way.if-index-len.is, known.len.ensures.value) in
+             let is = way.pending-is ∙ way.push.ensures.value in
+             (subst (λ it. Marked it round known.after-if-index-len.pending) (sym way.marks-is)
+                (subst (λ it. Marked (set marks at round) round it) (sym is) (marked_by marks round pending at inside was.0)),
+              λ index there.
+                subst (λ it. In index it) (sym is) (in_front index pending (at ∷ []) (was.1 index there)),
+              λ index there below. elim (was.2 index there below) [
+                | inl left ↦ elim (subst (λ it. In index it) step left) [
+                    | inl same ↦
+                        inr (subst (λ it. In index it) (sym is)
+                          (subst (λ it. In it (pending ++ (at ∷ []))) same (in_last at pending)))
+                    | inr later ↦ inl later
+                  ]
+                | inr waits ↦ inr (subst (λ it. In index it) (sym is) (in_front index pending (at ∷ []) waits))
+              ])
+         | inr way ↦
+             (subst (λ it. Marked it round known.after-if-index-len.pending) (sym way.marks-is)
+                (subst (λ it. Marked marks round it) (sym way.pending-is) was.0),
+              λ index there. subst (λ it. In index it) (sym way.pending-is) (was.1 index there),
+              λ index there below. elim (was.2 index there below) [
+                | inl left ↦ elim (subst (λ it. In index it) step left) [
+                    | inl same ↦ elim way.not-then-index-len.branch [
+                        | inl out ↦
+                            absurd (omega (same, below, out.if-index-len.is, known.len.ensures.value, before.0))
+                        | inr marked ↦
+                            let is : number marks at ≡ round =
+                                  value_at marks at marked.element-marks.value 0 marked.element-marks.is
+                                  ∙ marked.if-marks-round.is in
+                            let waits = (was.0 at (omega (marked.if-index-len.is, known.len.ensures.value))).1 is in
+                            inr (subst (λ it. In index it) (sym way.pending-is) (subst (λ it. In it pending) same waits))
+                      ]
+                    | inr later ↦ inl later
+                  ]
+                | inr waits ↦ inr (subst (λ it. In index it) (sym way.pending-is) waits)
+              ])
+       ])
+
+pub impl-Follow-a-new-invariant_of-result : goal.impl-Follow-a-new-invariant_of-result-goal
+impl-Follow-a-new-invariant_of-result known = record {
+  is_kept = record {
+    uses_length = known.uses_in.ensures.value.0 ∙ sym known.vec!from_zero.ensures.len;
+    supports_length = known.vec!from_zero-2.ensures.len ∙ sym known.vec!from_zero.ensures.len;
+    ranks_length = known.vec!from_zero-3.ensures.len ∙ sym known.vec!from_zero.ensures.len;
+    marks_length = known.vec!from_zero-4.ensures.len ∙ known.vec!len.ensures.value;
+    noted = known.uses_in.ensures.value.1;
+    marked = subst (λ it. Marked it 1 known.all_below.result) (sym known.vec!from_zero-4.ensures.elements)
+        (marked_first known.vec!len.result known.all_below.result);
+    supported = λ atom is.
+        absurd (false≢true
+          (none_within known.args.atoms (λ _. false) atom
+            (subst (λ it. has it atom ≡ true) known.vec!from_zero.ensures.elements is)));
+    fine = λ index below. inr (known.all_below.ensures.value index (omega (below, known.len.ensures.value)));
+  };
+}
+
+pub impl-Follow-a-change-invariant_of-self : goal.impl-Follow-a-change-invariant_of-self-goal
+impl-Follow-a-change-invariant_of-self known =
+    let old = known.args.self.old in
+    let it = known.args.it.now in
+    let kept = known.ranges.self-invariant.is_kept in
+    let inside : it.atom < length old.model = omega (known.if-atom-len.is, known.len.ensures.value) in
+    let model = sym known.deref_mut.ensures.after ∙ known.end-value
+          ∙ ap (λ all. set all it.atom it.is_true) known.deref_mut.ensures.before in
+    let supports = sym known.deref_mut-2.ensures.after ∙ known.end-value-2
+          ∙ ap (λ all. set all it.atom it.support) known.deref_mut-2.ensures.before in
+    let ranks = sym known.deref_mut-3.ensures.after ∙ known.end-value-3
+          ∙ ap (λ all. set all it.atom it.rank) known.deref_mut-3.ensures.before in
+    let marks = sym known.deref_mut-4.ensures.after in
+    let queued = known.queue.ensures.value
+          (subst (λ all. Marked all old.round old.pending) (sym known.deref_mut-4.ensures.before) kept.marked) in
+    let uses : uses_of old.uses it.atom ≡ known.deref-2.result.now =
+          value_at old.uses it.atom known.element-value-4.value []
+            (subst (λ all. get_elem? all it.atom ≡ some known.element-value-4.value) known.deref.ensures.value
+              known.element-value-4.is)
+          ∙ sym known.deref-2.ensures.value in
+    let done = change_keeps old.rules.now old.uses old.model old.supports old.ranks old.pending old.marks old.round
+          it.atom it.is_true it.support it.rank known.borrow-queue.new known.borrow-deref_mut-4.new kept inside
+          (λ is. elim known.not-then-is_true.branch [
+            | inl way ↦ absurd (false≢true (sym way.if-is_true.is ∙ is))
+            | inr way ↦ (way.element-self-rules.value, way.element-self-rules.is, way.has_head.ensures.value way.if-has_head.is)
+          ])
+          (ap length marks ∙ known.deref_mut-4.range-last_length ∙ ap length known.deref_mut-4.ensures.before)
+          (subst (λ all. Marked all old.round known.borrow-queue.new) (sym marks) queued.0)
+          queued.1
+          (λ index is_there below.
+            queued.2 index (subst (λ all. In index all) uses is_there)
+              (omega (below, ap length known.deref_mut-4.ensures.before))) in
+    record {
+      is_kept =
+          subst (λ all. Kept old.rules.now old.uses all known.borrow-deref_mut-2.new known.borrow-deref_mut-3.new
+                  known.borrow-queue.new known.borrow-deref_mut-4.new old.round) (sym model)
+            (subst (λ all. Kept old.rules.now old.uses (set old.model it.atom it.is_true) all known.borrow-deref_mut-3.new
+                     known.borrow-queue.new known.borrow-deref_mut-4.new old.round) (sym supports)
+              (subst (λ all. Kept old.rules.now old.uses (set old.model it.atom it.is_true)
+                       (set old.supports it.atom it.support) all known.borrow-queue.new known.borrow-deref_mut-4.new
+                       old.round) (sym ranks) done));
+    }
+
+pub impl-Follow-a-settle-returns-clause-stable : goal.impl-Follow-a-settle-returns-clause-stable-goal
+impl-Follow-a-settle-returns-clause-stable known _ =
+    let old = known.args.self.old in
+    let kept = known.ranges.self-invariant.is_kept in
+    let looked : (index : ℕ) → In index old.pending → Is_fine old.rules.now old.model old.supports old.ranks index =
+          λ index waits.
+            subst (λ all. Is_fine old.rules.now all old.supports old.ranks index) known.deref.ensures.value
+              (subst (λ all. Is_fine old.rules.now known.deref.result.now all old.ranks index)
+                known.deref-else-round-eq18446744073709551615.ensures.value
+                (subst (λ all. Is_fine old.rules.now known.deref.result.now
+                         known.deref-else-round-eq18446744073709551615.result.now all index)
+                  known.deref-else-round-eq18446744073709551615-2.ensures.value
+                  (known.are_fine.ensures.value known.if-not-are_fine.is index
+                    (subst (λ all. In index all) (sym known.deref-else-round-eq18446744073709551615-3.ensures.value)
+                      waits)))) in
+    subst (λ all. Stable all.rules.now all.model) (sym known.end-self)
+      (all_fine old.rules.now old.model old.supports old.ranks
+        (λ index below. elim (kept.fine index below) [ inl is ↦ is | inr waits ↦ looked index waits ])
+        kept.supported)

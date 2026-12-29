@@ -2,8 +2,8 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.stable.specs use Chosen
-from Rattle.minimal.specs use Inside, Rest, Within, all_in, any_in, clause_holds, count, has, lacks
-from native.List use get_elem?, get_or-set-ne, length, replicate, set
+from Rattle.minimal.specs use Below, Inside, Marked, Rest, Within, all_in, any_in, clause_holds, count, has, lacks
+from native.List use get_elem?, get_or, get_or-set-ne, length, replicate, set
 from native.Decide use ℕ_discrete
 from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
@@ -16,26 +16,52 @@ both true true _ = (refl, refl)
 both true false is = absurd (false≢true is)
 both false _ is = absurd (false≢true is)
 
-pub set_within : (old : List Bool) (atom : ℕ) (X : ℕ → Bool)
+pub set_marked : (old : List ℕ) (mark atom : ℕ) (X : ℕ → Bool)
     → atom < length old
     → X atom ≡ true
-    → Within old X
-    → Within (set old atom true) X
-set_within old atom X is_inside has_atom within other has_other = go (ℕ_discrete atom other)
+    → Marked old mark X
+    → Marked (set old atom mark) mark X
+set_marked old mark atom X is_inside has_atom marked other has_other = go (ℕ_discrete atom other)
   where
     go : Dec (atom ≡ other) → X other ≡ true
     go (yes same) = subst (λ it. X it ≡ true) same has_atom
     go (no differ) =
-        within other (sym (get_or-set-ne old atom other true false differ) ∙ has_other)
+        marked other (sym (get_or-set-ne old atom other mark 0 differ) ∙ has_other)
 
-pub none_within : (size : ℕ) (X : ℕ → Bool) → Within (replicate size false) X
-unfolding replicate
-none_within size X atom is = absurd (false≢true (sym (empty size atom) ∙ is))
+pub get_or_set_eq : (old : List ℕ) (atom mark : ℕ)
+    → atom < length old
+    → get_or (set old atom mark) atom 0 ≡ mark
+get_or_set_eq [] atom mark is = absurd (omega is)
+get_or_set_eq (_ ∷ _) zero mark _ = refl
+get_or_set_eq (_ ∷ xs) (suc atom) mark is = get_or_set_eq xs atom mark (omega is)
+
+pub set_below : (old : List ℕ) (mark atom : ℕ)
+    → atom < length old
+    → Below old (mark + 1)
+    → Below (set old atom mark) (mark + 1)
+set_below old mark atom is_inside below other = go (ℕ_discrete atom other)
   where
-    empty : (size atom : ℕ) → has (replicate size false) atom ≡ false
+    go : Dec (atom ≡ other) → get_or (set old atom mark) other 0 < mark + 1
+    go (yes same) =
+        let eq = subst (λ it. get_or (set old atom mark) it 0 ≡ mark) same (get_or_set_eq old atom mark is_inside) in
+        subst (λ it. it < mark + 1) (sym eq) omega
+    go (no differ) =
+        subst (λ it. it < mark + 1) (sym (get_or-set-ne old atom other mark 0 differ)) (below other)
+
+pub zero_below : (size : ℕ) → Below (replicate size zero) 1
+unfolding replicate
+zero_below size atom = subst (λ it. it < 1) (sym (empty size atom)) omega
+  where
+    empty : (size atom : ℕ) → get_or (replicate size zero) atom zero ≡ zero
     empty zero atom = refl
     empty (suc size) zero = refl
     empty (suc size) (suc atom) = empty size atom
+
+pub below_step : (set : List ℕ) (mark : ℕ) → Below set mark → Below set (mark + 1)
+below_step set mark below atom = omega (below atom)
+
+pub below_marked : (set : List ℕ) (mark : ℕ) (X : ℕ → Bool) → Below set mark → Marked set mark X
+below_marked set mark X below atom eq = absurd (omega (below atom, eq))
 
 pub count_most : (set : List Bool) (atoms : List ℕ) → count set atoms ≤ length atoms
 count_most set [] = omega

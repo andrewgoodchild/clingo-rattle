@@ -32,6 +32,7 @@ pub enum Format {
 const ROW: &str = "------------------------------------------------------------------------------------------|";
 const LAST_ROW: &str = "====================================== Accumulation ======================================|";
 
+#[derive(Clone)]
 pub struct Printer {
     pub format: Format,
     /// If the problem has variables and no atoms, what they are. Then `Plain` and `Competition` are both as the format of
@@ -75,6 +76,7 @@ pub struct Printer {
 }
 
 /// Writes JSON as clingo does, with one key on each line.
+#[derive(Clone)]
 struct Json {
     comma: &'static str,
     open: Vec<char>,
@@ -137,6 +139,9 @@ fn quoted(text: &str) -> String {
             '"' | '\\' => {
                 out.push('\\');
                 out.push(it);
+            }
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
             }
             _ => out.push(it),
         }
@@ -361,7 +366,12 @@ impl Printer {
         self.row() + &self.comment("Solving...")
     }
 
-    /// `atoms` has all that is shown of the model.
+    /// Whether any model will be written, and not just how many there are.
+    pub fn has_models(&self) -> bool {
+        self.models != Amount::None
+    }
+
+    /// `atoms` has all that is shown of the model, unless models aren't written.
     pub fn model(&mut self, model: &Model, atoms: &[String]) -> String {
         self.model_count += 1;
         self.models_here += 1;
@@ -495,7 +505,8 @@ impl Printer {
     /// What comes after all solve calls. Without any, `is_solved` is false.
     pub fn summary(&mut self, is_solved: bool, total: f64, has_stats: bool) -> String {
         if !is_solved {
-            self.outcome = Outcome::default();
+            // An interruption may come before the first call.
+            self.outcome = Outcome { is_interrupted: self.outcome.is_interrupted, ..Outcome::default() };
         }
         self.now = total;
         let it = &self.effort;

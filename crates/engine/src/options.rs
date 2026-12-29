@@ -369,7 +369,7 @@ impl Options {
     /// have to be right.
     fn tester(&mut self, text: &str) -> Result<(), String> {
         let args: Vec<String> = text.split_whitespace().map(|it| it.to_string()).collect();
-        let mut inner = Options::of("tester");
+        let inner = Options::of("tester");
         for it in inner.parse(&args, &[])? {
             let (long, value) = (it.long, it.value.unwrap_or_default());
             match it.place {
@@ -443,7 +443,12 @@ impl Options {
                     match (it, names.iter().position(|it| *it == name && !name.is_empty())) {
                         ("none", _) => self.silent = vec![0, 2, 3, 4, 5, 6],
                         ("all", _) => self.silent.clear(),
-                        (_, Some(code)) if is_off => self.silent.push(code as i32),
+                        (_, Some(code)) if is_off => {
+                            let code = code as i32;
+                            if !self.silent.contains(&code) {
+                                self.silent.push(code);
+                            }
+                        }
                         (_, Some(code)) => self.silent.retain(|it| *it != code as i32),
                         _ => return Err(None),
                     }
@@ -507,8 +512,11 @@ impl Options {
 /// How each thread goes about its search.
 pub fn portfolio(threads: usize) -> String {
     let mut out = "# How the threads of clingo-rattle search. These aren't clingo's configurations, and can't be read by it.\n".to_string();
-    for it in 0..threads.max(8) {
-        out.push_str(&format!("[thread.{it}]: {}\n", search::manner(it)));
+    for has_costs in [false, true] {
+        out.push_str(if has_costs { "# If answers have costs:\n" } else { "# If they have none:\n" });
+        for it in 0..threads.max(8) {
+            out.push_str(&format!("[thread.{it}]: {}\n", search::manner(it, has_costs)));
+        }
     }
     out
 }
