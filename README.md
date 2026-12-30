@@ -11,7 +11,7 @@ Two more checkers, written and proved in Lean 4, can confirm that the grounding 
 
 It also builds `libclingo.dylib`, a library with clingo's C interface. Clingo's own program, its Python module and its Lua scripts run on that unchanged, and all of [clingo's own tests](#testing) pass.
 
-It is an experiment: it only runs on Apple silicon Macs, it is [slower than clingo on hard problems](#speed-and-memory-next-to-clingo), and [a few things are missing](#what-clingo-has-and-this-doesnt). It isn't affiliated with Potassco, who make clingo, or with Anthropic, who make Rattle.
+It is an experiment: it only runs on Apple silicon Macs, it is [slower than clingo on some kinds of hard problems](#speed-and-memory-next-to-clingo), such as schedules, and [a few things are missing](#what-clingo-has-and-this-doesnt). It isn't affiliated with Potassco, who make clingo, or with Anthropic, who make Rattle.
 
 - [What is proved](#what-is-proved), and [what isn't](#what-isnt-proved)
 - [Checking the grounding](#checking-the-grounding), [that no answer is missing](#checking-that-no-answer-is-missing) and [that an answer is optimal](#checking-that-an-answer-is-optimal)
@@ -142,7 +142,7 @@ For problems with costs, these are seconds of CPU time. Clingo has two strategie
 
 The grounder turns each sum in a body into rules about what its first items come to. If that takes more than ten atoms for each item, then the search does without these rules. `crates/search/src/sums.rs` works out the least and the most that the sum can still come to, and the proof gives clauses about the whole sum, which `totalOk_sound` covers. Once there is an answer, the search fills in the atoms that it left out, so the checker in `stable` still sees all the rules. This made the knapsack about 7 times faster without a proof (16.3 to 2.2 seconds). With few atoms the rules are better: 13 pigeons in 4 holes that hold 3 each take 0.3 seconds with them, and over 15 without. The limit of ten comes from a few problems, so others may do better with another one.
 
-Knapsacks are still slower than with clingo, and one with 36 items took more than 15 seconds with both. The rules are still written, so grounding a sum of many large numbers takes about as long as before. Unless `--proof` is given, numbers with no possible total between them share an atom.
+Without a proof, and with the [second compiler](#building), a knapsack with 36 items, made as in `tests/speed.py`, takes 3.3 seconds, and 23 with clingo's default. The rules are still written, so grounding a sum of many large numbers takes about as long as before. Unless `--proof` is given, numbers with no possible total between them share an atom.
 
 With disjunctions, each candidate also needs a proof that no smaller set will do. The first two problems here are random ones of the kind "is there an x for which something holds for every y":
 
@@ -174,7 +174,7 @@ Clingo's options are there as well: brave and cautious consequences, projection,
 
 `--mode=clasp` reads `aspif`, `smodels`, DIMACS (also with weights) and OPB.
 
-The Lean checker doesn't cover all of that. It refuses programs with `#include`, `#theory`, `#edge` and externals that aren't false. `--proof` writes nothing for consequences and projected answers.
+The Lean checker doesn't cover all of that. It refuses programs with `#include`, `#theory`, `#edge` and externals that aren't false. It can also refuse a right grounding, if the solver has seen that a rule's head can never hold and the checker hasn't, as with `x < #min{X : p(X)} = x.` `--proof` writes nothing for consequences and projected answers.
 
 `-p(X)` is an atom of its own, which says that `p(X)` is false. No answer has both. As in clingo, that takes a constraint `:- p(X), -p(X).` for each such predicate. The solver and the checker each add their own, `--text` and `groundcheck --show` print it, and `not_both_of_read` in [`RoundTrip.lean`](lean/Grounding/RoundTrip.lean) proves that it is enough. [`birds.lp`](tests/programs/birds.lp) is an example.
 
@@ -219,7 +219,7 @@ build/clingo [NUMBER] [-q] [--text] [--proof FILE] [--opt-mode=optN] [-c NAME=TE
 
 ## The library
 
-`./rattle.py capi` builds `build/lib/libclingo.dylib`, with all functions of clingo's `clingo.h`: solving in steps, assumptions, changing externals, propagators, theories, observers, the backend, syntax trees, statistics, and applications with their own options. Programs that use `clingo.h` or `clingo.hh` link with it as with clingo's own.
+`./rattle.py capi` builds `build/lib/libclingo.dylib`, with all functions of clingo's `clingo.h`: solving in steps, assumptions, changing externals, propagators, theories, observers, the backend, syntax trees, statistics, and applications with their own options. Programs that use `clingo.h` or `clingo.hh` link with it as with clingo's own. It needs the other two libraries in that folder beside it.
 
 `tests/upstream.py` shows how clingo's Python module and its command with Python and Lua are built on it. After it has run, `build/upstream/clingo` runs scripts:
 
@@ -237,6 +237,7 @@ As with the command, every answer that the library gives has passed the proved c
 - **Negative weights in a head's `#sum+`.** Clingo says that it ignores such a tuple, and then counts it. Here its atom can't be chosen if there is a guard.
 - **Consequences of programs with costs.** With `-e brave` or `-e cautious`, these are about all cheapest answers here. In clingo they depend on the order in which it finds answers, and it warns about that.
 - **Changing a control from inside.** A `@` function, an observer, a logger or a propagator's `init` can't ground, solve or use the backend of its own control: that gives an error, where clingo crashes or never ends for much of it. All else that they change waits until the grounding is done. If `init` changes external atoms, costs or the projection, then the search that is about to start is set up anew, so `init` is called twice.
+- **Costs that can't occur.** If nothing at a priority can cost anything, this may still print a 0 for it, where clingo leaves the priority out.
 - **The form of `--text`.** Choices are printed one atom at a time, and aggregates where they are used, not as `#delayed`.
 - **Clingo's C++ classes** behind the C interface, such as `libgringo` and `libclasp`. Programs that link with these directly need the original.
 - **Platforms** other than macOS on Apple silicon.
@@ -275,7 +276,7 @@ Nothing larger, such as the problems of the ASP competitions, was tried.
 This needs an Apple silicon Mac with Rust, Python 3 and Xcode's command line tools.
 
 ```
-toolchain/bootstrap.sh       # clones our fork of Rattle to ../rattle and builds its compiler, which can take hours
+toolchain/bootstrap.sh       # clones our fork of Rattle to ../rattle and builds its compiler, which takes hours
 ../rattle/rattle/bootstrap/macos/optimizing/build.py   # optional: builds a second compiler, for a faster build/clingo
 ./rattle.py build            # compiles build/clingo
 ./rattle.py capi             # compiles build/lib/libclingo.dylib
@@ -331,7 +332,7 @@ This runs all of the suites below at once, in less than a minute, and says which
 
 These also compare with clingo's command, on random input:
 
-- `tests/threads.py`: several threads with one. It needs `./rattle.py build --hasty`, which makes `build/clingo-hasty`, whose threads start at once. It also checks that threads leave no memory behind.
+- `tests/threads.py`: several threads with one. It needs `./rattle.py build --hasty`, which makes `build/clingo-hasty`, whose threads start at once. That makes some searches for many answers very slow, which it counts and says. It also checks that threads leave no memory behind.
 - `tests/lemmas.py`: that lemmas hold, with clingo reading them too.
 - `tests/formats.py`: DIMACS, OPB and `smodels`.
 - `tests/terms.py`: what `#show` shows, in answers, consequences and projection. It reads `--text` and `aspif` back, with both solvers.
