@@ -56,6 +56,7 @@ def suites(args):
         ("codegen", [], [here, "codegen.py", *some(10, 2)]),
         ("signals", [], [here, "signals.py", "--jobs", 2]),
         ("callbacks", [MODULE], [here, "callbacks.py"]),
+        ("cases", [], [here, "cases.py", OURS]),
     ]
 
 

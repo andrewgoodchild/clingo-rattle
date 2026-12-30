@@ -4,7 +4,7 @@ You describe a puzzle or a planning problem as a set of rules, and this program 
 
 It is a new implementation of [clingo](https://potassco.org/clingo/), a widely used solver of this kind, in [Rattle](https://github.com/anthropics/rattle), a language like Rust in which code can be proved correct.
 
-It is an experiment. It only runs on Macs with Apple silicon, and building it for the first time takes hours. It isn't affiliated with Potassco, who make clingo, or with Anthropic, who made Rattle.
+It is an experiment. Built with Rattle, it only runs on Macs with Apple silicon, and the first build takes hours. Ordinary Rust builds the same source [in seconds, on Linux too](#try-it). It isn't affiliated with Potassco, who make clingo, or with Anthropic, who made Rattle.
 
 ## An example
 
@@ -73,6 +73,44 @@ It starts from the program as you wrote it, so it covers the grounding too. Here
 
 **What you still have to trust.** The proof in Rattle is about the checker's source code. No theorem covers the finished program: the compiler for Macs is tested, not proved. With `groundcheck`, you trust Lean and our definition of what a program means, but neither the solver nor its reasons. It doesn't cover the whole language, and refuses what it doesn't know. [What is proved](docs/proofs.md) has the theorems, their limits and earlier work by others.
 
+**When the search was wrong.** This has happened. For a few days in December 2026, the solver silently lost answers of some programs, such as this one:
+
+```prolog
+{a} :- not a.   {d} :- not d.   d :- a.   d :- g.
+g :- d.   g :- e.   a :- a, g.   e ; j ; f.
+```
+
+It printed two answers, and there are three. All of our tests passed, and the checker in the solver couldn't notice, since each printed answer was right. But `groundcheck` refuses the proof that there are no others. That is why it exists. A review found the mistake, which is fixed: a clause in the search had the same literal twice. Now our tests try many programs of this kind.
+
+## Case studies
+
+Six small problems, each with a proof that `groundcheck` accepts:
+
+| Problem | Result |
+|---|---|
+| [Trains on a single track](docs/cases.md#trains-on-a-single-track) | The best timetable for six trains has 44 minutes of waiting |
+| [A roster for nurses](docs/cases.md#a-roster-for-nurses) | No roster for these two weeks refuses fewer wishes, by their weight |
+| [A job shop](docs/cases.md#a-job-shop), a test problem from 1963 | Six jobs on six machines can't be done before time 55 |
+| [Friends and strangers](docs/cases.md#friends-and-strangers) | Among any nine people, three all know each other or four are all strangers: R(3,4) ≤ 9 |
+| [The shortest ruler](docs/cases.md#the-shortest-ruler) | No Golomb ruler with six marks is shorter than 17 |
+| [Numbers and their sums](docs/cases.md#numbers-and-their-sums) | The numbers 1 to 45 can't be put into four groups so that none has two numbers and their sum |
+
+This is the timetable. The track between two stations has room for one train, so trains can only pass each other at stations:
+
+```
+Station     1      2      3      4      5
+a  →        0      7     14     22     28
+b  →       10     22     30     38     44
+c  →       27     35     46     54
+x  ←       26     19     14      6      0
+y  ←       42     35     30     22     12
+z  ←       58     51     46     38
+```
+
+The largest proof, the one about sums, has 548 MB and is checked in 15 seconds. The theorems were known before, but here you don't have to take anybody's word for them.
+
+Solvers of this kind also do such work at full size. One has planned [real train timetables](https://arxiv.org/abs/2003.08598) for a part of Switzerland, in a study with the Swiss railways. Another makes [rosters for nurses](https://arxiv.org/abs/2506.13600), on trial in six wards of a Japanese hospital, and a third [sorts 400 calls a second](https://arxiv.org/abs/1704.02375) for Telecom Italia. The first two are built on clingo. None of them uses this solver.
+
 ## Next to clingo
 
 It takes nearly all of clingo's language and options, and also builds `libclingo.dylib`, a library that clingo's own command, Python module and Lua scripts run on unchanged. All of clingo's own tests that we ran on it pass.
@@ -114,27 +152,36 @@ In words: if the result is `true`, then the model is stable. Proofs are optional
 **What didn't**
 
 - **The proof stops early on a Mac.** In Anthropic's compiler, the part that generates machine code is proved, but only for Linux on x86-64. We use a community version for Macs, and one of our own changes to it produced wrong code, which only tests showed.
-- **Many bugs were outside of what is proved,** such as wrong groundings and a lost answer. A proof says nothing about what its contract leaves out: a checker that always says `false` would keep to ours, too.
+- **Many bugs were outside of what is proved,** such as wrong groundings and [lost answers](#why-believe-it). A proof says nothing about what its contract leaves out: a checker that always says `false` would keep to ours, too.
 - **It is slower than Rust, and much to set up.** Rust's compiler makes the same source run in 19% less time than Rattle's usual one. There is no package manager, and we needed [our own fork](https://github.com/andrewgoodchild/rattle) of the compiler.
 
 Our advice is to look for a small checker, prove that, and test the rest hard. [The longer version](docs/rattle.md) has more on each point.
 
 ## Try it
 
-You need a Mac with Apple silicon, Rust, Python 3, Xcode's command line tools and, for `groundcheck`, [elan](https://github.com/leanprover/elan).
+**The quick way**, on Linux or a Mac, needs [Rust](https://rustup.rs), Python 3 and, for `groundcheck`, [elan](https://github.com/leanprover/elan):
+
+```
+./rattle.py rust                                # builds the solver, build/rust/clingo, in seconds
+(cd lean && lake build)                         # builds groundcheck, in a few minutes
+build/rust/clingo -c n=4 tests/programs/map.lp
+```
+
+This doesn't use Rattle. The checkers in the solver have the source that is proved, and look at each answer as always, but Rust's compiler knows nothing of the proofs. `groundcheck` is the same either way.
+
+**With Rattle**, you need a Mac with Apple silicon and Xcode's command line tools as well:
 
 ```
 toolchain/bootstrap.sh       # fetches and builds the Rattle compiler in ../rattle, which takes hours
 ./rattle.py build            # builds the solver, build/clingo
-(cd lean && lake build)      # builds groundcheck
-build/clingo -c n=4 tests/programs/map.lp
 ```
 
-[Building and testing](docs/building.md) explains how to check the proofs yourself, build the library, and run the 20 test suites, most of which compare with official clingo. It also has a map of the source code. More example programs are in [`tests/programs`](tests/programs).
+[Building and testing](docs/building.md) explains how to check the proofs yourself, build the library, and run the 21 test suites, most of which compare with official clingo. It also has a map of the source code. More example programs are in [`tests/programs`](tests/programs).
 
 ## More to read
 
 - [What is proved, and how to check it](docs/proofs.md)
+- [Case studies](docs/cases.md)
 - [The language, the command and the library](docs/language.md)
 - [Speed and memory](docs/speed.md)
 - [What we learned about Rattle](docs/rattle.md)
