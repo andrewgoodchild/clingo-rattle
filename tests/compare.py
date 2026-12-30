@@ -425,6 +425,31 @@ def circular(r):
     return "\n".join(out)
 
 
+def selfless(r):
+    """Atoms that may be chosen only if they are false, in loops with each other and with disjunctions. The clause for such a
+    loop has the same literal as its first and as a support, which once lost answers. The rules are changed ones of a program
+    that did."""
+    rules = ["{a} :- not a.", "{d} :- not d.", "d :- g.", "d :- a.", "g :- e.", "g :- d.", "a :- a, g.", "e ; j ; f."]
+    atoms = "abdefgj"
+    lit = lambda: r.choice(["", "", "", "not ", "not not "]) + r.choice(atoms)
+    for _ in range(r.randint(0, 5)):
+        kind, it = r.random(), r.choice(atoms)
+        if kind < 0.25:
+            rules.pop(r.randrange(len(rules)))
+        elif kind < 0.5:
+            rules.append(f"{{{it}}} :- not {it}{r.choice(['', '', ', ' + lit()])}.")
+        elif kind < 0.75:
+            rules.append(f"{it} :- {r.choice(atoms)}{r.choice(['', ', ' + lit()])}.")
+        elif kind < 0.9:
+            rules.append(f"{it} ; {r.choice(atoms)}{r.choice(['', ' :- ' + lit()])}.")
+        else:
+            rules.append(f":- {lit()}, {lit()}.")
+    if r.random() < 0.3:
+        rules += [f":~ {it}. [{r.randint(1, 3)},{it}]" for it in r.sample(atoms, 3)]
+    r.shuffle(rules)
+    return " ".join(rules)
+
+
 def several(r):
     """Rules with several heads. Many of them are in loops with each other, so that `not` can't take the place of `;`."""
     signs = ["", "", "", "", "not ", "not not "]
@@ -750,7 +775,7 @@ def main():
     jobs = [(binary, it.name, it.read_text()) for it in sorted((HERE / "programs").glob("*.lp"))]
     for i in range(args.random):
         r = random.Random(args.seed * 1_000_003 + i)
-        jobs.append((binary, f"random {i}", [program, ground_program, aggregates, costly, covering, weighty, extremes, circular, several, conditional, signed, headed, worded][i % 13](r)))
+        jobs.append((binary, f"random {i}", [program, ground_program, aggregates, costly, covering, weighty, extremes, circular, several, conditional, signed, headed, worded, selfless][i % 14](r)))
     bad = refused = errors = answers = skipped = alone = 0
     with cf.ProcessPoolExecutor(args.j) as pool:
         for name, text, problem, count in pool.map(check, jobs, chunksize=8):

@@ -810,8 +810,6 @@ impl<'a> Way<'a> {
         }
         group.iter().for_each(|it| marks[*it] = NOWHERE);
         self.marks = marks;
-        clause.sort();
-        clause.dedup();
         let first = group.iter().find(|it| is_true(2 * **it)).unwrap_or(&group[0]);
         clause.insert(0, 2 * *first + 1);
         (clause, group)

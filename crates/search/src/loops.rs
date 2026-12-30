@@ -229,8 +229,6 @@ impl Loops {
         for atom in group.iter() {
             self.is_marked[*atom] = false;
         }
-        outside.sort();
-        outside.dedup();
         let mut clause = vec![2 * chosen + 1];
         clause.append(&mut outside);
         Some((clause, group))

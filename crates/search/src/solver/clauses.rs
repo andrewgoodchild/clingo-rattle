@@ -244,7 +244,9 @@ impl Solver {
         }
     }
 
+    /// The literals have to differ. With the same one watched twice, answers could be lost, so that ends the program.
     pub(super) fn attach(&mut self, lits: &[Lit], rank: u32, id: usize) -> usize {
+        assert!(lits[0] != lits[1], "a clause has a literal twice");
         let clause = self.store(lits, rank.min(MOST_RANK), id);
         self.watch(clause);
         clause
