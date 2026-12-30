@@ -1,3 +1,4 @@
+import Grounding.Combine
 import Grounding.Either
 
 /-!
@@ -117,7 +118,7 @@ def normalize : Nat → AFGround → AFGround
   | 0, F => F
   | n + 1, F =>
     let G := normalizeOnce F
-    let H := tidy (dropIdle (dropForbidden G))
+    let H := tidy (dropIdle (dropForbidden (combine G)))
     -- A rule that is left out may have been the last one for its atom, which matters to other rules.
     let isSettled := F.aggCount = 0 && !F.rules.any fun r => clashes r.1.body
     if H.rules.length = G.rules.length && H.aggCount = G.aggCount && (isSettled || G.size = F.size) then H else normalize n H
@@ -126,8 +127,8 @@ theorem normalize_stable : ∀ (n : Nat) (F : AFGround) (I : Model),
     F.Stable I ↔ (normalize n F).Stable I
   | 0, _, _ => Iff.rfl
   | n + 1, F, I => by
-    have once := (((normalizeOnce_stable F I).trans (dropForbidden_stable (normalizeOnce F) I)).trans
-      (dropIdle_stable _ I)).trans (tidy_stable _ I)
+    have once := ((((normalizeOnce_stable F I).trans (combine_stable (normalizeOnce F) I)).trans
+      (dropForbidden_stable _ I)).trans (dropIdle_stable _ I)).trans (tidy_stable _ I)
     simp only [normalize]
     split
     · exact once

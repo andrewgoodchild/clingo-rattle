@@ -114,6 +114,20 @@ A|{c;a}. {b : a} > 1 :- c. :- not c, not a.
 A|{c;a;d}. 2 {a : d; b} 0 :- c. :- a, d.
 A|{d;c;a}. 2 {b : a} 0 :- c. b :- d. :- not c, not b.
 A|{a;b;c}. u :- not not b. 2 {v : not not x; x; x : c, not v} 0 :- u. {x; x : a; v : not not b, not c} 1 :- b.
+A|{s}. 3 {a;b;c} < 3 :- s.
+A|{s}. 3 {a;b;c} < 2 :- s.
+A|{s}. 2 < {a;b;c} 2 :- s.
+A|{s}. 2 < {a;b;c} <= 1 :- s.
+A|{s}. 3 {a;b;c} != 3 :- s.
+A|{s}. 1 = {a;b;c} = 2 :- s.
+A|{s}. 2 = {a;b;c} != 2 :- s.
+A|{s}. 3 #sum{1 : a; 2 : b} 2 :- s.
+A|{s}. 2 #max{1 : a; 2 : b} < 2 :- s.
+A|{s}. 3 #max{1 : a; 2 : b; 3 : c} < 2 :- s.
+A|{s}. x < #min{X : a(X) : X = 1..2; x : b} = x :- s.
+A|{s;a;d}. b :- d. 3 {a;b;c : d} < 3 :- s. :- not a, not b.
+A|3 {a;b;c} < 3.
+A|{s}. 2 {a;b;c} != 2 :- s. :- not s.
 A|2 #sum{X : a(X) : X = 1..3; 2 : b} 4.
 A|#max{X : a(X) : X = 1..3} = 2.
 A|{a;b}. not a ; b. not not a :- b.

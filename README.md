@@ -17,6 +17,7 @@ It is an experiment: it only runs on Apple silicon Macs, it is [slower than clin
 - [Checking the grounding](#checking-the-grounding), [that no answer is missing](#checking-that-no-answer-is-missing) and [that an answer is optimal](#checking-that-an-answer-is-optimal)
 - [What it supports](#what-it-supports), [the library](#the-library), and [what clingo has and this doesn't](#what-clingo-has-and-this-doesnt)
 - [Speed and earlier work](#speed-and-earlier-work), and [speed and memory next to clingo](#speed-and-memory-next-to-clingo)
+- [What we learned about Rattle](#what-we-learned-about-rattle)
 - [Building](#building) and [testing](#testing)
 
 ## What is proved
@@ -174,7 +175,7 @@ Clingo's options are there as well: brave and cautious consequences, projection,
 
 `--mode=clasp` reads `aspif`, `smodels`, DIMACS (also with weights) and OPB.
 
-The Lean checker doesn't cover all of that. It refuses programs with `#include`, `#theory`, `#edge` and externals that aren't false. It can also refuse a right grounding, if the solver has seen that a rule's head can never hold and the checker hasn't, as with `x < #min{X : p(X)} = x.` `--proof` writes nothing for consequences and projected answers.
+The Lean checker doesn't cover all of that. It refuses programs with `#include`, `#theory`, `#edge` and externals that aren't false. It could also refuse a right grounding that was simplified in a way it doesn't follow, though the tests know of no such case. `--proof` writes nothing for consequences and projected answers.
 
 `-p(X)` is an atom of its own, which says that `p(X)` is false. No answer has both. As in clingo, that takes a constraint `:- p(X), -p(X).` for each such predicate. The solver and the checker each add their own, `--text` and `groundcheck --show` print it, and `not_both_of_read` in [`RoundTrip.lean`](lean/Grounding/RoundTrip.lean) proves that it is enough. [`birds.lp`](tests/programs/birds.lp) is an example.
 
@@ -272,6 +273,44 @@ With `-t 4`, four of these random problems take 0.13 to 1.8 seconds by the clock
 Listing a great many answers takes slightly less time than in clingo: 3.9 seconds instead of 5.0 for 426,880 answers of about 110 atoms, and 0.7 instead of 1.4 if they are only counted, with `-q`. Clingo is faster for small answers, as in the table. Each answer goes through the proved checker, so it is worst with large sums: 380,663 answers of a program with three `#sum`s take 1.2 seconds instead of 0.14. The memory hardly grows with their number, unless `--proof` is given.
 
 Nothing larger, such as the problems of the ASP competitions, was tried.
+
+## What we learned about Rattle
+
+**What it is.** [Rattle](https://github.com/anthropics/rattle) is a language by Anthropic that looks and works much like Rust, with ownership, borrowing and traits. A function can also have a contract, which says what it needs and what it promises, and a proof that it keeps to it. Contracts and proofs are written in AnTT, a proof assistant that comes with it. The contract of our checker is one line:
+
+```
+pub fn check(rules: &[Rule], model: &[bool], order: &[usize]) -> bool
+    ensures { result ≡ true → specs.Stable rules.now model.now }
+```
+
+Proofs are optional for each crate, so one program can have proved and ordinary parts. Rattle is a research preview that Anthropic doesn't maintain, and it isn't meant for production.
+
+**Why a solver like clingo is a good project for it.**
+
+- **Answers are hard to find and easy to check.** The search is thousands of lines of heuristics that change all the time. Checking an answer takes a few hundred that hardly change. So a small proof covers every answer, whatever the search does.
+- **The claim is short and exact.** "Stable model" has a mathematical definition, which takes about 80 lines here. Most programs have nothing like that to prove.
+- **It needs speed.** A solver spends its time in tight loops over large arrays, which shows quickly how good a compiler is.
+- **There is something to compare with.** Clingo gives the right answer for almost any program we can make up, and has its own tests. That finds mistakes in everything that isn't proved.
+
+**What worked well.**
+
+- **Proving only the checkers.** The two proved crates have about 800 lines of code and 1,600 of definitions and proofs. The other 31,000 or so lines have no proofs, and can change without touching these. As a test, we put five mistakes into the first checker, and the proof failed for each.
+- **A faster checker with the same promise.** `stable::Follow`, which looks only at what has changed since the last answer, needed new proofs, but `Stable` stayed as it was. All that a reader has to look at besides is one more contract.
+- **It is close to Rust.** The grounder, the search and the engine have no `unsafe` code at all. `rustc` compiles nearly all of the source as it is, so we could use Rust's sanitizers, and compare the two compilers' programs.
+- **Checking is quick.** The proofs of the two crates take seconds. Those of Rattle's library take a few minutes, once.
+- **We could change the compiler.** It is written in Rattle and builds itself again in minutes. Better use of registers alone made the solver about 30% faster.
+
+**What didn't.**
+
+- **The proof stops early on a Mac.** Anthropic's compiler is proved down to the bytes for x86-64 Linux only. We use a community port to ARM64, whose machine code is tested and not proved. One of our own changes to it made wrong code, which only tests showed. [`tests/codegen.py`](tests/codegen.py) now looks for such mistakes.
+- **Many bugs were outside of what is proved.** We had wrong groundings, a lost answer with threads, crashes, and unsafe calls through the C interface. The proved checker can't see any of these: it starts from the ground program, and says nothing about answers that are missing. That is what the Lean checkers are for. We didn't try to do their work in AnTT, so we can't say how well that would go.
+- **A contract can promise too little.** Ours says that `true` means stable. A checker that always returns `false` would keep to it, too. So the proved code needs tests as well.
+- **C is awkward.** Contracts of C functions are assumed and not proved. Our library needs 380 lines of C, for threads among other things, and it can't use Rattle's allocator, which relies on thread locals. Its crate has nearly all of our `unsafe` code.
+- **The code is slower than Rust's.** With `rustc`, the same source takes 19% less time than with the usual compiler. The [second compiler](#building) makes up for some of that.
+- **It is much to set up.** Building the compiler for the first time takes hours, and the checked proofs take gigabytes. There is no package manager, and nobody maintains the original, so we had to add what was missing in a fork.
+- **Checking costs time.** Each answer goes through the checker, which shows if there are hundreds of thousands of them and the program has [large sums](#speed-and-memory-next-to-clingo).
+
+So our advice is to look for a small checker, prove that, and test the rest hard. That gave us a strong promise about each answer for about 1,600 lines of definitions and proofs. It isn't a proved solver, and [what isn't proved](#what-isnt-proved) says where the promise ends.
 
 ## Building
 
