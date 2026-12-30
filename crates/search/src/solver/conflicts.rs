@@ -327,8 +327,16 @@ impl Solver {
     }
 
     /// Adds a clause that holds for a reason of its own. Its literals are false but for the first, which is open or
-    /// false. Gives the clause if it is false.
+    /// false. Gives the clause if it is false. A literal may be given twice: `{a} :- not a.` supports `a` only if `a` is
+    /// false, so the clause for a loop with `a` has that as its first literal and again as a support.
     pub fn learn_here(&mut self, mut lits: Vec<Lit>, why: Why) -> Option<usize> {
+        if let Some(&first) = lits.first() {
+            // Watching the same literal twice would miss what the others say.
+            let mut rest = lits.split_off(1);
+            rest.sort();
+            rest.dedup();
+            lits.extend(rest.into_iter().filter(|it| *it != first));
+        }
         let id = self.note(&lits, why);
         if lits.is_empty() {
             // The last part of a proof can't be empty.

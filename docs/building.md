@@ -2,7 +2,9 @@
 
 ## Building
 
-This needs an Apple silicon Mac with Rust, Python 3 and Xcode's command line tools.
+`./rattle.py rust` builds `build/rust/clingo` with ordinary Rust, on Linux or a Mac, and needs only Rust and Python 3. It is the same source without its contracts, so no proof is checked, and there is no `libclingo`. It was tested on macOS and on Linux, both on ARM64.
+
+All else needs an Apple silicon Mac with Rust, Python 3 and Xcode's command line tools.
 
 ```
 toolchain/bootstrap.sh       # clones our fork of Rattle to ../rattle and builds its compiler, which takes hours
@@ -75,6 +77,8 @@ These also compare with clingo's command, on random input:
 `tests/sanitize.py` isn't part of `tests/all.py`. It compiles the same source with `rustc` and its address sanitizer, and runs programs, clingo's Python tests and `callbacks.py` with that. `tests/sanitize.py thread` does the same with the thread sanitizer and searches by several threads, which start at once and have short rounds there.
 
 `tests/codegen.py` checks our fork's usual compiler, and the second one if it is built, by comparing what random programs print with the same programs from `rustc`. A mistake there could make any program wrong, and no proof covers it.
+
+`tests/cases.py` solves the [case studies](cases.md) and has the Lean checker confirm the results. `--long` adds the largest one.
 
 `tests/speed.py CLINGO` measures the problems of [this table](speed.md#next-to-clingo) with one build and clingo.
 

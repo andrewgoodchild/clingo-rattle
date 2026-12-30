@@ -281,7 +281,7 @@ impl<'a, S: Sink> Parser<'a, S> {
 
     /// The literals after a `:`, which may be none.
     pub(super) fn condition(&mut self) -> Read<Vec<Lit>> {
-        if self.sees_any(&[";", "}", ".", ":-", "|"]) { Ok(Vec::new()) } else { self.literals() }
+        if self.sees_any(&[";", "}", ".", ":-"]) { Ok(Vec::new()) } else { self.literals() }
     }
 
     pub(super) fn optional_condition(&mut self) -> Read<Vec<Lit>> {

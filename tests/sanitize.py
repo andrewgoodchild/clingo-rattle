@@ -21,23 +21,6 @@ HERE = Path(__file__).resolve().parent.parent
 OUT = HERE / "build" / "sanitize"
 
 
-def plain(source):
-    """Rust from a crate with contracts."""
-    out, at = [], 0
-    for found in re.finditer(r"\b(ensures|requires|invariant|decreases)(\s+\w+)?\s*\{|\bghost\s+\w+:\s*\{", source):
-        if found.start() < at:
-            continue
-        depth, end = 1, found.end()
-        while depth:
-            depth += {"{": 1, "}": -1}.get(source[end], 0)
-            end += 1
-        out.append(source[at:found.start()])
-        at = end + (found[0].startswith("ghost") and source[end] == ",")
-    text = "".join(out) + source[at:]
-    text = re.sub(r"(?m)^#!\[(targets|total|partial|never_panics).*\n", "", text)
-    return re.sub(r"(?m)^\s*#\[(derive\(Drop\)|partial|total)\]\n", "", text)
-
-
 def flags(kind, folder):
     # The standard library that comes with the toolchain has no sanitizer in it.
     more = ["-Cunsafe-allow-abi-mismatch=sanitizer", '--cfg=feature="hasty"'] if kind == "thread" else []
@@ -48,7 +31,7 @@ def compile_all(kind, toolchain):
     folder = OUT / kind
     (folder / "src").mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(HERE))
-    from rattle import OURS
+    from rattle import OURS, plain
     for name, (below, root) in OURS.items():
         source = HERE / "crates" / name / "src" / root
         if source.suffix == ".rt":

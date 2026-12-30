@@ -8,15 +8,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-// These are macOS's, as all that this is built for: there a set of signals is one number, and 1 is `SIG_BLOCK`.
+// A set of signals has a bit for each. On macOS that is 32 bits, and 1024 on Linux. Both start with the lowest signals, so
+// one set does for the two.
 unsafe extern "C" {
-    fn pthread_sigmask(how: i32, set: *const u32, old: *mut u32) -> i32;
-    fn sigwait(set: *const u32, signal: *mut i32) -> i32;
+    fn pthread_sigmask(how: i32, set: *const u64, old: *mut u64) -> i32;
+    fn sigwait(set: *const u64, signal: *mut i32) -> i32;
 }
 
-const BLOCK: i32 = 1;
+/// `SIG_BLOCK`. Rattle builds this for macOS, and `rustc` for Linux as well.
+const BLOCK: i32 = if cfg!(target_os = "linux") { 0 } else { 1 };
 /// `SIGINT` and `SIGTERM`.
-const SIGNALS: u32 = 1 << (2 - 1) | 1 << (15 - 1);
+const SIGNALS: [u64; 16] = [1 << (2 - 1) | 1 << (15 - 1), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// Clingo's exit code if it was interrupted and knows nothing about answers.
 const INTERRUPTED: i32 = 1;
@@ -41,11 +43,11 @@ impl Watch {
             is_searching: AtomicBool::new(false),
             printer: Mutex::new(None),
         });
-        if unsafe { pthread_sigmask(BLOCK, &SIGNALS, std::ptr::null_mut()) } == 0 {
+        if unsafe { pthread_sigmask(BLOCK, SIGNALS.as_ptr(), std::ptr::null_mut()) } == 0 {
             let it = out.clone();
             std::thread::spawn(move || {
                 let mut signal = 0i32;
-                while unsafe { sigwait(&SIGNALS, &mut signal) } == 0 {
+                while unsafe { sigwait(SIGNALS.as_ptr(), &mut signal) } == 0 {
                     // Whoever asks twice doesn't want to wait.
                     if it.is_signal.swap(true, Ordering::Relaxed) {
                         std::process::exit(INTERRUPTED);

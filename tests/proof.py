@@ -15,7 +15,7 @@ import argparse, concurrent.futures as cf, itertools, random, subprocess, sys, t
 from collections import Counter
 from pathlib import Path
 
-from compare import EXACT, aggregates, circular, conditional, costly, covering, extremes, ground_program, has_costs, headed, is_repeated, limited, official, official_optima, program, several, signed, split, weighty, worded, written_out
+from compare import EXACT, aggregates, circular, conditional, costly, covering, extremes, ground_program, has_costs, headed, is_repeated, limited, official, official_optima, program, selfless, several, signed, split, weighty, worded, written_out
 from ground import broken, run
 
 HERE = Path(__file__).resolve().parent
@@ -114,6 +114,7 @@ A|{c;a}. {b : a} > 1 :- c. :- not c, not a.
 A|{c;a;d}. 2 {a : d; b} 0 :- c. :- a, d.
 A|{d;c;a}. 2 {b : a} 0 :- c. b :- d. :- not c, not b.
 A|{a;b;c}. u :- not not b. 2 {v : not not x; x; x : c, not v} 0 :- u. {x; x : a; v : not not b, not c} 1 :- b.
+A|{a} :- not a. {d} :- not d. d :- g. d :- a. g :- e. g :- d. a :- a, g. e ; j ; f.
 A|{s}. 3 {a;b;c} < 3 :- s.
 A|{s}. 3 {a;b;c} < 2 :- s.
 A|{s}. 2 < {a;b;c} 2 :- s.
@@ -515,7 +516,7 @@ def main():
     ap.add_argument("-j", type=int, default=6)
     args = ap.parse_args()
     binary, checker = str(Path(args.binary).resolve()), str(Path(args.checker).resolve())
-    kinds = [program, ground_program, counting, graph, aggregates, limits, costly, covering, weighty, extremes, circular, several, conditional, signed, headed, worded]
+    kinds = [program, ground_program, counting, graph, aggregates, limits, costly, covering, weighty, extremes, circular, several, conditional, signed, headed, worded, selfless]
     jobs = []
     for i in range(args.random):
         seed = args.seed * 1_000_003 + i
