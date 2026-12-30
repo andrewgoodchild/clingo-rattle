@@ -104,4 +104,4 @@ As with the command, every answer that the library gives has passed the proved c
 - **Costs that can't occur.** If nothing at a priority can cost anything, this may still print a 0 for it, where clingo leaves the priority out.
 - **The form of `--text`.** Choices are printed one atom at a time, and aggregates where they are used, not as `#delayed`.
 - **Clingo's C++ classes** behind the C interface, such as `libgringo` and `libclasp`. Programs that link with these directly need the original.
-- **Platforms** other than macOS on Apple silicon.
+- **Platforms** other than macOS on Apple silicon, for the library. The command also runs on Linux if [ordinary Rust](building.md#building) builds it.

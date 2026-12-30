@@ -2,6 +2,7 @@
 """Builds and proves this project with our fork of Rattle, which is beside it in ../rattle (or where RATTLE_FORK says).
 
     ./rattle.py build           compile build/clingo; no theorem covers this step
+    ./rattle.py rust            compile build/rust/clingo with ordinary Rust, on Linux too; it needs no Rattle
     ./rattle.py capi            compile build/lib/libclingo.dylib, which has clingo's C interface
     ./rattle.py setup           check the logic and the library's contracts, once per compiler
     ./rattle.py trial [NAME]    check the proofs of our crates, or of one, or of functions; lists open goals
@@ -28,8 +29,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TOOLCHAIN = Path(os.environ.get("RATTLE_FORK", HERE.parent / "rattle")).resolve()
-if not (TOOLCHAIN / "rattle" / "library").exists():
-    sys.exit(f"{TOOLCHAIN} isn't there; toolchain/bootstrap.sh makes it")
 RATTLE = Path(os.environ.get("RATTLE", TOOLCHAIN / "build" / "rattle")).resolve()
 LIBRARY = TOOLCHAIN / "rattle" / "library"
 # The fork's second compiler makes faster programs, but no libraries for C. RATTLE names the only one to use.
@@ -76,6 +75,46 @@ def run(words):
     if done.returncode != 0:
         sys.exit(f"`rattle {words[1]}` failed with status {done.returncode}")
     print(f"{words[1]} {words[words.index('--crate-name') + 1]}: {time.monotonic() - began:.1f}s", flush=True)
+
+
+def plain(source):
+    """Rust from a crate with contracts."""
+    out, at = [], 0
+    for found in re.finditer(r"\b(ensures|requires|invariant|decreases)(\s+\w+)?\s*\{|\bghost\s+\w+:\s*\{", source):
+        if found.start() < at:
+            continue
+        depth, end = 1, found.end()
+        while depth:
+            depth += {"{": 1, "}": -1}.get(source[end], 0)
+            end += 1
+        out.append(source[at:found.start()])
+        at = end + (found[0].startswith("ghost") and source[end] == ",")
+    text = "".join(out) + source[at:]
+    text = re.sub(r"(?m)^#!\[(targets|total|partial|never_panics).*\n", "", text)
+    return re.sub(r"(?m)^\s*#\[(derive\(Drop\)|partial|total)\]\n", "", text)
+
+
+def rust(args):
+    """The same source with `rustc`, which reads nearly all of it as it is. Rattle and its proofs have no part in this."""
+    folder = HERE / "build" / "rust"
+    (folder / "src").mkdir(parents=True, exist_ok=True)
+    began = time.monotonic()
+    for name, (below, root) in OURS.items():
+        source = HERE / "crates" / name / "src" / root
+        if source.suffix == ".rt":
+            text = plain(source.read_text())
+            source = folder / "src" / f"{name}.rs"
+            source.write_text(text)
+        near = [word for it in below for word in ("--extern", f"{it}={folder}/lib{it}.rlib")]
+        kinds = ["--crate-type", "bin", "-o", folder / "clingo"] if name == "cli" else ["--crate-type", "rlib", "--out-dir", folder]
+        words = ["rustc", "--edition=2024", "-Copt-level=3", "-Awarnings", "-L", folder, *kinds, "--crate-name", name, source, *near]
+        try:
+            done = subprocess.run([str(it) for it in words])
+        except FileNotFoundError:
+            sys.exit("this needs Rust: https://rustup.rs")
+        if done.returncode != 0:
+            sys.exit(f"rustc failed on {name}")
+    print(f"built {folder.relative_to(HERE)}/clingo with rustc: {time.monotonic() - began:.1f}s", flush=True)
 
 
 def hasty_search():
@@ -447,12 +486,16 @@ def test(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("step", choices=["build", "capi", "setup", "trial", "prove", "library", "verdict", "test"])
+    parser.add_argument("step", choices=["build", "rust", "capi", "setup", "trial", "prove", "library", "verdict", "test"])
     parser.add_argument("name", nargs="?")
     parser.add_argument("-j", "--jobs", type=int, default=6)
     parser.add_argument("--quick", action="store_true", help="build without -O3")
     parser.add_argument("--hasty", action="store_true", help="build build/clingo-hasty for tests/threads.py, whose threads start at once")
     args = parser.parse_args()
+    if args.step == "rust":
+        return rust(args)
+    if not (TOOLCHAIN / "rattle" / "library").exists():
+        sys.exit(f"{TOOLCHAIN} isn't there; toolchain/bootstrap.sh makes it")
     if not RATTLE.exists():
         sys.exit(f"{RATTLE} is missing, so run toolchain/bootstrap.sh first")
     {"build": build, "capi": capi, "setup": setup, "trial": prove, "prove": prove, "library": library, "verdict": verdict, "test": test}[args.step](args)
