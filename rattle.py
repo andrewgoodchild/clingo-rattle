@@ -220,6 +220,12 @@ def capi(args):
     stub = folder / "c" / "stub.c"
     if not stub.exists():
         sys.exit(f"{stub} is missing; cannot build {outer}")
+    # The compiler writes this folder's path into the library. With names instead, all three can be moved together.
+    said = subprocess.run(["otool", "-L", inner], check=True, capture_output=True, text=True).stdout
+    linked = next(it.split()[0] for it in said.splitlines()[1:] if it.split()[0].endswith("/" + glue.name))
+    subprocess.run(["install_name_tool", "-id", f"@rpath/{inner.name}", "-change", linked, f"@rpath/{glue.name}", inner],
+                   check=True, stderr=subprocess.DEVNULL)
+    subprocess.run(["codesign", "--force", "--sign", "-", inner], check=True, stderr=subprocess.DEVNULL)
     subprocess.run([*cc, "-install_name", f"@rpath/{outer.name}", "-Wl,-rpath,@loader_path",
                     f"-Wl,-reexport_library,{inner}", f"-Wl,-reexport_library,{glue}", "-o", outer, stub], check=True)
 
