@@ -243,24 +243,26 @@ As with the command, every answer that the library gives has passed the proved c
 
 ### Speed and memory next to clingo
 
-Seconds of CPU time and memory at the peak, the best of three runs on a busy computer, with one thread and without `--proof`. These and all other times in this README are with the usual compiler, and not with the [second one](#building):
+Seconds of CPU time and memory at the peak, the best of seven runs on a busy computer, with one thread and without `--proof`. The runs of the three took turns. `./rattle.py build` uses the [second compiler](#building) if it is there:
 
-| Problem | This | clingo 5.8 |
-|---|---|---|
-| Hamiltonian cycle, 300 nodes and 900 edges | 0.01 s, 9 MB | 0.01 s, 12 MB |
-| Towers of Hanoi, 5 disks in 31 steps | 0.04 s, 9 MB | 0.04 s, 11 MB |
-| 3 colours for 500 nodes and 1,100 edges | 0.03 s, 10 MB | 0.01 s, 12 MB |
-| 60 queens | 0.02 s, 23 MB | 0.04 s, 15 MB |
-| Cover of 100 nodes and 250 edges | 0.00 s, 7 MB | over 40 s, 31 MB |
-| Knapsack with 26 items | 0.12 s, 17 MB | 0.13 s, 11 MB |
-| 9 pigeons in 8 holes | 0.11 s, 8 MB | 0.12 s, 10 MB |
-| 10 pigeons in 9 holes | 0.44 s, 9 MB | 0.61 s, 12 MB |
-| All 14,200 ways to place 12 queens | 0.88 s, 10 MB | 1.36 s, 17 MB |
-| All 262,144 ways to choose from 18 atoms | 0.11 s, 6 MB | 0.04 s, 8 MB |
-| Reachability among 400 nodes, only grounding | 0.31 s, 44 MB | 0.45 s, 30 MB |
-| 400,000 pairs, only grounding | 0.27 s, 49 MB | 0.34 s, 63 MB |
+| Problem | This, usual compiler | This, second compiler | clingo 5.8 |
+|---|---|---|---|
+| Hamiltonian cycle, 300 nodes and 900 edges | 0.01 s, 9 MB | 0.01 s, 9 MB | 0.01 s, 12 MB |
+| Towers of Hanoi, 5 disks in 31 steps | 0.05 s, 9 MB | 0.04 s, 9 MB | 0.04 s, 11 MB |
+| 3 colours for 500 nodes and 1,100 edges | 0.03 s, 10 MB | 0.03 s, 9 MB | 0.02 s, 12 MB |
+| 60 queens | 0.02 s, 24 MB | 0.01 s, 23 MB | 0.04 s, 15 MB |
+| Cover of 100 nodes and 250 edges | 0.01 s, 7 MB | 0.00 s, 7 MB | over 40 s, 31 MB |
+| Knapsack with 26 items | 0.12 s, 16 MB | 0.10 s, 15 MB | 0.14 s, 11 MB |
+| 9 pigeons in 8 holes | 0.12 s, 8 MB | 0.11 s, 8 MB | 0.13 s, 10 MB |
+| 10 pigeons in 9 holes | 0.48 s, 9 MB | 0.47 s, 9 MB | 0.66 s, 12 MB |
+| All 14,200 ways to place 12 queens | 0.98 s, 10 MB | 0.94 s, 11 MB | 1.59 s, 17 MB |
+| All 262,144 ways to choose from 18 atoms | 0.12 s, 6 MB | 0.06 s, 5 MB | 0.04 s, 8 MB |
+| Reachability among 400 nodes, only grounding | 0.33 s, 44 MB | 0.16 s, 58 MB | 0.50 s, 28 MB |
+| 400,000 pairs, only grounding | 0.29 s, 49 MB | 0.14 s, 59 MB | 0.37 s, 63 MB |
 
-This solver uses two ways to the least cost, in turns. That is why the cover is so much faster here, but on a knapsack one of the ways is of no use. While a way is still far from the best answer, it gets less and less of the time. The compiler matters too: with `rustc`, the same source takes 19% less time on 16 hard problems together.
+With the second compiler, grounding and listing many small answers take about half of the time. The searches here that take 0.03 seconds or more take 3 to 18% less. Finding all 355,270 answers of 19 atoms with three `#sum`s takes 1.7 seconds instead of 2.6. Grounding takes 21 to 33% more memory. All other times in this README are with the usual compiler.
+
+This solver uses two ways to the least cost, in turns. That is why the cover is so much faster here, but on a knapsack one of the ways is of no use. While a way is still far from the best answer, it gets less and less of the time. The compiler matters too: with `rustc`, the same source takes 19% less time than with the usual compiler on 16 hard problems together.
 
 Clingo's default isn't its best for each problem. On 16 random problems with three literals in each constraint, most of which have no answer, clingo's default takes 2.6 times as long as this solver, and clingo with `--configuration=frumpy` 10% less than this solver. Like that one, this solver restarts ever later if answers have no costs, and keeps the clauses that are often of use. A knapsack with 30 items takes 0.45 seconds, 1.09 with clingo's default, and 0.20 with `frumpy`. Of 25 problems with costs, three are covers that clingo doesn't finish in ten seconds with either setting, and this solver does in 0.1. On the other 22 together, clingo's default takes 76% of this solver's time, and `frumpy` 57%.
 
