@@ -46,6 +46,11 @@ pub(crate) struct Way<'a> {
     pub(crate) assumed: Vec<Lit>,
     /// So many of these are true, unless it has gone back since.
     pub(crate) checked: usize,
+    /// It only assumes literals of this level that cost at least so much, until there is an answer or none of them is left.
+    /// Then it goes on with cheaper ones. What it finds with a few tells more, and the answers rule out the most expensive.
+    pub(crate) floor: Option<(usize, i64)>,
+    /// How much work was done when the last core was found.
+    pub(crate) cored: usize,
     /// What the best answer so far costs.
     pub(crate) best: Option<Vec<i64>>,
     pub(crate) goal: Goal,
@@ -332,6 +337,8 @@ impl<'a> Way<'a> {
             is_rising,
             assumed: Vec::new(),
             checked: 0,
+            floor: None,
+            cored: 0,
             best: None,
             goal: if has_costs && !setup.is_listing { Goal::Optimum(None) } else { Goal::All },
             meanings: builder.meanings,
@@ -687,9 +694,9 @@ impl<'a> Way<'a> {
             let solver = &self.solver;
             let costs = self.counters.costs.of(&|it| if it < model.len() { model[it] } else { solver.value(2 * it) == Value::True });
             if self.counters.costs.is_too_much(&costs) {
-                // Some group has more true literals than its outputs can tell.
+                // Some group has more true literals than its outputs can tell, or not all that cost something were assumed.
                 self.solver.undo(0);
-                if !self.grow(&[]) {
+                if !self.grow(&[]) && !self.lower_floor() {
                     panic!("a cost is lost");
                 }
                 continue;
@@ -722,6 +729,7 @@ impl<'a> Way<'a> {
             if self.is_rising {
                 // The new bound is only looked at there.
                 self.solver.undo(0);
+                self.lower_floor();
             }
             return Event::Answer(Answer { model, bits, steps, costs, known: self.known.clone() });
         }
