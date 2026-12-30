@@ -174,7 +174,7 @@ Clingo's options are there as well: brave and cautious consequences, projection,
 
 `--mode=clasp` reads `aspif`, `smodels`, DIMACS (also with weights) and OPB.
 
-The Lean checker doesn't cover all of that. It refuses programs with `#include`, `#theory`, `#edge` and externals that aren't false. It can also refuse a right grounding, if the solver has seen that a rule's head can never hold and the checker hasn't, as with `x < #min{X : p(X)} = x.` `--proof` writes nothing for consequences and projected answers.
+The Lean checker doesn't cover all of that. It refuses programs with `#include`, `#theory`, `#edge` and externals that aren't false. It could also refuse a right grounding that was simplified in a way it doesn't follow, though the tests know of no such case. `--proof` writes nothing for consequences and projected answers.
 
 `-p(X)` is an atom of its own, which says that `p(X)` is false. No answer has both. As in clingo, that takes a constraint `:- p(X), -p(X).` for each such predicate. The solver and the checker each add their own, `--text` and `groundcheck --show` print it, and `not_both_of_read` in [`RoundTrip.lean`](lean/Grounding/RoundTrip.lean) proves that it is enough. [`birds.lp`](tests/programs/birds.lp) is an example.
 
