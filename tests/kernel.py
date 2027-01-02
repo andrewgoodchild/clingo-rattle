@@ -22,6 +22,8 @@ THEOREMS = [
     "Grounding.Cert.checkAnswers_empty", "Grounding.Cert.checkAnswers_some", "Grounding.Cert.checkAnswers_optimum",
     "Grounding.Cert.checkAnswers_optima", "Grounding.Parse.shown_of_read", "Grounding.Parse.shown_injective",
     "Grounding.Parse.not_both_of_read", "Grounding.Select.mem_of_selected",
+    "Grounding.Program.stable_iff_equilibrium", "Grounding.Program.stable_iff_ferraris", "LeanASP.stable_iff",
+    "LeanASP.stableD_iff", "LeanASP.equilibrium_iff", "Grounding.ground_sound",
 ]
 FALSE = "axiom wrong : False\ntheorem bad : 1 = 2 := wrong.elim\n"
 

@@ -12,3 +12,6 @@ import Grounding.RoundTrip
 import Grounding.Certificate
 import Grounding.Read
 import Grounding.Select
+import Grounding.Formulas
+import Grounding.LeanASP
+import Grounding.Ground

@@ -55,6 +55,8 @@ This runs all of the suites below at once, in less than a minute, and says which
 
 `venv/bin/python tests/solve.py build/clingo` runs `groundcheck --solve` with our solver, and compares the answers, costs and shown atoms with official clingo's. Then it puts solvers in its place that leave out or invent answers, claim too much, change the ground program or crash, and fails if anything untrue is printed as checked.
 
+`venv/bin/python tests/grounder.py` has `groundcheck --ground` ground random programs of every kind, and official clingo find the answers of the result. It fails if an answer or a cost differs, or if more than about 1 in 50 programs are refused.
+
 `tests/kernel.py` has a second kernel, nanoda, check the theorems of `groundcheck`, and Lean's own go through all modules again. It also makes sure that nanoda refuses a wrong proof and an extra axiom. It needs only Lean.
 
 `tests/upstream.py CLINGO_SOURCE --lua LUA_SOURCE` builds clingo's own program, Python module and C++ tests on our library, and runs clingo's own tests: 114 programs for the command, the 10 modules of Python tests, and the C++ tests of the library. All pass. The slowest, `lua/conformant3`, takes about 25 seconds. Clingo's examples were compared by hand, and give the same results, except that one was too slow for both after four minutes. Those that need a window or a network weren't tried.

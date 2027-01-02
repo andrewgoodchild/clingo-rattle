@@ -61,11 +61,37 @@ It reads the program itself, has the solver write a proof and a ground program, 
 
 With `--solve`, these are left:
 
-- **What a program means,** in [`Semantics.lean`](../lean/Grounding/Semantics.lean) and [`Syntax.lean`](../lean/Grounding/Syntax.lean). The tests compare with official clingo, which doesn't prove that clingo does the same with every rule.
+- **What a program means,** in [`Semantics.lean`](../lean/Grounding/Semantics.lean) and [`Syntax.lean`](../lean/Grounding/Syntax.lean). It gives the same answers as the two best-known definitions, [as the next section says](#is-our-definition-the-usual-one), and the tests compare with official clingo. Neither proves that clingo does the same with every rule.
 - **That your program was read as you mean it.** [`--show`](#seeing-what-the-checker-has-read) prints what was read. Whether the rules describe your problem is something that only you can tell.
 - **Lean's logic.** The theorems use only its three standard axioms. `tests/kernel.py` has [nanoda](https://github.com/ammkrn/nanoda_lib), a kernel in Rust, check them and all that they use from Lean's library, so a mistake in Lean's own kernel would have to be in both.
 - **Lean's compiler,** which made the program `groundcheck` from the functions that the theorems are about, and its runtime and the computer below it. No second kernel helps with that.
 - **About 40 lines in [`Main.lean`](../lean/Main.lean)** that read the files, call the checker and print what it accepted.
+
+## Is our definition the usual one?
+
+If [`Semantics.lean`](../lean/Grounding/Semantics.lean) said something else than people mean by an answer, every theorem here would be about the wrong thing. So two files compare it with definitions by others:
+
+- **For every program,** [`Formulas.lean`](../lean/Grounding/Formulas.lean) turns each instance of a rule into a logical formula, as papers about clingo do, and proves that our answers are the *equilibrium models* of these formulas (Pearce), and also their stable models by the *reduct* of Ferraris. There are no conditions: it covers infinitely many instances, disjunctions, choices, and aggregates that depend on their own rule's head. The theorems are `Program.stable_iff_equilibrium` and `Program.stable_iff_ferraris`.
+- **Against code by others,** [`LeanASP.lean`](../lean/Grounding/LeanASP.lean) has the definitions of [LeanASP](https://github.com/pudumagico/LeanASP), copied word for word. `stable_iff` and `stableD_iff` prove that its normal and disjunctive programs have the same answers by our definition. Those have no variables, choices or aggregates. `equilibrium_iff` proves that its equilibrium models are those of `Formulas.lean`, for any finite list of formulas.
+
+What is left to read is how a rule becomes a formula: `FormulaOf`, and the few definitions before it. That is where a mistake about clingo's language could still be, such as in what a condition in a head means.
+
+## Grounding with a proof
+
+`groundcheck --ground PROGRAM` is a grounder of its own, and needs no solver:
+
+```
+$ lean/.lake/build/bin/groundcheck --ground program.lp > ground.lp
+$ clingo ground.lp 0
+```
+
+The theorem is `ground_sound` in [`Ground.lean`](../lean/Grounding/Ground.lean): whatever it prints has the same answers as your program, at the same costs, and reads as just the program that the theorem is about. So with this, a mistake in clingo's grounder, or in ours, can't matter. How it finds the instances isn't proved. It looks at its own result with the checker of the next section, and prints nothing if that refuses.
+
+- **It may fail,** and says so. No theorem promises a result for every program that has a finite ground version. In random tests, it refuses fewer than 1 in 100, which have disjunctions with unusual conditions. It stops at 1,000,000 atoms or 10,000 rounds, where a program may have no finite ground version.
+- **It is slow,** since it looks at all instances again in each round. `cases/trains.lp`, with 37,800 ground rules, takes about 4 seconds.
+- **It leaves out `#show`,** so the solver shows every atom. If a program has both `p(..)` and `-p(..)`, the rule that keeps them apart is printed with its variables.
+
+**The solver's own grounder isn't proved,** and doesn't have to be: `--solve` checks what it gave for your program. A proof of its 5,700 or so lines in Rattle would say no more about the results than that.
 
 ## Checking the grounding
 
@@ -147,6 +173,6 @@ There are two searches for the best answer, which take turns and share the best 
 
 Proofs that there is no answer, for ground programs, aren't new. [ASP-DRUPE](https://arxiv.org/abs/1907.10389) introduced them, and [Philipp](https://arxiv.org/abs/2611.28704) has verified checkers for clingo's own search, which cover more of the language, and optimization. They leave the grounding to trust. [CertiFOX](https://arxiv.org/abs/2607.21199) has a grounder that writes proofs, for classical logic.
 
-[LeanASP](https://arxiv.org/abs/2612.15324) is the closest to our checker in Lean. It defines stable models in Lean 4, with disjunctions, choices, aggregates and a grounder, and proves that the best-known ways to define them agree, which we don't. Its definitions can be run and find answers themselves, for small programs. Ours are there to check what a solver has found, with proofs that none is missing or better.
+[LeanASP](https://arxiv.org/abs/2612.15324) is the closest to our checker in Lean. It defines stable models in Lean 4, with disjunctions, choices, aggregates and a grounder, and proves that the best-known ways to define them agree. We [prove that ours agrees with its definitions](#is-our-definition-the-usual-one), which we copied for that. They can be run and find answers themselves, for small programs. Ours are there to check what a solver has found, with proofs that none is missing or better.
 
 [Anthem](https://arxiv.org/abs/2507.11704) answers another question: whether a program does what a specification says, or the same as another program, for all inputs. It translates a part of clingo's language to first-order logic, and has a theorem prover look for the proof. `groundcheck` is about one program with its input.

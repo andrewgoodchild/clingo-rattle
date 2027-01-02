@@ -3,6 +3,7 @@ import Grounding.Parse
 import Grounding.Certificate
 import Grounding.Read
 import Grounding.Select
+import Grounding.Ground
 
 /-!
 `groundcheck --solve SOLVER PROGRAM [OPTION ..]` has the solver look for answers, and prints only what it has checked itself.
@@ -10,6 +11,7 @@ import Grounding.Select
 `groundcheck PROGRAM GROUND PROOF` accepts only if the first program has just the answers that the proof lists, or if
 these are optimal, or all that are optimal, or at least answers, as the proof has it. With `--answers` first, it prints
 them, with every atom.
+`groundcheck --ground PROGRAM` prints a program without variables that has the same answers, at the same costs.
 `groundcheck --show PROGRAM` prints the program as the checker has read it. That text always reads as the same program.
 -/
 
@@ -81,6 +83,10 @@ def main (args : List String) : IO UInt32 := do
   try
     match if shows then args.drop 1 else args with
     | "--solve" :: solver :: file :: options => solve solver file options
+    | ["--ground", file] =>
+      match ground (← load Parse.task file) with
+      | .ok Q => IO.print Q.shown; return 0
+      | .error e => IO.eprintln s!"UNDECIDED: {e}"; return 1
     | ["--show", file] => IO.print (← load Parse.task file).shown; return 0
     | [first, second] =>
       let first ← load Parse.task first
@@ -97,6 +103,6 @@ def main (args : List String) : IO UInt32 := do
           IO.println s!"Answer: {i}\n{" ".intercalate ((Cert.plainAtoms answer).map Cert.text)}"
       return code
     | _ =>
-      IO.eprintln "usage: groundcheck --solve SOLVER PROGRAM [OPTION ..], or groundcheck [--answers] PROGRAM GROUND [PROOF],\nor groundcheck --show PROGRAM"
+      IO.eprintln "usage: groundcheck --solve SOLVER PROGRAM [OPTION ..], or groundcheck [--answers] PROGRAM GROUND [PROOF],\nor groundcheck --ground PROGRAM, or groundcheck --show PROGRAM"
       return 2
   catch e => IO.eprintln s!"error: {e}"; return 2

@@ -5,7 +5,7 @@ import Grounding.Syntax
 
 This file and `Syntax.lean` are what one has to read to know what the checker's theorem says. A rule stands for all of
 its instances: every variable may be any ground term at all, so there are infinitely many. Numbers are integers without
-a limit on their size.
+a limit on their size. `Formulas.lean` and `LeanASP.lean` prove that other definitions give the same answers.
 -/
 
 namespace Grounding
