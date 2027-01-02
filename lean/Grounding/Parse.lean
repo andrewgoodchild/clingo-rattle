@@ -1070,16 +1070,33 @@ def located {α} (toks : List (Token × Nat)) : Except (String × Nat) α → Ex
     -- `toks` has the last token first, so the one at the error has `left - 1` before it.
     .error s!"line {((toks.drop (left - 1)).head?.map (·.2)).getD 1}: {what}"
 
+/-- `not p(X,_)` says that there is no atom `p(X,..)` at all. So this writes it as `#false : p(X,_)`. An interval or a pool
+would mean something else there. -/
+def unnamed (isBlank : String → Bool) (body : List Lit) : List Lit × List Conditional :=
+  let found : Lit → Option Conditional
+    | .atom .neg t => if t.isSingle && t.vars.any isBlank then
+        some ⟨.cmp (.val (.num 0)) .ne (.val (.num 0)), [.atom .pos t]⟩ else none
+    | _ => none
+  (body.filter fun l => (found l).isNone, body.filterMap found)
+
+/-- The same for a rule or a weak constraint. `toks` are those of the source, which names no blank. -/
+def Item.named (toks : List Token) (it : Item) : Item :=
+  let isBlank (x : String) : Bool := x.startsWith "_X" && !toks.contains (.var x)
+  match it with
+  | .rule r => let (body, conds) := unnamed isBlank r.body; .rule { r with body, conds := r.conds ++ conds }
+  | .weak w => let (body, conds) := unnamed isBlank w.body; .weak { w with body, conds := w.conds ++ conds }
+
 def items (source : String) : Except String (List Item) := do
   let chars := source.toList
   let found ← lex (chars.length + 1) 1 [] chars
-  let toks := nameBlanks (found.map (·.1)).reverse
+  let written := (found.map (·.1)).reverse
+  let toks := nameBlanks written
   let n := 12 * toks.length + 12
   let cs ← resolved (← located found (constants n [] toks))
   let (delayed, claimed) ← located found (definitions n ∅ [] toks)
   let items ← located found (statements { constants := cs, delayed, fresh := freshName toks } n n true [] toks)
   checkClaimed claimed items
-  return items
+  return if written.contains (.var "_") then items.map (Item.named written) else items
 
 def taskOf (items : List Item) : Task where
   rules := items.filterMap fun | .rule r => some r | _ => none

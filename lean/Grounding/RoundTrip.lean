@@ -1405,13 +1405,15 @@ theorem definitions_good (n : Nat) (out : Std.HashMap Nat Head) (claimed : List 
     · exact ih fun tok ht => h tok (by simp [ht])
     · rintro rfl; have := h _ (List.mem_cons_self ..); simp [Good] at this
 
+theorem no_blank (toks : List Token) (h : ∀ tok ∈ toks, Good tok) : toks.contains (.var "_") = false := by
+  cases hc : toks.contains (.var "_") with
+  | false => rfl
+  | true =>
+    have := h _ (List.contains_iff_mem.1 hc)
+    simp [Good, isVar] at this
+
 theorem nameBlanks_good (toks : List Token) (h : ∀ tok ∈ toks, Good tok) : nameBlanks toks = toks := by
-  have : toks.contains (.var "_") = false := by
-    cases hc : toks.contains (.var "_") with
-    | false => rfl
-    | true =>
-      have := h _ (List.contains_iff_mem.1 hc)
-      simp [Good, isVar] at this
+  have := no_blank toks h
   simp only [nameBlanks, this, Bool.false_eq_true, ite_false]
 
 /-! ## The theorem -/
@@ -1456,7 +1458,9 @@ theorem items_shown {T : Task} (h : taskOk T = true) : items T.shown = .ok (item
   have hs := statements_toks { fresh := freshName T.toks } rfl (itemsOf T) hok (12 * T.toks.length + 12) (12 * T.toks.length + 12) []
     (by rw [toks_itemsOf]; omega) (by rw [toks_itemsOf]; omega)
   rw [← toks_itemsOf] at hs
-  simp [items, Task.shown, h1, h3, nameBlanks_good _ hg, constants_good _ _ _ hg, definitions_good _ _ _ _ hg, located,
+  have hb := no_blank _ hg
+  simp only [List.contains_eq_mem, decide_eq_false_iff_not] at hb
+  simp [items, Task.shown, h1, h3, hb, nameBlanks_good _ hg, constants_good _ _ _ hg, definitions_good _ _ _ _ hg, located,
     resolved, checkClaimed, hs, Bind.bind, Except.bind, pure, Except.pure]
 
 /-- The checker reads what it shows as the same program. -/

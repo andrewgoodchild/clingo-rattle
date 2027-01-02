@@ -57,15 +57,53 @@ It reads the program itself, has the solver write a proof and a ground program, 
 - **`#show p/n.`** picks the atoms that are printed. [`Select.lean`](../lean/Grounding/Select.lean) reads these statements, and can only leave out atoms. No theorem says that it reads them as clingo does. Terms from `#show t : body.` are left out, with a note.
 - **It takes longer,** as the solver runs twice, and checking can take as long as the search. It refuses the parts of the language that `groundcheck` doesn't know.
 
+## Why there is no answer
+
+`groundcheck --why SOLVER PROGRAM [SECONDS]` says what in a program without answers can't hold together. Here is the map of five countries with three colours:
+
+```
+$ lean/.lake/build/bin/groundcheck --why build/clingo tests/programs/map.lp
+1 <= {colour(C, 1..3)} <= 1 :- country(C).
+  1. C = belgium
+  2. C = france
+  3. C = germany
+  4. C = luxembourg
+:- border(A, B), colour(A, X), colour(B, X).
+  5. A = belgium, B = france
+  ..
+  10. A = germany, B = luxembourg
+Without one of these, the others allow an answer, with all other constraints and bounds left out:
+  1. colour(france,3) colour(germany,2) colour(luxembourg,1)
+  ..
+CHECKED: the program has no answer, since these 10 clash, and none can be left out
+```
+
+So these four all border each other, and the Netherlands don't matter. With `wait = 12` in [`trains.lp`](../cases/trains.lp), it names four of the six trains, all on the same section.
+
+A *part* is a constraint, or the bounds of a choice, for some values of its variables. These can only rule answers out, so a program has an answer if one is left with more parts. The theorem is `checkConflict_sound` in [`Conflict.lean`](../lean/Grounding/Conflict.lean):
+
+- The program has no answer, and neither has the one with only these parts and all rules that aren't parts.
+- Without any one of them it has the answer that is printed, and so each selection that lacks one has an answer.
+
+What to read for this, besides the next section's list, is `only` in that file, which says what is left of a program with only some of its parts. How the parts are found isn't trusted: [`Suspects.lean`](../lean/Grounding/Suspects.lean) has the solver name what its answers break, adds that until there is no answer, and then leaves out what it can.
+
+- **It is one conflict, and not always the smallest.** None of its parts can go, but another conflict may have fewer. After you mend this one, there may be others.
+- **An answer that is printed isn't one of your program.** It shows that a part is needed, and ignores all constraints that aren't in the list.
+- **The values are those of variables that the program's data gives,** such as the countries above and not the colours. If there are more than 100 parts, or the time is up, it names whole rules instead.
+- **If it has no parts,** then other rules leave no answer, such as `a :- not a.`, and it only says so.
+- **It can take long,** since it solves many variants of the program. It looks for 60 seconds unless you say otherwise, and takes the time to check what it found on top of that. If the solver can't tell that there is no answer, then nor can this. That some part can't be left out may stay open, and then it says that perhaps fewer clash.
+
+`tests/why.py` has official clingo confirm each of these claims for random programs, also with solvers that lie.
+
 ## What is left to trust
 
-With `--solve`, these are left:
+With `--solve` and `--why`, these are left:
 
 - **What a program means,** in [`Semantics.lean`](../lean/Grounding/Semantics.lean) and [`Syntax.lean`](../lean/Grounding/Syntax.lean). It gives the same answers as the two best-known definitions, [as the next section says](#is-our-definition-the-usual-one), and the tests compare with official clingo. Neither proves that clingo does the same with every rule.
 - **That your program was read as you mean it.** [`--show`](#seeing-what-the-checker-has-read) prints what was read. Whether the rules describe your problem is something that only you can tell.
 - **Lean's logic.** The theorems use only its three standard axioms. `tests/kernel.py` has [nanoda](https://github.com/ammkrn/nanoda_lib), a kernel in Rust, check them and all that they use from Lean's library, so a mistake in Lean's own kernel would have to be in both.
 - **Lean's compiler,** which made the program `groundcheck` from the functions that the theorems are about, and its runtime and the computer below it. No second kernel helps with that.
-- **About 40 lines in [`Main.lean`](../lean/Main.lean)** that read the files, call the checker and print what it accepted.
+- **About 40 lines in [`Main.lean`](../lean/Main.lean)** that read the files, call the checker and print what it accepted, and as many for `--why`.
 
 ## Is our definition the usual one?
 
@@ -146,7 +184,7 @@ If the checker misread a program, its proof would be about another one. `--show`
 $ lean/.lake/build/bin/groundcheck --show program.lp
 ```
 
-Constants are filled in, `{a; b} 1` becomes `{a; b} <= 1`, each `_` gets a name, and there are parentheses wherever the order of operators matters. This text says all about what was read: `shown_of_read` in [`RoundTrip.lean`](../lean/Grounding/RoundTrip.lean) proves that it is read as the very same program, and `shown_injective` that no two programs that the parser can give have the same text. So you don't have to trust the parser, `Parse.lean`, but only `Show.lean`, which is shorter and just writes.
+Constants are filled in, `{a; b} 1` becomes `{a; b} <= 1`, each `_` gets a name, `not p(_)` becomes `0 != 0 : p(_X1)`, which says that there is no such atom, and there are parentheses wherever the order of operators matters. This text says all about what was read: `shown_of_read` in [`RoundTrip.lean`](../lean/Grounding/RoundTrip.lean) proves that it is read as the very same program, and `shown_injective` that no two programs that the parser can give have the same text. So you don't have to trust the parser, `Parse.lean`, but only `Show.lean`, which is shorter and just writes.
 
 No proof says that the text means the same to clingo as the source does, since nobody has a formal definition of clingo's own parser. `tests/show.py` tests that. The checker also reads a little that clingo doesn't, such as `(a).` for `a.`, and variables that clingo calls unsafe. Such tests did find one misreading that the solver and the checker shared, of `{a(1..2)} >= 2` in a body, which is fixed.
 

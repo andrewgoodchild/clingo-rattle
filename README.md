@@ -60,7 +60,26 @@ $ lean/.lake/build/bin/groundcheck --solve build/clingo tests/programs/map.lp
 CHECKED: the program has no answer
 ```
 
-This runs the solver, throws away what it prints, and prints only what the checker has confirmed itself. It starts from the program as you wrote it, so a mistake in the parser, the grounder, the search or the compiler that built the solver can make it refuse, but not print a wrong result. Here is who checks what:
+This runs the solver, throws away what it prints, and prints only what the checker has confirmed itself. It starts from the program as you wrote it, so a mistake in the parser, the grounder, the search or the compiler that built the solver can make it refuse, but not print a wrong result.
+
+It can also say why there is none:
+
+```
+$ lean/.lake/build/bin/groundcheck --why build/clingo tests/programs/map.lp
+1 <= {colour(C, 1..3)} <= 1 :- country(C).
+  1. C = belgium
+  2. C = france
+  3. C = germany
+  4. C = luxembourg
+:- border(A, B), colour(A, X), colour(B, X).
+  5. A = belgium, B = france
+  ..
+CHECKED: the program has no answer, since these 10 clash, and none can be left out
+```
+
+(Some lines are left out.) These four countries all border each other, so they need four colours. The Netherlands aren't part of the problem.
+
+Here is who checks what:
 
 | Claim | Checked by | When |
 |---|---|---|
@@ -68,6 +87,7 @@ This runs the solver, throws away what it prints, and prints only what the check
 | The ground program means the same as yours | `groundcheck`, which can also [make one itself](docs/proofs.md#grounding-with-a-proof) | If you run it |
 | There is no answer, or no other one | `groundcheck --solve` | If you run it |
 | This answer is the best one, if answers have costs | `groundcheck --solve` | If you run it |
+| These constraints are why there is no answer | `groundcheck --why`, which [finds a conflict](docs/proofs.md#why-there-is-no-answer) that can't be made smaller | If you run it |
 
 **What you still have to trust.** The proof in Rattle is about the checker's source code. No theorem covers the finished program: the compiler for Macs is tested, not proved. With `groundcheck`, none of that matters, and you trust Lean and our definition of what a program means, but neither the solver nor its reasons. That definition is [proved to agree](docs/proofs.md#is-our-definition-the-usual-one) with the two best-known ones. [A second kernel](docs/proofs.md#what-is-left-to-trust), which shares no code with Lean's, accepts the same theorems. `groundcheck` doesn't cover the whole language, and refuses what it doesn't know. [What is proved](docs/proofs.md) has the theorems, their limits and earlier work by others.
 
@@ -174,7 +194,7 @@ toolchain/bootstrap.sh       # fetches and builds the Rattle compiler in ../ratt
 ./rattle.py build            # builds the solver, build/clingo
 ```
 
-[Building and testing](docs/building.md) explains how to check the proofs yourself, build the library, and run the 24 test suites, most of which compare with official clingo. It also has a map of the source code. More example programs are in [`tests/programs`](tests/programs).
+[Building and testing](docs/building.md) explains how to check the proofs yourself, build the library, and run the 25 test suites, most of which compare with official clingo. It also has a map of the source code. More example programs are in [`tests/programs`](tests/programs).
 
 ## More to read
 

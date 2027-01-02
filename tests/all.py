@@ -40,6 +40,7 @@ def suites(args):
         ("judge", [], [here, "judge.py", "--random", 1000 * args.scale, "--seed", seed, "--jobs", 2]),
         ("proof", [python], [python, "proof.py", OURS, *some(60, 2)]),
         ("solve", [python], [python, "solve.py", OURS, *some(50, 2)]),
+        ("why", [python], [python, "why.py", OURS, *some(104, 2)]),
         ("grounder", [python], [python, "grounder.py", *some(200, 2)]),
         ("kernel", [], [here, "kernel.py"]),
         ("ground", [python], [python, "ground.py", OURS, *some(60, 2)]),
