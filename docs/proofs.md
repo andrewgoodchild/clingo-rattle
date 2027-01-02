@@ -56,6 +56,7 @@ It reads the program itself, has the solver write a proof and a ground program, 
 - **A search that stops early** has a proof as well, which only says that these are answers. `checkAnswers_some` in [`Certificate.lean`](../lean/Grounding/Certificate.lean) is the theorem. The result then says that there may be others, and better ones if they have costs.
 - **`#show p/n.`** picks the atoms that are printed. [`Select.lean`](../lean/Grounding/Select.lean) reads these statements, and can only leave out atoms. No theorem says that it reads them as clingo does. Terms from `#show t : body.` are left out, with a note.
 - **It takes longer,** as the solver runs twice, and checking can take as long as the search. It refuses the parts of the language that `groundcheck` doesn't know.
+- **If a body has `not p(_)`,** then the solver gets the program as the checker has read it, without `#show` or `#heuristic`. In a condition or with an interval, `not p(_)` can't be checked, nor can `not not p(_)`, and it says so.
 
 ## Why there is no answer
 

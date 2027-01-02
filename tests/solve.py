@@ -14,10 +14,11 @@ from pathlib import Path
 from compare import aggregates, bare, circular, conditional, costly, covering, extremes, ground_program, has_costs, headed, is_repeated, official, official_costs, official_optima, program, selfless, several, signed, split, weighty, worded
 from ground import broken, run
 from proof import counting, damaged, graph, limits, relisted
+from why import puzzle
 
 HERE = Path(__file__).resolve().parent
 MOST = 150  # Programs with more answers than this are skipped.
-KINDS = [program, ground_program, counting, graph, aggregates, limits, costly, covering, weighty, extremes, circular, several, conditional, signed, headed, worded, selfless]
+KINDS = [program, ground_program, counting, graph, aggregates, limits, costly, covering, weighty, extremes, circular, several, conditional, signed, headed, worded, selfless, puzzle, puzzle]
 
 # A program, the options, and the last line that is wanted, or how all that is said starts.
 CASES = [
@@ -31,6 +32,14 @@ CASES = [
     # 32 bits aren't enough here, so the solver is wrong.
     ("p(2147483647+1). :- p(X), X<0.", "0", "REFUSED"),
     ("#const n=1. {p(1..n)}.", "-c n=2", "error"),
+    # The solver has atoms of its own for these.
+    ("w(1..2). {at(1,1..2)}. :- w(P), not at(_,P).", "0", "CHECKED: the program has exactly 1 answer"),
+    ("{at(1,1..2)} 1. :- not at(_,_).", "0", "CHECKED: the program has exactly 2 answers"),
+    ("w(1..2). {at(1,1..2)} 1. :- w(P), not at(_,P).", "", "CHECKED: the program has no answer"),
+    ("{at(1,1)}. :~ not at(_,1). [3] :~ at(1,1). [1]", "", "CHECKED: this answer is optimal, and costs 1@0"),
+    ("{at(1,1)}. {b : not at(_,1)}.", "0", "UNDECIDED: the checker can't read `not p(_)`"),
+    ("{at(1,1)}. b :- not not at(_,1).", "0", "UNDECIDED: the checker can't read `not p(_)`"),
+    ("{at(1,1)}. b :- not at(_,1..2).", "0", "UNDECIDED: the checker can't read `not p(_)`"),
     ("a :-", "", "error"),
 ]
 # What is printed of the answer `a  b(1)  b(1,2)  -c  "x y"`.
