@@ -1,0 +1,1993 @@
+theorem Grounding.checkTask_sound : ∀ {T U : Grounding.Task},
+  checkTask T U = Except.ok () →
+    ∀ (I : Model),
+      (Program.Stable (Task.rules T) I ↔ Program.Stable (Task.rules U) I) ∧
+        (Program.Stable (Task.rules T) I → ∀ (p c : Int), Task.Cost T I p c ↔ Task.Cost U I p c) ∧
+          (Task.Optimal T I ↔ Task.Optimal U I)
+  -- 3418156010806979801
+
+theorem Grounding.Cert.checkAnswers_shown : ∀ {P Q : Grounding.Task} {c : Cert.Certificate}, Cert.checkAnswers P Q c = Except.ok () → Cert.Shown P c
+  -- 15772415113218807741
+
+theorem Grounding.Cert.checkAnswers_sound : ∀ {P Q : Grounding.Task} {c : Cert.Certificate},
+  Cert.checkAnswers P Q c = Except.ok () →
+    Cert.Certificate.goal c = Cert.Goal.all →
+      (∀ (I : Model),
+          Program.Stable (Task.rules P) I ↔ ∃ A, A ∈ Cert.Certificate.answers c ∧ Cert.Is I (Cert.plainAtoms A)) ∧
+        List.Pairwise (fun A B => ¬∀ (a : Value), a ∈ Cert.plainAtoms A ↔ a ∈ Cert.plainAtoms B)
+          (Cert.Certificate.answers c)
+  -- 9796016693929350475
+
+theorem Grounding.Cert.checkAnswers_empty : ∀ {P Q : Grounding.Task} {c : Cert.Certificate},
+  Cert.checkAnswers P Q c = Except.ok () →
+    Cert.Certificate.answers c = [] → ∀ (I : Model), ¬Program.Stable (Task.rules P) I
+  -- 4553634105994407658
+
+theorem Grounding.Cert.checkAnswers_some : ∀ {P Q : Grounding.Task} {c : Cert.Certificate},
+  Cert.checkAnswers P Q c = Except.ok () →
+    Cert.Certificate.goal c = Cert.Goal.some →
+      Cert.Certificate.answers c ≠ [] ∧
+        ∀ (A : List Value),
+          A ∈ Cert.Certificate.answers c → Program.Stable (Task.rules P) fun x => x ∈ Cert.plainAtoms A
+  -- 15400356006897285940
+
+theorem Grounding.Cert.checkAnswers_optimum : ∀ {P Q : Grounding.Task} {c : Cert.Certificate},
+  Cert.checkAnswers P Q c = Except.ok () →
+    Cert.Goal.isBest (Cert.Certificate.goal c) = true →
+      Cert.Certificate.answers c ≠ [] ∧
+        ∀ (A : List Value), A ∈ Cert.Certificate.answers c → Task.Optimal P fun x => x ∈ Cert.plainAtoms A
+  -- 12789547731288213786
+
+theorem Grounding.Cert.checkAnswers_optima : ∀ {P Q : Grounding.Task} {c : Cert.Certificate},
+  Cert.checkAnswers P Q c = Except.ok () →
+    Cert.Certificate.goal c = Cert.Goal.optima →
+      ∀ (I : Model), Task.Optimal P I ↔ ∃ A, A ∈ Cert.Certificate.answers c ∧ Cert.Is I (Cert.plainAtoms A)
+  -- 5050824775085127770
+
+theorem Grounding.Parse.shown_of_read : ∀ {source : String} {T : Grounding.Task}, Parse.task source = Except.ok T → Parse.task (Task.shown T) = Except.ok T
+  -- 17322484726310528658
+
+theorem Grounding.Parse.shown_injective : ∀ {T U : Grounding.Task}, Parse.taskOk T = true → Parse.taskOk U = true → Task.shown T = Task.shown U → T = U
+  -- 17635250810478222268
+
+theorem Grounding.Parse.not_both_of_read : ∀ {source : String} {T : Grounding.Task},
+  Parse.task source = Except.ok T →
+    ∀ {I : Model}, Program.Stable (Task.rules T) I → ∀ {a b : Value}, Value.negate a = some b → I a → ¬I b
+  -- 11038996960081887736
+
+theorem Grounding.Select.mem_of_selected : ∀ {c : Select.Choice} {A : List Value} {a : Value}, a ∈ Select.Choice.selected c A → a ∈ A
+  -- 1334724592815652851
+
+theorem Grounding.Program.stable_iff_equilibrium : ∀ (P : Program) (I : Model), Program.Stable P I ↔ Equilibrium (FormulaOf P) I
+  -- 6507189507056213455
+
+theorem Grounding.Program.stable_iff_ferraris : ∀ (P : Program) (I : Model), Program.Stable P I ↔ Ferraris (FormulaOf P) I
+  -- 15036760681218920531
+
+theorem LeanASP.stable_iff : ∀ (P : LeanASP.Program Value) (A : List Value),
+  LeanASP.IsStableModel P A ↔ Program.Stable (List.map LeanASP.Rule.ours P) fun x => x ∈ A
+  -- 14624816688661257141
+
+theorem LeanASP.stableD_iff : ∀ (P : LeanASP.DProgram Value) (A : List Value),
+  LeanASP.IsStableModelD P A ↔ Program.Stable (List.map LeanASP.DRule.ours P) fun x => x ∈ A
+  -- 12758536273129473812
+
+theorem LeanASP.equilibrium_iff : ∀ (Γ : List (LeanASP.Formula Value)) (A : List Value),
+  LeanASP.IsEquilibrium Γ A ↔ Equilibrium (fun f => ∃ φ, φ ∈ Γ ∧ LeanASP.Formula.ours φ = f) fun x => x ∈ A
+  -- 16987796210185098195
+
+theorem Grounding.ground_sound : ∀ {T Q : Grounding.Task},
+  ground T = Except.ok Q →
+    (∀ (I : Model),
+        (Program.Stable (Task.rules T) I ↔ Program.Stable (Task.rules Q) I) ∧
+          (Program.Stable (Task.rules T) I → ∀ (p c : Int), Task.Cost T I p c ↔ Task.Cost Q I p c) ∧
+            (Task.Optimal T I ↔ Task.Optimal Q I)) ∧
+      Parse.task (Task.shown Q) = Except.ok Q
+  -- 290886921240982058
+
+theorem Grounding.Conflict.checkConflict_sound : ∀ {T : Grounding.Task} {parts : List Conflict.Part} {whole : Conflict.Evidence} {each : List Conflict.Evidence}
+  {all : List (List Value)},
+  Conflict.checkConflict T parts whole each = Except.ok all →
+    (∀ (I : Model), ¬Program.Stable (Task.rules T) I) ∧
+      (∀ (I : Model), ¬Program.Stable (Conflict.only (Task.rules T) parts) I) ∧
+        List.length all = List.length parts ∧
+          (∀ (i : Nat) (A : List Value),
+              all[i]? = some A → Program.Stable (Conflict.only (Task.rules T) (List.eraseIdx parts i)) fun x => x ∈ A) ∧
+            ∀ (fewer : List Conflict.Part),
+              (∀ (p : Conflict.Part), p ∈ fewer → p ∈ parts) →
+                (∃ p, p ∈ parts ∧ ¬p ∈ fewer) → ∃ I, Program.Stable (Conflict.only (Task.rules T) fewer) I
+  -- 2125027888976995067
+
+theorem Grounding.Conflict.checkClash_sound : ∀ {T : Grounding.Task} {parts : List Conflict.Part} {e : Conflict.Evidence},
+  Conflict.checkClash T parts e = Except.ok () →
+    ∀ (I : Model), ¬Program.Stable (Task.rules T) I ∧ ¬Program.Stable (Conflict.only (Task.rules T) parts) I
+  -- 7694199624811420483
+
+theorem Grounding.Conflict.only_mono : ∀ {P : Program} {ps qs : List Conflict.Part},
+  (∀ (q : Conflict.Part), q ∈ qs → q ∈ ps) →
+    ∀ {I : Model}, Program.Stable (Conflict.only P ps) I → Program.Stable (Conflict.only P qs) I
+  -- 16358092279945566445
+
+inductive Grounding.Value : Type
+  | Grounding.Value.inf : Value
+  | Grounding.Value.num : Int → Value
+  | Grounding.Value.sym : String → Value
+  | Grounding.Value.str : String → Value
+  | Grounding.Value.fn : String → List Value → Value
+  | Grounding.Value.sup : Value
+  -- 14844501288869312687
+
+inductive Grounding.Op : Type
+  | Grounding.Op.add : Op
+  | Grounding.Op.sub : Op
+  | Grounding.Op.mul : Op
+  | Grounding.Op.div : Op
+  | Grounding.Op.mod : Op
+  | Grounding.Op.pow : Op
+  | Grounding.Op.and : Op
+  | Grounding.Op.or : Op
+  | Grounding.Op.xor : Op
+  -- 14844501288869312687
+
+inductive Grounding.Term : Type
+  | Grounding.Term.val : Value → Term
+  | Grounding.Term.var : String → Term
+  | Grounding.Term.fn : String → List Term → Term
+  | Grounding.Term.bin : Op → Term → Term → Term
+  | Grounding.Term.neg : Term → Term
+  | Grounding.Term.compl : Term → Term
+  | Grounding.Term.abs : Term → Term
+  | Grounding.Term.range : Term → Term → Term
+  | Grounding.Term.pool : List Term → Term
+  -- 14844501288869312687
+
+inductive Grounding.Sign : Type
+  | Grounding.Sign.pos : Sign
+  | Grounding.Sign.neg : Sign
+  | Grounding.Sign.nneg : Sign
+  -- 14844501288869312687
+
+inductive Grounding.Rel : Type
+  | Grounding.Rel.eq : Rel
+  | Grounding.Rel.ne : Rel
+  | Grounding.Rel.lt : Rel
+  | Grounding.Rel.le : Rel
+  | Grounding.Rel.gt : Rel
+  | Grounding.Rel.ge : Rel
+  -- 14844501288869312687
+
+inductive Grounding.Lit : Type
+  | Grounding.Lit.atom : Sign → Term → Lit
+  | Grounding.Lit.cmp : Term → Rel → Term → Lit
+  -- 14844501288869312687
+
+inductive Grounding.Element : Type
+  | Grounding.Element.mk : Term → List Lit → Element
+  -- 14844501288869312687
+
+inductive Grounding.Head : Type
+  | Grounding.Head.constraint : Head
+  | Grounding.Head.atom : Term → Head
+  | Grounding.Head.choice : Option Term → List Element → Option Term → Head
+  | Grounding.Head.either : List Element → Head
+  -- 14844501288869312687
+
+inductive Grounding.Fold : Type
+  | Grounding.Fold.count : Fold
+  | Grounding.Fold.sum : Fold
+  | Grounding.Fold.sumPlus : Fold
+  | Grounding.Fold.min : Fold
+  | Grounding.Fold.max : Fold
+  | Grounding.Fold.all : Fold
+  -- 14844501288869312687
+
+inductive Grounding.Agg : Type
+  | Grounding.Agg.mk : Sign → Fold → List Element → List (Rel × Term) → Agg
+  -- 14844501288869312687
+
+inductive Grounding.Conditional : Type
+  | Grounding.Conditional.mk : Lit → List Lit → Conditional
+  -- 14844501288869312687
+
+inductive Grounding.Rule : Type
+  | Grounding.Rule.mk : Head → List Lit → List Agg → List Conditional → Rule
+  -- 14844501288869312687
+
+def Grounding.Program : Type :=
+  List Rule
+  -- 2758972462955020407
+
+inductive Grounding.Weak : Type
+  | Grounding.Weak.mk : Term → Term → List Term → List Lit → List Agg → List Conditional → Weak
+  -- 14844501288869312687
+
+inductive Grounding.Task : Type
+  | Grounding.Task.mk : Program → List Weak → Grounding.Task
+  -- 14844501288869312687
+
+program Grounding.checkTask : Grounding.Task → Grounding.Task → Except String Unit
+  -- 1751621098095386908
+
+def Grounding.Model : Type :=
+  Value → Prop
+  -- 11826263545746625886
+
+inductive Grounding.GLit : Type
+  | Grounding.GLit.mk : Sign → Value → GLit
+  -- 14844501288869312687
+
+inductive Grounding.GRule : Type
+  | Grounding.GRule.mk : Value → Bool → List GLit → GRule
+  -- 14844501288869312687
+
+inductive Grounding.GAgg : Type
+  | Grounding.GAgg.mk : Sign → Fold → (Value → List GLit → Prop) → List (Rel × Value) → GAgg
+  -- 14844501288869312687
+
+inductive Grounding.Count : Type
+  | Grounding.Count.mk : List GLit → Option Value → Option Value → (Value → List GLit → Prop) → Count
+  -- 14844501288869312687
+
+inductive Grounding.AGround : Type
+  | Grounding.AGround.mk : (GRule → List GAgg → Prop) → (List GLit → List GAgg → Prop) → (Count → List GAgg → Prop) → AGround
+  -- 14844501288869312687
+
+inductive Grounding.Ground : Type
+  | Grounding.Ground.mk : (GRule → Prop) → (List GLit → Prop) → (Count → Prop) → Ground
+  -- 14844501288869312687
+
+def Grounding.Closed : Ground → Model → Model → Prop :=
+  fun G I S =>
+  ∀ (r : GRule),
+    Ground.rules G r →
+      (∀ (a : Value), { sign := Sign.pos, atom := a } ∈ GRule.body r → S a) →
+        (∀ (a : Value), { sign := Sign.neg, atom := a } ∈ GRule.body r → ¬I a) →
+          (∀ (a : Value), { sign := Sign.nneg, atom := a } ∈ GRule.body r → I a) →
+            (GRule.free r = true → I (GRule.head r)) → S (GRule.head r)
+  -- 15766251050055090500
+
+def Grounding.firstOf : Value → Option Value :=
+  fun x =>
+  match x with
+  | Value.fn name (v :: tail) => some v
+  | x => none
+  -- 467472063802509293
+
+def Grounding.Value.decEq : (a b : Value) → Decidable (a = b)
+  | ∀ (x : Value),
+  Value.decEq Value.inf x =
+    Value.casesOn x (fun h => ⋯ ▸ isTrue ⋯) (fun n h => ⋯ ▸ isFalse ⋯) (fun name h => ⋯ ▸ isFalse ⋯)
+      (fun text h => ⋯ ▸ isFalse ⋯) (fun name args h => ⋯ ▸ isFalse ⋯) (fun h => ⋯ ▸ isFalse Value.decEq._proof_9) ⋯
+  | ∀ (x : Value),
+  Value.decEq Value.sup x =
+    Value.casesOn x (fun h => ⋯ ▸ isFalse Value.decEq._proof_10) (fun n h => ⋯ ▸ isFalse ⋯)
+      (fun name h => ⋯ ▸ isFalse ⋯) (fun text h => ⋯ ▸ isFalse ⋯) (fun name args h => ⋯ ▸ isFalse ⋯)
+      (fun h => ⋯ ▸ isTrue ⋯) ⋯
+  | ∀ (n m : Int), Value.decEq (Value.num n) (Value.num m) = if h : n = m then isTrue ⋯ else isFalse ⋯
+  | ∀ (n : Int), Value.decEq (Value.num n) Value.inf = isFalse ⋯
+  | ∀ (n : Int), Value.decEq (Value.num n) Value.sup = isFalse ⋯
+  | ∀ (n : Int) (name : String), Value.decEq (Value.num n) (Value.sym name) = isFalse ⋯
+  | ∀ (n : Int) (text : String), Value.decEq (Value.num n) (Value.str text) = isFalse ⋯
+  | ∀ (n : Int) (name : String) (args : List Value), Value.decEq (Value.num n) (Value.fn name args) = isFalse ⋯
+  | ∀ (n m : String), Value.decEq (Value.sym n) (Value.sym m) = if h : n = m then isTrue ⋯ else isFalse ⋯
+  | ∀ (n : String), Value.decEq (Value.sym n) Value.inf = isFalse ⋯
+  | ∀ (n : String), Value.decEq (Value.sym n) Value.sup = isFalse ⋯
+  | ∀ (n : String) (n_1 : Int), Value.decEq (Value.sym n) (Value.num n_1) = isFalse ⋯
+  | ∀ (n text : String), Value.decEq (Value.sym n) (Value.str text) = isFalse ⋯
+  | ∀ (n name : String) (args : List Value), Value.decEq (Value.sym n) (Value.fn name args) = isFalse ⋯
+  | ∀ (n m : String), Value.decEq (Value.str n) (Value.str m) = if h : n = m then isTrue ⋯ else isFalse ⋯
+  | ∀ (n : String), Value.decEq (Value.str n) Value.inf = isFalse ⋯
+  | ∀ (n : String), Value.decEq (Value.str n) Value.sup = isFalse ⋯
+  | ∀ (n : String) (n_1 : Int), Value.decEq (Value.str n) (Value.num n_1) = isFalse ⋯
+  | ∀ (n name : String), Value.decEq (Value.str n) (Value.sym name) = isFalse ⋯
+  | ∀ (n name : String) (args : List Value), Value.decEq (Value.str n) (Value.fn name args) = isFalse ⋯
+  | ∀ (f : String) (as : List Value) (g : String) (bs : List Value),
+  Value.decEq (Value.fn f as) (Value.fn g bs) =
+    if h : f = g then
+      match Value.decEqs as bs with
+      | { decide := true, reflects_decide := h' } => isTrue ⋯
+      | { decide := false, reflects_decide := h' } => isFalse ⋯
+    else isFalse ⋯
+  | ∀ (f : String) (as : List Value), Value.decEq (Value.fn f as) Value.inf = isFalse ⋯
+  | ∀ (f : String) (as : List Value), Value.decEq (Value.fn f as) Value.sup = isFalse ⋯
+  | ∀ (f : String) (as : List Value) (n : Int), Value.decEq (Value.fn f as) (Value.num n) = isFalse ⋯
+  | ∀ (f : String) (as : List Value) (name : String), Value.decEq (Value.fn f as) (Value.sym name) = isFalse ⋯
+  | ∀ (f : String) (as : List Value) (text : String), Value.decEq (Value.fn f as) (Value.str text) = isFalse ⋯
+  -- 1683165041263385178
+
+def Grounding.instDecidableEqValue : DecidableEq Value :=
+  Value.decEq
+  -- 8366630771841291385
+
+def Grounding.signOf : String → Nat :=
+  fun s => if List.head? (String.toList s) = some '-' then 1 else 0
+  -- 105034765796579602
+
+def Grounding.Value.kind : Value → Nat :=
+  fun x =>
+  match x with
+  | Value.inf => 0
+  | Value.num n => 1
+  | Value.sym name => 2
+  | Value.str text => 3
+  | Value.fn name args => 4
+  | Value.sup => 5
+  -- 12973211694422515794
+
+def Grounding.Value.cmp : Value → Value → Ordering
+  | ∀ (a b : Int), Value.cmp (Value.num a) (Value.num b) = compare a b
+  | ∀ (a b : String), Value.cmp (Value.sym a) (Value.sym b) = Ordering.then (compare (signOf a) (signOf b)) (compare a b)
+  | ∀ (a b : String), Value.cmp (Value.str a) (Value.str b) = compare a b
+  | ∀ (f : String) (as : List Value) (g : String) (bs : List Value),
+  Value.cmp (Value.fn f as) (Value.fn g bs) =
+    Ordering.then (compare (signOf f) (signOf g))
+      (Ordering.then (compare (List.length as) (List.length bs)) (Ordering.then (compare f g) (Value.cmpAll as bs)))
+  | ∀ (x x_1 : Value),
+  (∀ (a b : Int), x = Value.num a → x_1 = Value.num b → False) →
+    (∀ (a b : String), x = Value.sym a → x_1 = Value.sym b → False) →
+      (∀ (a b : String), x = Value.str a → x_1 = Value.str b → False) →
+        (∀ (f : String) (as : List Value) (g : String) (bs : List Value),
+            x = Value.fn f as → x_1 = Value.fn g bs → False) →
+          Value.cmp x x_1 = compare (Value.kind x) (Value.kind x_1)
+  -- 8739878868090604373
+
+def Grounding.Rel.holds : Rel → Value → Value → Bool :=
+  fun x x_1 x_2 =>
+  match x, x_1, x_2 with
+  | Rel.eq, a, b => decide (a = b)
+  | Rel.ne, a, b => decide (a ≠ b)
+  | Rel.lt, a, b => decide (Value.cmp a b = Ordering.lt)
+  | Rel.le, a, b => decide (Value.cmp a b ≠ Ordering.gt)
+  | Rel.gt, a, b => decide (Value.cmp a b = Ordering.gt)
+  | Rel.ge, a, b => decide (Value.cmp a b ≠ Ordering.lt)
+  -- 11763573269933177001
+
+def Grounding.Extreme : Rel → Value → (Value → Prop) → Value → Prop :=
+  fun rel empty T v =>
+  (v = empty ∨ ∃ t, T t ∧ firstOf t = some v) ∧ ∀ (t w : Value), T t → firstOf t = some w → Rel.holds rel w v = true
+  -- 1306136532224657855
+
+def Grounding.Total : (Value → Int) → (Value → Prop) → Int → Prop :=
+  fun weight T n => ∃ all, List.Nodup all ∧ (∀ (t : Value), t ∈ all ↔ T t) ∧ n = List.sum (List.map weight all)
+  -- 7719740391084368440
+
+def Grounding.Fold.weight : Fold → Value → Int :=
+  fun x x_1 =>
+  match x, x_1 with
+  | Fold.count, x => 1
+  | Fold.sum, Value.fn name (Value.num n :: tail) => n
+  | Fold.sumPlus, Value.fn name (Value.num n :: tail) => max n 0
+  | x, x_2 => 0
+  -- 9047973217767782220
+
+def Grounding.Fold.Gives : Fold → (Value → Prop) → Value → Prop :=
+  fun fold T v =>
+  match fold with
+  | Fold.min => Extreme Rel.ge Value.sup T v
+  | Fold.max => Extreme Rel.le Value.inf T v
+  | Fold.all =>
+    v = Value.num 1 ∧ ∀ (vs : List Value), T (Value.fn "" (Value.num 1 :: vs)) → T (Value.fn "" (Value.num 0 :: vs))
+  | fold => ∃ n, v = Value.num n ∧ Total (Fold.weight fold) T n
+  -- 6576402608276352877
+
+def Grounding.GLit.holds : Model → GLit → Prop :=
+  fun I x =>
+  match x with
+  | { sign := Sign.pos, atom := a } => I a
+  | { sign := Sign.neg, atom := a } => ¬I a
+  | { sign := Sign.nneg, atom := a } => I a
+  -- 6758320632683509103
+
+def Grounding.GLit.holdsAt : Model → Model → GLit → Prop :=
+  fun S I l =>
+  match l with
+  | { sign := Sign.pos, atom := a } => S a
+  | l => GLit.holds I l
+  -- 10782599995256441497
+
+def Grounding.GAgg.met : GAgg → Model → Model → Prop :=
+  fun x S I =>
+  ∃ v,
+    Fold.Gives (GAgg.fold x) (fun t => ∃ cond, GAgg.elements x t cond ∧ ∀ (l : GLit), l ∈ cond → GLit.holdsAt S I l) v ∧
+      ∀ (g : Rel × Value), g ∈ GAgg.guards x → Rel.holds (Prod.fst g) v (Prod.snd g) = true
+  -- 4854356573920042731
+
+def Grounding.GAgg.holds : Model → Model → GAgg → Prop :=
+  fun S I x =>
+  match GAgg.sign x with
+  | Sign.pos => GAgg.met x S I ∧ GAgg.met x I I
+  | Sign.neg => ¬GAgg.met x I I
+  | Sign.nneg => GAgg.met x I I
+  -- 9749754491349141250
+
+def Grounding.AGround.read : AGround → Model → Model → Ground :=
+  fun G S I =>
+  { rules := fun r => ∃ xs, AGround.rules G r xs ∧ ∀ (x : GAgg), x ∈ xs → GAgg.holds S I x,
+    forbidden := fun b => ∃ xs, AGround.forbidden G b xs ∧ ∀ (x : GAgg), x ∈ xs → GAgg.holds S I x,
+    counts := fun c => ∃ xs, AGround.counts G c xs ∧ ∀ (x : GAgg), x ∈ xs → GAgg.holds S I x }
+  -- 16308061612966346377
+
+def Grounding.Holds : Model → List GLit → Prop :=
+  fun I body => ∀ (l : GLit), l ∈ body → GLit.holds I l
+  -- 4475423591713692347
+
+def Grounding.AtLeast : (Value → Prop) → Nat → Prop :=
+  fun S n => ∃ all, List.Nodup all ∧ (∀ (a : Value), a ∈ all → S a) ∧ List.length all = n
+  -- 10521241278639736615
+
+def Grounding.Count.chosen : Count → Model → Value → Prop :=
+  fun c I a => I a ∧ ∃ cond, Count.elements c a cond ∧ Holds I cond
+  -- 16560424935574076695
+
+def Grounding.Count.within : Count → Model → Prop :=
+  fun c I =>
+  (∀ (v : Value),
+      Count.lower c = some v → ∃ n, AtLeast (Count.chosen c I) n ∧ Rel.holds Rel.le v (Value.num ↑n) = true) ∧
+    ∀ (v : Value),
+      Count.upper c = some v → ∀ (n : Nat), AtLeast (Count.chosen c I) n → Rel.holds Rel.le (Value.num ↑n) v = true
+  -- 14326080210780952258
+
+inductive Grounding.AGround.Stable : AGround → Model → Prop
+  | Grounding.AGround.Stable.mk : ∀ {G : AGround} {I : Model},
+  Closed (AGround.read G I I) I I →
+    (∀ (S : Model), (∀ (a : Value), S a → I a) → Closed (AGround.read G S I) I S → ∀ (a : Value), I a → S a) →
+      (∀ (body : List GLit), Ground.forbidden (AGround.read G I I) body → ¬Holds I body) →
+        (∀ (c : Count), Ground.counts (AGround.read G I I) c → Holds I (Count.body c) → Count.within c I) →
+          AGround.Stable G I
+  -- 17106606268683980940
+
+def Grounding.powInt : Int → Int → Option Int :=
+  fun a b =>
+  if 0 ≤ b then some (a ^ Int.toNat b)
+  else if a = 0 then none else if a = 1 then some 1 else if a = -1 then some (if b % 2 = 0 then 1 else -1) else some 0
+  -- 11092729689741309862
+
+def Grounding.andInt : Int → Int → Int :=
+  fun x x_1 =>
+  match x, x_1 with
+  | Int.ofNat a, Int.ofNat b => ↑(a &&& b)
+  | Int.ofNat a, Int.negSucc b => ↑(a ^^^ a &&& b)
+  | Int.negSucc a, Int.ofNat b => ↑(b ^^^ b &&& a)
+  | Int.negSucc a, Int.negSucc b => Int.negSucc (a ||| b)
+  -- 15075244363200710478
+
+def Grounding.complInt : Int → Int :=
+  fun a => -a - 1
+  -- 7113445035895682279
+
+def Grounding.orInt : Int → Int → Int :=
+  fun a b => complInt (andInt (complInt a) (complInt b))
+  -- 16498576944648425528
+
+def Grounding.xorInt : Int → Int → Int :=
+  fun x x_1 =>
+  match x, x_1 with
+  | Int.ofNat a, Int.ofNat b => ↑(a ^^^ b)
+  | Int.ofNat a, Int.negSucc b => Int.negSucc (a ^^^ b)
+  | Int.negSucc a, Int.ofNat b => Int.negSucc (a ^^^ b)
+  | Int.negSucc a, Int.negSucc b => ↑(a ^^^ b)
+  -- 10862658795924840019
+
+def Grounding.Op.int : Op → Int → Int → Option Int :=
+  fun x x_1 x_2 =>
+  match x, x_1, x_2 with
+  | Op.add, a, b => some (a + b)
+  | Op.sub, a, b => some (a - b)
+  | Op.mul, a, b => some (a * b)
+  | Op.div, a, b => if b = 0 then none else some (Int.tdiv a b)
+  | Op.mod, a, b => if b = 0 then none else some (Int.tmod a b)
+  | Op.pow, a, b => powInt a b
+  | Op.and, a, b => some (andInt a b)
+  | Op.or, a, b => some (orInt a b)
+  | Op.xor, a, b => some (xorInt a b)
+  -- 10004579744820077191
+
+def Grounding.Op.apply : Op → Value → Value → Option Value :=
+  fun op x x_1 =>
+  match x, x_1 with
+  | Value.num a, Value.num b => Option.map Value.num (Op.int op a b)
+  | x, x_2 => none
+  -- 13612143096820471767
+
+def Grounding.flipName : String → String :=
+  fun s =>
+  if List.length (List.takeWhile (fun x => decide (x = '-')) (String.toList s)) % 2 = 1 then
+    String.ofList (List.drop 1 (String.toList s))
+  else String.ofList ('-' :: String.toList s)
+  -- 11860902346258270169
+
+def Grounding.Value.negate : Value → Option Value :=
+  fun x =>
+  match x with
+  | Value.num n => some (Value.num (-n))
+  | Value.sym s => some (Value.sym (flipName s))
+  | Value.fn f vs => some (Value.fn (flipName f) vs)
+  | x => none
+  -- 10623527804946907326
+
+def Grounding.Value.mapNum : (Int → Int) → Value → Option Value :=
+  fun f x =>
+  match x with
+  | Value.num a => some (Value.num (f a))
+  | x => none
+  -- 6354705373003235829
+
+def Grounding.interval : Value → Value → List Value :=
+  fun x x_1 =>
+  match x, x_1 with
+  | Value.num a, Value.num b => List.map (fun i => Value.num (a + ↑i)) (List.range (Int.toNat (b + 1 - a)))
+  | x, x_2 => []
+  -- 15772940807940524100
+
+def Grounding.Term.vals : (String → Value) → Term → List Value
+  | ∀ (σ : String → Value) (v : Value), Term.vals σ (Term.val v) = [v]
+  | ∀ (σ : String → Value) (x_1 : String), Term.vals σ (Term.var x_1) = [σ x_1]
+  | ∀ (σ : String → Value) (f : String) (ts : List Term),
+  Term.vals σ (Term.fn f ts) = List.map (Value.fn f) (Term.valsAll σ ts)
+  | ∀ (σ : String → Value) (op : Op) (a b : Term),
+  Term.vals σ (Term.bin op a b) =
+    List.flatMap (fun x => List.filterMap (fun y => Op.apply op x y) (Term.vals σ b)) (Term.vals σ a)
+  | ∀ (σ : String → Value) (a : Term), Term.vals σ (Term.neg a) = List.filterMap Value.negate (Term.vals σ a)
+  | ∀ (σ : String → Value) (a : Term), Term.vals σ (Term.compl a) = List.filterMap (Value.mapNum complInt) (Term.vals σ a)
+  | ∀ (σ : String → Value) (a : Term),
+  Term.vals σ (Term.abs a) = List.filterMap (Value.mapNum fun n => ↑(Int.natAbs n)) (Term.vals σ a)
+  | ∀ (σ : String → Value) (a b : Term),
+  Term.vals σ (Term.range a b) =
+    List.flatMap (fun x => List.flatMap (fun y => interval x y) (Term.vals σ b)) (Term.vals σ a)
+  | ∀ (σ : String → Value) (ts : List Term), Term.vals σ (Term.pool ts) = Term.valsAny σ ts
+  -- 8416001950111284087
+
+def Grounding.Lit.instances : (String → Value) → Lit → List (List GLit) :=
+  fun σ x =>
+  match x with
+  | Lit.atom s t => List.map (fun a => [{ sign := s, atom := a }]) (Term.vals σ t)
+  | Lit.cmp a rel b =>
+    if (List.any (Term.vals σ a) fun x => List.any (Term.vals σ b) fun y => Rel.holds rel x y) = true then [[]] else []
+  -- 7778829871671556102
+
+def Grounding.instances : (String → Value) → List Lit → List (List GLit)
+  | ∀ (σ : String → Value), instances σ [] = [[]]
+  | ∀ (σ : String → Value) (l : Lit) (ls : List Lit),
+  instances σ (l :: ls) = List.flatMap (fun x => List.map (fun x_1 => x ++ x_1) (instances σ ls)) (Lit.instances σ l)
+  -- 15230995898331593665
+
+def Grounding.guardVals : (String → Value) → List (Rel × Term) → List (List (Rel × Value))
+  | ∀ (σ : String → Value), guardVals σ [] = [[]]
+  | ∀ (σ : String → Value) (rel : Rel) (t : Term) (gs : List (Rel × Term)),
+  guardVals σ ((rel, t) :: gs) =
+    List.flatMap (fun v => List.map (fun x => (rel, v) :: x) (guardVals σ gs)) (Term.vals σ t)
+  -- 11837525994215846150
+
+def Grounding.Agree : List String → (String → Value) → (String → Value) → Prop :=
+  fun xs σ τ => ∀ (x : String), x ∈ xs → σ x = τ x
+  -- 6855651563817795198
+
+def Grounding.Term.vars : Term → List String
+  | ∀ (a : Value), Term.vars (Term.val a) = []
+  | ∀ (a : String), Term.vars (Term.var a) = [a]
+  | ∀ (a : String) (a_1 : List Term), Term.vars (Term.fn a a_1) = Term.varsAll a_1
+  | ∀ (a : Op) (a_1 a_2 : Term), Term.vars (Term.bin a a_1 a_2) = Term.vars a_1 ++ Term.vars a_2
+  | ∀ (a : Term), Term.vars (Term.neg a) = Term.vars a
+  | ∀ (a : Term), Term.vars (Term.compl a) = Term.vars a
+  | ∀ (a : Term), Term.vars (Term.abs a) = Term.vars a
+  | ∀ (a a_1 : Term), Term.vars (Term.range a a_1) = Term.vars a ++ Term.vars a_1
+  | ∀ (a : List Term), Term.vars (Term.pool a) = Term.varsAll a
+  -- 9592719481375117737
+
+def Grounding.Lit.vars : Lit → List String :=
+  fun x =>
+  match x with
+  | Lit.atom sign t => Term.vars t
+  | Lit.cmp a rel b => Term.vars a ++ Term.vars b
+  -- 5041926949740320121
+
+def Grounding.varsOf : List Lit → List String :=
+  fun body => List.flatMap Lit.vars body
+  -- 2823310899511410449
+
+def Grounding.guardVars : List (Rel × Term) → List String :=
+  fun gs => List.flatMap (fun x => Term.vars (Prod.snd x)) gs
+  -- 17259284360537997358
+
+def Grounding.boundVars : Option Term → List String :=
+  fun x =>
+  match x with
+  | none => []
+  | some t => Term.vars t
+  -- 10229551226734585979
+
+def Grounding.Rule.globals : Rule → List String :=
+  fun r =>
+  have body := varsOf (Rule.body r) ++ List.flatMap (fun a => guardVars (Agg.guards a)) (Rule.aggs r);
+  match Rule.head r with
+  | Head.choice lower elements upper => body ++ boundVars lower ++ boundVars upper
+  | x => body
+  -- 371235834297273901
+
+def Grounding.ElementOf : Rule → (String → Value) → Element → Value → List GLit → Prop :=
+  fun r σ e a cond =>
+  ∃ τ, Agree (Rule.globals r) σ τ ∧ a ∈ Term.vals τ (Element.atom e) ∧ cond ∈ instances τ (Element.cond e)
+  -- 11531862421724821302
+
+def Grounding.AggOf : Rule → (String → Value) → Agg → GAgg → Prop :=
+  fun r σ a x =>
+  GAgg.sign x = Agg.sign a ∧
+    GAgg.fold x = Agg.fold a ∧
+      GAgg.guards x ∈ guardVals σ (Agg.guards a) ∧
+        GAgg.elements x = fun t cond => ∃ e, e ∈ Agg.elements a ∧ ElementOf r σ e t cond
+  -- 16967830121124420488
+
+def Grounding.AggsOf : Rule → (String → Value) → List Agg → List GAgg → Prop
+  | ∀ (r : Rule) (σ : String → Value), AggsOf r σ [] [] = True
+  | ∀ (r : Rule) (σ : String → Value) (a : Agg) (as : List Agg) (x_2 : GAgg) (xs : List GAgg),
+  AggsOf r σ (a :: as) (x_2 :: xs) = (AggOf r σ a x_2 ∧ AggsOf r σ as xs)
+  | ∀ (r : Rule) (σ : String → Value) (x : List Agg) (x_1 : List GAgg),
+  (x = [] → x_1 = [] → False) →
+    (∀ (a : Agg) (as : List Agg) (x_2 : GAgg) (xs : List GAgg), x = a :: as → x_1 = x_2 :: xs → False) →
+      AggsOf r σ x x_1 = False
+  -- 15831080356924519698
+
+def Grounding.Conditional.agg : Conditional → Agg :=
+  fun c =>
+  have vars := List.map Term.var (varsOf (Conditional.cond c) ++ Lit.vars (Conditional.lit c));
+  { sign := Sign.pos, fold := Fold.all,
+    elements :=
+      [{ atom := Term.fn "" (Term.val (Value.num 1) :: vars), cond := Conditional.cond c },
+        { atom := Term.fn "" (Term.val (Value.num 0) :: vars), cond := Conditional.cond c ++ [Conditional.lit c] }],
+    guards := [] }
+  -- 14707307135660745982
+
+def Grounding.Rule.parts : Rule → List Agg :=
+  fun r => Rule.aggs r ++ List.map Conditional.agg (Rule.conds r)
+  -- 15322157018555647872
+
+def Grounding.boundVals : (String → Value) → Option Term → List (Option Value) :=
+  fun σ x =>
+  match x with
+  | none => [none]
+  | some t => List.map some (Term.vals σ t)
+  -- 15191735643591717348
+
+def Grounding.headsOf : Rule → (String → Value) → List Element → Value → List GLit → Prop :=
+  fun r σ es a cond => ∃ e, e ∈ es ∧ ElementOf r σ e a cond
+  -- 607537195228834235
+
+def Grounding.GLit.inAnswer : GLit → GLit :=
+  fun x =>
+  match x with
+  | { sign := Sign.pos, atom := a } => { sign := Sign.nneg, atom := a }
+  | l => l
+  -- 15875496696113324130
+
+def Grounding.othersGive : (Value → List GLit → Prop) → Value → GAgg :=
+  fun heads a =>
+  { sign := Sign.pos, fold := Fold.min,
+    elements := fun t c =>
+      t = Value.fn "" [Value.num 0] ∧ c = [{ sign := Sign.pos, atom := a }] ∨
+        t = Value.fn "" [Value.num 1] ∧
+          ∃ b cond, heads b cond ∧ b ≠ a ∧ c = { sign := Sign.pos, atom := b } :: List.map GLit.inAnswer cond,
+    guards := [(Rel.ne, Value.num 1)] }
+  -- 8188940695809388145
+
+inductive Grounding.RuleOf : Program → GRule → List GAgg → Prop
+  | Grounding.RuleOf.atom : ∀ {P : Program} {r : Rule} {h : Term} {σ : String → Value} {a : Value} {body : List GLit} {xs : List GAgg},
+  r ∈ P →
+    Rule.head r = Head.atom h →
+      a ∈ Term.vals σ h →
+        body ∈ instances σ (Rule.body r) →
+          AggsOf r σ (Rule.parts r) xs → RuleOf P { head := a, free := false, body := body } xs
+  | Grounding.RuleOf.choice : ∀ {P : Program} {r : Rule} {lower : Option Term} {es : List Element} {upper : Option Term} {e : Element}
+  {σ : String → Value} {lo hi : Option Value} {a : Value} {body cond : List GLit} {xs : List GAgg},
+  r ∈ P →
+    Rule.head r = Head.choice lower es upper →
+      e ∈ es →
+        lo ∈ boundVals σ lower →
+          hi ∈ boundVals σ upper →
+            body ∈ instances σ (Rule.body r) →
+              AggsOf r σ (Rule.parts r) xs →
+                ElementOf r σ e a cond → RuleOf P { head := a, free := true, body := body ++ cond } xs
+  | Grounding.RuleOf.either : ∀ {P : Program} {r : Rule} {es : List Element} {σ : String → Value} {a : Value} {body cond : List GLit}
+  {xs : List GAgg},
+  r ∈ P →
+    Rule.head r = Head.either es →
+      body ∈ instances σ (Rule.body r) →
+        AggsOf r σ (Rule.parts r) xs →
+          headsOf r σ es a cond →
+            RuleOf P { head := a, free := false, body := body ++ List.map GLit.inAnswer cond }
+              (othersGive (headsOf r σ es) a :: xs)
+  -- 12590935326108307320
+
+def Grounding.noHead : (Value → List GLit → Prop) → GAgg :=
+  fun heads =>
+  { sign := Sign.neg, fold := Fold.min, elements := fun t c => t = Value.fn "" [Value.num 1] ∧ ∃ a, heads a c,
+    guards := [(Rel.eq, Value.num 1)] }
+  -- 13531885283742646602
+
+inductive Grounding.ForbiddenBy : Program → List GLit → List GAgg → Prop
+  | Grounding.ForbiddenBy.constraint : ∀ {P : Program} {r : Rule} {σ : String → Value} {body : List GLit} {xs : List GAgg},
+  r ∈ P →
+    Rule.head r = Head.constraint →
+      body ∈ instances σ (Rule.body r) → AggsOf r σ (Rule.parts r) xs → ForbiddenBy P body xs
+  | Grounding.ForbiddenBy.either : ∀ {P : Program} {r : Rule} {es : List Element} {σ : String → Value} {body : List GLit} {xs : List GAgg},
+  r ∈ P →
+    Rule.head r = Head.either es →
+      body ∈ instances σ (Rule.body r) →
+        AggsOf r σ (Rule.parts r) xs → ForbiddenBy P body (noHead (headsOf r σ es) :: xs)
+  -- 196571155826429021
+
+inductive Grounding.CountOf : Program → Count → List GAgg → Prop
+  | Grounding.CountOf.choice : ∀ {P : Program} {r : Rule} {lower : Option Term} {es : List Element} {upper : Option Term} {σ : String → Value}
+  {lo hi : Option Value} {body : List GLit} {xs : List GAgg},
+  r ∈ P →
+    Rule.head r = Head.choice lower es upper →
+      lo ∈ boundVals σ lower →
+        hi ∈ boundVals σ upper →
+          body ∈ instances σ (Rule.body r) →
+            AggsOf r σ (Rule.parts r) xs →
+              CountOf P
+                { body := body, lower := lo, upper := hi,
+                  elements := fun a cond => ∃ e, e ∈ es ∧ ElementOf r σ e a cond }
+                xs
+  -- 8909722702734393563
+
+def Grounding.Program.ground : Program → AGround :=
+  fun P => { rules := RuleOf P, forbidden := ForbiddenBy P, counts := CountOf P }
+  -- 3477536581646322336
+
+def Grounding.Program.Stable : Program → Model → Prop :=
+  fun P I => AGround.Stable (Program.ground P) I
+  -- 8037144389735460190
+
+def Grounding.Term.valsAll : (String → Value) → List Term → List (List Value)
+  | ∀ (σ : String → Value), Term.valsAll σ [] = [[]]
+  | ∀ (σ : String → Value) (t : Term) (ts : List Term),
+  Term.valsAll σ (t :: ts) = List.flatMap (fun v => List.map (fun x => v :: x) (Term.valsAll σ ts)) (Term.vals σ t)
+  -- 14321249942679605953
+
+def Grounding.Weak.constraint : Weak → Rule :=
+  fun w => { head := Head.constraint, body := Weak.body w, aggs := Weak.aggs w, conds := Weak.conds w }
+  -- 5120059587130254417
+
+inductive Grounding.Task.Pays : Grounding.Task → Model → Int → Int → List Value → Prop
+  | Grounding.Task.Pays.weak : ∀ {T : Grounding.Task} {I : Model} {w : Weak} {σ : String → Value} {n p : Int} {ts : List Value} {body : List GLit}
+  {xs : List GAgg},
+  w ∈ Task.weak T →
+    Value.num n ∈ Term.vals σ (Weak.weight w) →
+      Value.num p ∈ Term.vals σ (Weak.priority w) →
+        ts ∈ Term.valsAll σ (Weak.tuple w) →
+          body ∈ instances σ (Weak.body w) →
+            AggsOf (Weak.constraint w) σ (Rule.parts (Weak.constraint w)) xs →
+              Holds I body → (∀ (x : GAgg), x ∈ xs → GAgg.holds I I x) → Task.Pays T I n p ts
+  -- 16991541804754815269
+
+def Grounding.Task.Cost : Grounding.Task → Model → Int → Int → Prop :=
+  fun T I p c =>
+  ∃ all,
+    List.Nodup all ∧
+      (∀ (x : Int × List Value), x ∈ all ↔ Task.Pays T I (Prod.fst x) p (Prod.snd x)) ∧
+        c = List.sum (List.map (fun x => Prod.fst x) all)
+  -- 1944743759275823285
+
+def Grounding.Task.Better : Grounding.Task → Model → Model → Prop :=
+  fun T I J =>
+  ∃ p,
+    (∃ a b, Task.Cost T I p a ∧ Task.Cost T J p b ∧ a < b) ∧
+      ∀ (q : Int), p < q → ∃ c, Task.Cost T I q c ∧ Task.Cost T J q c
+  -- 14491505176568044683
+
+inductive Grounding.Task.Optimal : Grounding.Task → Model → Prop
+  | Grounding.Task.Optimal.mk : ∀ {T : Grounding.Task} {I : Model},
+  Program.Stable (Task.rules T) I →
+    (∀ (J : Model), Program.Stable (Task.rules T) J → ¬Task.Better T J I) → Task.Optimal T I
+  -- 5104892881172458991
+
+inductive Grounding.Cert.Goal : Type
+  | Grounding.Cert.Goal.all : Cert.Goal
+  | Grounding.Cert.Goal.optimum : Cert.Goal
+  | Grounding.Cert.Goal.optima : Cert.Goal
+  | Grounding.Cert.Goal.some : Cert.Goal
+  -- 14844501288869312687
+
+inductive Grounding.Cert.Sum : Type
+  | Grounding.Cert.Sum.mk : Fold → List (Value × List GLit) → Array Value → Cert.Sum
+  -- 14844501288869312687
+
+inductive Grounding.Cert.Thing : Type
+  | Grounding.Cert.Thing.atom : Value → Cert.Thing
+  | Grounding.Cert.Thing.item : Nat → Nat → Cert.Thing
+  | Grounding.Cert.Thing.total : Nat → Nat → Int → Cert.Thing
+  -- 14844501288869312687
+
+def Grounding.Cert.Claim : Type :=
+  Cert.Thing × Bool
+  -- 650083849813871660
+
+inductive Grounding.Cert.Meaning : Type
+  | Grounding.Cert.Meaning.one : Cert.Thing → Cert.Meaning
+  | Grounding.Cert.Meaning.all : List Cert.Claim → Cert.Meaning
+  | Grounding.Cert.Meaning.never : Cert.Meaning
+  | Grounding.Cert.Meaning.count : Nat → Nat → Nat → Cert.Meaning
+  -- 14844501288869312687
+
+inductive Grounding.Cert.Key : Type
+  | Grounding.Cert.Key.mk : Array Cert.Sum → Array (Array Value) → Array Cert.Meaning → Cert.Key
+  -- 14844501288869312687
+
+def Grounding.Cert.CLit : Type :=
+  Nat × Bool
+  -- 16794393007668019606
+
+inductive Grounding.Cert.Tallies : Type
+  | Grounding.Cert.Tallies.mk : Array (List Cert.CLit) → Array (Nat × Nat) → Cert.Tallies
+  -- 14844501288869312687
+
+inductive Grounding.Cert.Split : Type
+  | Grounding.Cert.Split.mk : Nat → Nat → Int → List Nat → Cert.Split
+  -- 14844501288869312687
+
+inductive Grounding.Cert.Reason : Type
+  | Grounding.Cert.Reason.meaning : Cert.Reason
+  | Grounding.Cert.Reason.rule : Cert.Reason
+  | Grounding.Cert.Reason.constraint : Cert.Reason
+  | Grounding.Cert.Reason.bounds : Cert.Reason
+  | Grounding.Cert.Reason.count : Cert.Reason
+  | Grounding.Cert.Reason.item : Nat → Nat → Cert.Reason
+  | Grounding.Cert.Reason.next : Nat → Nat → Cert.Reason
+  | Grounding.Cert.Reason.total : Cert.Reason
+  | Grounding.Cert.Reason.loop : List Cert.Thing → Cert.Reason
+  | Grounding.Cert.Reason.answer : Nat → Cert.Reason
+  | Grounding.Cert.Reason.cost : Nat → Cert.Reason
+  | Grounding.Cert.Reason.tally : Cert.Reason
+  -- 14844501288869312687
+
+inductive Grounding.Cert.Certificate : Type
+  | Grounding.Cert.Certificate.mk : Cert.Goal →
+  List (List Value) →
+    Cert.Key →
+      Cert.Tallies →
+        Array (List Cert.Split) →
+          List (Cert.Reason × List Cert.CLit) → Array Std.Tactic.BVDecide.LRAT.IntAction → Cert.Certificate
+  -- 14844501288869312687
+
+program Grounding.Cert.checkAnswers : Grounding.Task → Grounding.Task → Cert.Certificate → Except String Unit
+  -- 10759308046140037765
+
+def Grounding.Pred : Type :=
+  String × Nat
+  -- 257069206029009394
+
+def Grounding.predOf : Value → Pred :=
+  fun x =>
+  match x with
+  | Value.sym p => (p, 0)
+  | Value.fn p args => (p, List.length args)
+  | x => ("", 0)
+  -- 8401021605712173098
+
+def Grounding.costName : String :=
+  "#cost"
+  -- 11719804942122114411
+
+def Grounding.Value.isCost : Value → Bool :=
+  fun a => Prod.fst (predOf a) == costName
+  -- 8587266044787968668
+
+def Grounding.Cert.plainAtoms : List Value → List Value :=
+  fun A => List.filter (fun a => !Value.isCost a) A
+  -- 7523852601828350859
+
+def Grounding.costParts : Value → Option (Int × Int × List Value) :=
+  fun x =>
+  match x with
+  | Value.fn f (Value.num n :: Value.num p :: ts) => if f = costName then some (n, p, ts) else none
+  | x => none
+  -- 2936147520921037433
+
+def Grounding.itemsAt : Int → List Value → List (Value × Int) :=
+  fun p L =>
+  List.filterMap
+    (fun a =>
+      match costParts a with
+      | some (n, q, snd) => if q = p then some (a, n) else none
+      | none => none)
+    L
+  -- 10997914687154601421
+
+Grounding.instHashableValue.hash : Value → UInt64
+  -- 5378898126904729503
+
+def Grounding.instHashableValue : Hashable Value :=
+  { hash := instHashableValue.hash }
+  -- 17075193544891617636
+
+def Grounding.Cert.costAt : List Value → Int → Int :=
+  fun A p => List.sum (List.map (fun x => Prod.snd x) (itemsAt p (Std.HashSet.toList (Std.HashSet.ofList A))))
+  -- 8057672619930787114
+
+def Grounding.Cert.Is : Model → List Value → Prop :=
+  fun I A => ∀ (a : Value), I a ↔ a ∈ A
+  -- 2813105169756913541
+
+def Grounding.Cert.Goal.isBest : Cert.Goal → Bool :=
+  fun x =>
+  match x with
+  | Cert.Goal.optimum => true
+  | Cert.Goal.optima => true
+  | Cert.Goal.all => false
+  | Cert.Goal.some => false
+  -- 13225992484124138620
+
+inductive Grounding.Cert.Shown : Grounding.Task → Cert.Certificate → Prop
+  | Grounding.Cert.Shown.mk : ∀ {P : Grounding.Task} {c : Cert.Certificate},
+  (∀ (I : Model), Program.Stable (Task.rules P) I → ∀ (p : Int), ∃ n, Task.Cost P I p n) →
+    (∀ (A : List Value),
+        A ∈ Cert.Certificate.answers c →
+          ∀ (p : Int), Task.Cost P (fun x => x ∈ Cert.plainAtoms A) p (Cert.costAt A p)) →
+      (∀ (A : List Value),
+          A ∈ Cert.Certificate.answers c → Program.Stable (Task.rules P) fun x => x ∈ Cert.plainAtoms A) →
+        List.Pairwise (fun A B => ¬∀ (a : Value), a ∈ Cert.plainAtoms A ↔ a ∈ Cert.plainAtoms B)
+            (Cert.Certificate.answers c) →
+          (Cert.Certificate.goal c = Cert.Goal.all →
+              ∀ (I : Model),
+                Program.Stable (Task.rules P) I → ∃ A, A ∈ Cert.Certificate.answers c ∧ Cert.Is I (Cert.plainAtoms A)) →
+            (Cert.Goal.isBest (Cert.Certificate.goal c) = true →
+                Cert.Certificate.answers c ≠ [] ∧
+                  ∀ (A : List Value), A ∈ Cert.Certificate.answers c → Task.Optimal P fun x => x ∈ Cert.plainAtoms A) →
+              (Cert.Certificate.goal c = Cert.Goal.some → Cert.Certificate.answers c ≠ []) →
+                (Cert.Certificate.goal c = Cert.Goal.optima →
+                    ∀ (I : Model),
+                      Task.Optimal P I → ∃ A, A ∈ Cert.Certificate.answers c ∧ Cert.Is I (Cert.plainAtoms A)) →
+                  Cert.Shown P c
+  -- 3428331734111899052
+
+program Grounding.Parse.task : String → Except String Grounding.Task
+  -- 3976929388299582496
+
+inductive Grounding.Directive : Type
+  | Grounding.Directive.inf : Directive
+  | Grounding.Directive.sup : Directive
+  | Grounding.Directive.true : Directive
+  | Grounding.Directive.false : Directive
+  | Grounding.Directive.count : Directive
+  | Grounding.Directive.sum : Directive
+  | Grounding.Directive.sumPlus : Directive
+  | Grounding.Directive.min : Directive
+  | Grounding.Directive.max : Directive
+  | Grounding.Directive.minimize : Directive
+  | Grounding.Directive.maximize : Directive
+  | Grounding.Directive.const : Directive
+  | Grounding.Directive.show : Directive
+  | Grounding.Directive.delayed : Directive
+  | Grounding.Directive.other : String → Directive
+  -- 14844501288869312687
+
+inductive Grounding.Mark : Type
+  | Grounding.Mark.implied : Mark
+  | Grounding.Mark.weak : Mark
+  | Grounding.Mark.iff : Mark
+  | Grounding.Mark.eq : Mark
+  | Grounding.Mark.ne : Mark
+  | Grounding.Mark.lt : Mark
+  | Grounding.Mark.le : Mark
+  | Grounding.Mark.gt : Mark
+  | Grounding.Mark.ge : Mark
+  | Grounding.Mark.xor : Mark
+  | Grounding.Mark.or : Mark
+  | Grounding.Mark.and : Mark
+  | Grounding.Mark.plus : Mark
+  | Grounding.Mark.minus : Mark
+  | Grounding.Mark.times : Mark
+  | Grounding.Mark.slash : Mark
+  | Grounding.Mark.backslash : Mark
+  | Grounding.Mark.power : Mark
+  | Grounding.Mark.compl : Mark
+  | Grounding.Mark.bar : Mark
+  | Grounding.Mark.dots : Mark
+  | Grounding.Mark.lpar : Mark
+  | Grounding.Mark.rpar : Mark
+  | Grounding.Mark.lbrace : Mark
+  | Grounding.Mark.rbrace : Mark
+  | Grounding.Mark.lbracket : Mark
+  | Grounding.Mark.rbracket : Mark
+  | Grounding.Mark.comma : Mark
+  | Grounding.Mark.semicolon : Mark
+  | Grounding.Mark.colon : Mark
+  | Grounding.Mark.dot : Mark
+  | Grounding.Mark.at : Mark
+  -- 14844501288869312687
+
+inductive Grounding.Token : Type
+  | Grounding.Token.num : Nat → Token
+  | Grounding.Token.name : String → Token
+  | Grounding.Token.var : String → Token
+  | Grounding.Token.str : String → Token
+  | Grounding.Token.not : Token
+  | Grounding.Token.directive : Directive → Token
+  | Grounding.Token.mark : Mark → Token
+  -- 14844501288869312687
+
+def Grounding.digitChar : Nat → Char :=
+  fun d => Char.ofNat (48 + d)
+  -- 11828770359674771474
+
+def Grounding.digits : Nat → List Char
+  | ∀ (n : Nat), digits n = if n < 10 then [digitChar n] else digits (n / 10) ++ [digitChar (n % 10)]
+  -- 5603077934667375728
+
+def Grounding.escape : List Char → List Char
+  | escape [] = []
+  | ∀ (cs : List Char), escape ('\n' :: cs) = '\\' :: 'n' :: escape cs
+  | ∀ (cs : List Char), escape ('\\' :: cs) = '\\' :: '\\' :: escape cs
+  | ∀ (cs : List Char), escape ('\"' :: cs) = '\\' :: '\"' :: escape cs
+  | ∀ (c : Char) (cs : List Char),
+  (c = '\n' → False) → (c = '\\' → False) → (c = '\"' → False) → escape (c :: cs) = c :: escape cs
+  -- 18437912128273329853
+
+def Grounding.Directive.text : Directive → List Char :=
+  fun x =>
+  match x with
+  | Directive.inf => ['i', 'n', 'f']
+  | Directive.sup => ['s', 'u', 'p']
+  | Directive.true => ['t', 'r', 'u', 'e']
+  | Directive.false => ['f', 'a', 'l', 's', 'e']
+  | Directive.count => ['c', 'o', 'u', 'n', 't']
+  | Directive.sum => ['s', 'u', 'm']
+  | Directive.min => ['m', 'i', 'n']
+  | Directive.max => ['m', 'a', 'x']
+  | Directive.sumPlus => ['s', 'u', 'm', '+']
+  | Directive.minimize => String.toList "minimize"
+  | Directive.maximize => String.toList "maximize"
+  | Directive.const => String.toList "const"
+  | Directive.show => String.toList "show"
+  | Directive.delayed => String.toList "delayed"
+  | Directive.other s => String.toList s
+  -- 15652780756069679340
+
+def Grounding.Mark.text : Mark → List Char :=
+  fun x =>
+  match x with
+  | Mark.implied => [':', '-']
+  | Mark.weak => [':', '~']
+  | Mark.iff => ['<', '=', '>']
+  | Mark.eq => ['=']
+  | Mark.ne => ['!', '=']
+  | Mark.lt => ['<']
+  | Mark.le => ['<', '=']
+  | Mark.gt => ['>']
+  | Mark.ge => ['>', '=']
+  | Mark.xor => ['^']
+  | Mark.or => ['?']
+  | Mark.and => ['&']
+  | Mark.plus => ['+']
+  | Mark.minus => ['-']
+  | Mark.times => ['*']
+  | Mark.slash => ['/']
+  | Mark.backslash => ['\\']
+  | Mark.power => ['*', '*']
+  | Mark.compl => ['~']
+  | Mark.bar => ['|']
+  | Mark.dots => ['.', '.']
+  | Mark.lpar => ['(']
+  | Mark.rpar => [')']
+  | Mark.lbrace => ['{']
+  | Mark.rbrace => ['}']
+  | Mark.lbracket => ['[']
+  | Mark.rbracket => [']']
+  | Mark.comma => [',']
+  | Mark.semicolon => [';']
+  | Mark.colon => [':']
+  | Mark.dot => ['.']
+  | Mark.at => ['@']
+  -- 7816615293328024215
+
+def Grounding.Token.text : Token → List Char :=
+  fun x =>
+  match x with
+  | Token.num n => digits n
+  | Token.name s => String.toList s
+  | Token.var s => String.toList s
+  | Token.str s => '\"' :: (escape (String.toList s) ++ ['\"'])
+  | Token.not => ['n', 'o', 't']
+  | Token.directive d => '#' :: Directive.text d
+  | Token.mark m => Mark.text m
+  -- 14514513252753654077
+
+def Grounding.Directive.ctorElimType : {motive : Directive → Sort u} → Nat → Sort (max 1 u) :=
+  fun {motive} ctorIdx =>
+  bif Nat.ble ctorIdx 6 then
+    bif Nat.ble ctorIdx 2 then
+      bif Nat.ble ctorIdx 0 then PULift (motive Directive.inf)
+      else bif Nat.ble ctorIdx 1 then PULift (motive Directive.sup) else PULift (motive Directive.true)
+    else
+      bif Nat.ble ctorIdx 4 then
+        bif Nat.ble ctorIdx 3 then PULift (motive Directive.false) else PULift (motive Directive.count)
+      else bif Nat.ble ctorIdx 5 then PULift (motive Directive.sum) else PULift (motive Directive.sumPlus)
+  else
+    bif Nat.ble ctorIdx 10 then
+      bif Nat.ble ctorIdx 8 then
+        bif Nat.ble ctorIdx 7 then PULift (motive Directive.min) else PULift (motive Directive.max)
+      else bif Nat.ble ctorIdx 9 then PULift (motive Directive.minimize) else PULift (motive Directive.maximize)
+    else
+      bif Nat.ble ctorIdx 12 then
+        bif Nat.ble ctorIdx 11 then PULift (motive Directive.const) else PULift (motive Directive.show)
+      else
+        bif Nat.ble ctorIdx 13 then PULift (motive Directive.delayed)
+        else PULift ((name : String) → motive (Directive.other name))
+  -- 17037090234049121462
+
+def Grounding.instDecidableEqDirective.decEq : (x x_1 : Directive) → Decidable (x = x_1)
+  | ∀ (x x_1 : Directive),
+  instDecidableEqDirective.decEq x x_1 =
+    match decEq (Directive.ctorIdx x) (Directive.ctorIdx x_1) with
+    | { decide := true, reflects_decide := h } =>
+      match x, x_1, h with
+      | Directive.inf, Directive.inf, ⋯ => isTrue ⋯
+      | Directive.sup, Directive.sup, ⋯ => isTrue ⋯
+      | Directive.true, Directive.true, ⋯ => isTrue ⋯
+      | Directive.false, Directive.false, ⋯ => isTrue ⋯
+      | Directive.count, Directive.count, ⋯ => isTrue ⋯
+      | Directive.sum, Directive.sum, ⋯ => isTrue ⋯
+      | Directive.sumPlus, Directive.sumPlus, ⋯ => isTrue ⋯
+      | Directive.min, Directive.min, ⋯ => isTrue ⋯
+      | Directive.max, Directive.max, ⋯ => isTrue ⋯
+      | Directive.minimize, Directive.minimize, ⋯ => isTrue ⋯
+      | Directive.maximize, Directive.maximize, ⋯ => isTrue ⋯
+      | Directive.const, Directive.const, ⋯ => isTrue ⋯
+      | Directive.show, Directive.show, ⋯ => isTrue ⋯
+      | Directive.delayed, Directive.delayed, ⋯ => isTrue ⋯
+      | Directive.other a, Directive.other b, ⋯ => if h : a = b then h ▸ isTrue ⋯ else isFalse ⋯
+    | { decide := false, reflects_decide := h } => isFalse ⋯
+  -- 1130180073748978494
+
+def Grounding.instDecidableEqDirective : DecidableEq Directive :=
+  instDecidableEqDirective.decEq
+  -- 11655545142276684665
+
+def Grounding.instDecidableEqMark : DecidableEq Mark
+  | ∀ (x y : Mark), instDecidableEqMark x y = if h : Mark.ctorIdx x = Mark.ctorIdx y then isTrue ⋯ else isFalse ⋯
+  -- 18338356673032392677
+
+def Grounding.instDecidableEqToken.decEq : (x x_1 : Token) → Decidable (x = x_1)
+  | ∀ (a b : Nat), instDecidableEqToken.decEq (Token.num a) (Token.num b) = if h : a = b then h ▸ isTrue ⋯ else isFalse ⋯
+  | ∀ (n : Nat) (s : String), instDecidableEqToken.decEq (Token.num n) (Token.name s) = isFalse ⋯
+  | ∀ (n : Nat) (s : String), instDecidableEqToken.decEq (Token.num n) (Token.var s) = isFalse ⋯
+  | ∀ (n : Nat) (s : String), instDecidableEqToken.decEq (Token.num n) (Token.str s) = isFalse ⋯
+  | ∀ (n : Nat), instDecidableEqToken.decEq (Token.num n) Token.not = isFalse ⋯
+  | ∀ (n : Nat) (d : Directive), instDecidableEqToken.decEq (Token.num n) (Token.directive d) = isFalse ⋯
+  | ∀ (n : Nat) (m : Mark), instDecidableEqToken.decEq (Token.num n) (Token.mark m) = isFalse ⋯
+  | ∀ (s : String) (n : Nat), instDecidableEqToken.decEq (Token.name s) (Token.num n) = isFalse ⋯
+  | ∀ (a b : String),
+  instDecidableEqToken.decEq (Token.name a) (Token.name b) = if h : a = b then h ▸ isTrue ⋯ else isFalse ⋯
+  | ∀ (s s_1 : String), instDecidableEqToken.decEq (Token.name s) (Token.var s_1) = isFalse ⋯
+  | ∀ (s s_1 : String), instDecidableEqToken.decEq (Token.name s) (Token.str s_1) = isFalse ⋯
+  | ∀ (s : String), instDecidableEqToken.decEq (Token.name s) Token.not = isFalse ⋯
+  | ∀ (s : String) (d : Directive), instDecidableEqToken.decEq (Token.name s) (Token.directive d) = isFalse ⋯
+  | ∀ (s : String) (m : Mark), instDecidableEqToken.decEq (Token.name s) (Token.mark m) = isFalse ⋯
+  | ∀ (s : String) (n : Nat), instDecidableEqToken.decEq (Token.var s) (Token.num n) = isFalse ⋯
+  | ∀ (s s_1 : String), instDecidableEqToken.decEq (Token.var s) (Token.name s_1) = isFalse ⋯
+  | ∀ (a b : String), instDecidableEqToken.decEq (Token.var a) (Token.var b) = if h : a = b then h ▸ isTrue ⋯ else isFalse ⋯
+  | ∀ (s s_1 : String), instDecidableEqToken.decEq (Token.var s) (Token.str s_1) = isFalse ⋯
+  | ∀ (s : String), instDecidableEqToken.decEq (Token.var s) Token.not = isFalse ⋯
+  | ∀ (s : String) (d : Directive), instDecidableEqToken.decEq (Token.var s) (Token.directive d) = isFalse ⋯
+  | ∀ (s : String) (m : Mark), instDecidableEqToken.decEq (Token.var s) (Token.mark m) = isFalse ⋯
+  | ∀ (s : String) (n : Nat), instDecidableEqToken.decEq (Token.str s) (Token.num n) = isFalse ⋯
+  | ∀ (s s_1 : String), instDecidableEqToken.decEq (Token.str s) (Token.name s_1) = isFalse ⋯
+  | ∀ (s s_1 : String), instDecidableEqToken.decEq (Token.str s) (Token.var s_1) = isFalse ⋯
+  | ∀ (a b : String), instDecidableEqToken.decEq (Token.str a) (Token.str b) = if h : a = b then h ▸ isTrue ⋯ else isFalse ⋯
+  | ∀ (s : String), instDecidableEqToken.decEq (Token.str s) Token.not = isFalse ⋯
+  | ∀ (s : String) (d : Directive), instDecidableEqToken.decEq (Token.str s) (Token.directive d) = isFalse ⋯
+  | ∀ (s : String) (m : Mark), instDecidableEqToken.decEq (Token.str s) (Token.mark m) = isFalse ⋯
+  | ∀ (n : Nat), instDecidableEqToken.decEq Token.not (Token.num n) = isFalse ⋯
+  | ∀ (s : String), instDecidableEqToken.decEq Token.not (Token.name s) = isFalse ⋯
+  | ∀ (s : String), instDecidableEqToken.decEq Token.not (Token.var s) = isFalse ⋯
+  | ∀ (s : String), instDecidableEqToken.decEq Token.not (Token.str s) = isFalse ⋯
+  | instDecidableEqToken.decEq Token.not Token.not = isTrue ⋯
+  | ∀ (d : Directive), instDecidableEqToken.decEq Token.not (Token.directive d) = isFalse ⋯
+  | ∀ (m : Mark), instDecidableEqToken.decEq Token.not (Token.mark m) = isFalse ⋯
+  | ∀ (d : Directive) (n : Nat), instDecidableEqToken.decEq (Token.directive d) (Token.num n) = isFalse ⋯
+  | ∀ (d : Directive) (s : String), instDecidableEqToken.decEq (Token.directive d) (Token.name s) = isFalse ⋯
+  | ∀ (d : Directive) (s : String), instDecidableEqToken.decEq (Token.directive d) (Token.var s) = isFalse ⋯
+  | ∀ (d : Directive) (s : String), instDecidableEqToken.decEq (Token.directive d) (Token.str s) = isFalse ⋯
+  | ∀ (d : Directive), instDecidableEqToken.decEq (Token.directive d) Token.not = isFalse ⋯
+  | ∀ (a b : Directive),
+  instDecidableEqToken.decEq (Token.directive a) (Token.directive b) = if h : a = b then h ▸ isTrue ⋯ else isFalse ⋯
+  | ∀ (d : Directive) (m : Mark), instDecidableEqToken.decEq (Token.directive d) (Token.mark m) = isFalse ⋯
+  | ∀ (m : Mark) (n : Nat), instDecidableEqToken.decEq (Token.mark m) (Token.num n) = isFalse ⋯
+  | ∀ (m : Mark) (s : String), instDecidableEqToken.decEq (Token.mark m) (Token.name s) = isFalse ⋯
+  | ∀ (m : Mark) (s : String), instDecidableEqToken.decEq (Token.mark m) (Token.var s) = isFalse ⋯
+  | ∀ (m : Mark) (s : String), instDecidableEqToken.decEq (Token.mark m) (Token.str s) = isFalse ⋯
+  | ∀ (m : Mark), instDecidableEqToken.decEq (Token.mark m) Token.not = isFalse ⋯
+  | ∀ (m : Mark) (d : Directive), instDecidableEqToken.decEq (Token.mark m) (Token.directive d) = isFalse ⋯
+  | ∀ (a b : Mark), instDecidableEqToken.decEq (Token.mark a) (Token.mark b) = if h : a = b then h ▸ isTrue ⋯ else isFalse ⋯
+  -- 16925152510218135833
+
+def Grounding.instDecidableEqToken : DecidableEq Token :=
+  instDecidableEqToken.decEq
+  -- 12561673921131782829
+
+def Grounding.isTight : Token → Token → Bool :=
+  fun a b =>
+  have arithmetic :=
+    [Mark.xor, Mark.or, Mark.and, Mark.plus, Mark.minus, Mark.times, Mark.slash, Mark.backslash, Mark.power, Mark.compl,
+      Mark.dots, Mark.at];
+  have relations :=
+    [Mark.implied, Mark.weak, Mark.comma, Mark.semicolon, Mark.colon, Mark.eq, Mark.ne, Mark.lt, Mark.le, Mark.gt,
+      Mark.ge];
+  match a, b with
+  | Token.not, x => false
+  | Token.mark Mark.dot, Token.mark Mark.lbracket => false
+  | Token.mark Mark.comma, Token.mark Mark.rpar => true
+  | Token.mark a, Token.mark b =>
+    !List.contains relations a && !List.contains relations b || List.contains [Mark.comma, Mark.semicolon] b
+  | Token.mark a, x => List.contains arithmetic a || List.contains [Mark.lpar, Mark.lbrace, Mark.lbracket, Mark.bar] a
+  | x, Token.mark b =>
+    List.contains arithmetic b ||
+        List.contains [Mark.lpar, Mark.rpar, Mark.rbrace, Mark.rbracket, Mark.bar, Mark.comma, Mark.semicolon, Mark.dot]
+          b ||
+      match a with
+      | Token.directive d => decide (b = Mark.lbrace)
+      | x => false
+  | x, x_1 => false
+  -- 4574878537506892385
+
+def Grounding.isWord : Char → Bool :=
+  fun c => Char.isAlphanum c || c == '_' || c == '\''
+  -- 6427521845858815599
+
+def Grounding.Token.endsAt : Token → Char → Bool :=
+  fun x x_1 =>
+  match x, x_1 with
+  | Token.str s, x => true
+  | Token.directive d, c => !isWord c && c != '+'
+  | Token.mark m, c =>
+    match m with
+    | Mark.lt => c != '=' && c != '>'
+    | Mark.le => c != '>'
+    | Mark.gt => c != '='
+    | Mark.eq => c != '='
+    | Mark.colon => c != '-' && c != '~'
+    | Mark.dot => c != '.'
+    | Mark.times => c != '*'
+    | x => true
+  | x, c => !isWord c
+  -- 3993588694833058213
+
+def Grounding.gap : Token → Token → List Char :=
+  fun a b =>
+  if
+      (decide (a = Token.mark Mark.rbracket) || decide (a = Token.mark Mark.dot) && b != Token.mark Mark.lbracket) =
+        true then
+    ['\n']
+  else if (isTight a b && Token.endsAt a (List.headD (Token.text b) ' ')) = true then [] else [' ']
+  -- 14764148563385017052
+
+def Grounding.render : List Token → List Char
+  | render [] = []
+  | ∀ (a : Token), render [a] = Token.text a ++ ['\n']
+  | ∀ (a b : Token) (rest : List Token), render (a :: b :: rest) = Token.text a ++ gap a b ++ render (b :: rest)
+  -- 11838530690966054920
+
+def Grounding.nameToks : String → List Token :=
+  fun s => if s = "" then [Token.mark Mark.lpar, Token.mark Mark.rpar] else [Token.name s]
+  -- 7389884872370038416
+
+def Grounding.Term.isCompound : Term → Bool :=
+  fun x =>
+  match x with
+  | Term.bin op a b => true
+  | Term.neg a => true
+  | Term.compl a => true
+  | Term.range a b => true
+  | Term.val (Value.num n) => decide (n < 0)
+  | x => false
+  -- 6516719604150215404
+
+def Grounding.wrap : Term → List Token → List Token :=
+  fun t toks => if Term.isCompound t = true then Token.mark Mark.lpar :: (toks ++ [Token.mark Mark.rpar]) else toks
+  -- 3999641057580541200
+
+def Grounding.Op.mark : Op → Mark :=
+  fun x =>
+  match x with
+  | Op.add => Mark.plus
+  | Op.sub => Mark.minus
+  | Op.mul => Mark.times
+  | Op.div => Mark.slash
+  | Op.mod => Mark.backslash
+  | Op.pow => Mark.power
+  | Op.and => Mark.and
+  | Op.or => Mark.or
+  | Op.xor => Mark.xor
+  -- 1757963797466503073
+
+def Grounding.Term.name : Term → String :=
+  fun x =>
+  match x with
+  | Term.fn f args => f
+  | Term.val (Value.sym s) => s
+  | x => ""
+  -- 13636236938331558753
+
+def Grounding.sharedName : List Term → String :=
+  fun x =>
+  match x with
+  | [] => ""
+  | t :: ts => if (List.all ts fun t' => decide (Term.name t' = Term.name t)) = true then Term.name t else ""
+  -- 11159914489891819795
+
+def Grounding.Term.toks : Term → List Token
+  | Term.toks (Term.val Value.inf) = [Token.directive Directive.inf]
+  | Term.toks (Term.val Value.sup) = [Token.directive Directive.sup]
+  | ∀ (n : Int),
+  Term.toks (Term.val (Value.num n)) =
+    if n < 0 then [Token.mark Mark.minus, Token.num (Int.natAbs n)] else [Token.num (Int.natAbs n)]
+  | ∀ (s : String), Term.toks (Term.val (Value.sym s)) = nameToks s
+  | ∀ (s : String), Term.toks (Term.val (Value.str s)) = [Token.str s]
+  | ∀ (name : String) (args : List Value), Term.toks (Term.val (Value.fn name args)) = []
+  | ∀ (x_1 : String), Term.toks (Term.var x_1) = [Token.var x_1]
+  | ∀ (f : String) (ts : List Term),
+  Term.toks (Term.fn f ts) =
+    (if f = "" then [] else [Token.name f]) ++
+      Token.mark Mark.lpar ::
+        ((Term.allToks Mark.comma ts ++
+            if (decide (f = "") && decide (List.length ts = 1)) = true then [Token.mark Mark.comma] else []) ++
+          [Token.mark Mark.rpar])
+  | ∀ (op : Op) (a b : Term),
+  Term.toks (Term.bin op a b) = wrap a (Term.toks a) ++ Token.mark (Op.mark op) :: wrap b (Term.toks b)
+  | ∀ (a : Term), Term.toks (Term.neg a) = Token.mark Mark.minus :: wrap a (Term.toks a)
+  | ∀ (a : Term), Term.toks (Term.compl a) = Token.mark Mark.compl :: wrap a (Term.toks a)
+  | ∀ (a : Term), Term.toks (Term.abs a) = Token.mark Mark.bar :: (Term.toks a ++ [Token.mark Mark.bar])
+  | ∀ (a b : Term), Term.toks (Term.range a b) = wrap a (Term.toks a) ++ Token.mark Mark.dots :: wrap b (Term.toks b)
+  | ∀ (ts : List Term),
+  Term.toks (Term.pool ts) =
+    if sharedName ts = "" then Token.mark Mark.lpar :: (Term.allToks Mark.semicolon ts ++ [Token.mark Mark.rpar])
+    else Token.name (sharedName ts) :: Token.mark Mark.lpar :: (Term.partsToks ts ++ [Token.mark Mark.rpar])
+  -- 11281887825737135620
+
+def Grounding.joined : Mark → List (List Token) → List Token
+  | ∀ (m : Mark), joined m [] = []
+  | ∀ (m : Mark) (a : List Token), joined m [a] = a
+  | ∀ (m : Mark) (a b : List Token) (rest : List (List Token)),
+  joined m (a :: b :: rest) = a ++ Token.mark m :: joined m (b :: rest)
+  -- 16867484351423033352
+
+def Grounding.braces : List (List Token) → List Token :=
+  fun all => Token.mark Mark.lbrace :: (joined Mark.semicolon all ++ [Token.mark Mark.rbrace])
+  -- 7750839598889105148
+
+def Grounding.Sign.toks : Sign → List Token :=
+  fun x =>
+  match x with
+  | Sign.pos => []
+  | Sign.neg => [Token.not]
+  | Sign.nneg => [Token.not, Token.not]
+  -- 15307493739535364024
+
+def Grounding.Rel.mark : Rel → Mark :=
+  fun x =>
+  match x with
+  | Rel.eq => Mark.eq
+  | Rel.ne => Mark.ne
+  | Rel.lt => Mark.lt
+  | Rel.le => Mark.le
+  | Rel.gt => Mark.gt
+  | Rel.ge => Mark.ge
+  -- 4159066346894887429
+
+def Grounding.Lit.toks : Lit → List Token :=
+  fun x =>
+  match x with
+  | Lit.atom s t => Sign.toks s ++ Term.toks t
+  | Lit.cmp a rel b => Term.toks a ++ Token.mark (Rel.mark rel) :: Term.toks b
+  -- 8058854603319390310
+
+def Grounding.condToks : List Lit → List Token :=
+  fun cond => if List.isEmpty cond = true then [] else Token.mark Mark.colon :: joined Mark.comma (List.map Lit.toks cond)
+  -- 15057398658657554828
+
+def Grounding.Element.toks : Element → List Token :=
+  fun e => Term.toks (Element.atom e) ++ condToks (Element.cond e)
+  -- 1044593171339293314
+
+def Grounding.upperToks : Option Term → List Token :=
+  fun x =>
+  match x with
+  | some t => Token.mark Mark.le :: Term.toks t
+  | none => []
+  -- 12832075176944399625
+
+def Grounding.Head.toks : Head → List Token :=
+  fun x =>
+  match x with
+  | Head.constraint => []
+  | Head.atom t => Term.toks t
+  | Head.choice lower es upper =>
+    (match lower with
+        | some t => Term.toks t ++ [Token.mark Mark.le]
+        | none => []) ++
+        braces (List.map Element.toks es) ++
+      upperToks upper
+  | Head.either es => joined Mark.semicolon (List.map Element.toks es)
+  -- 1137231333104273134
+
+def Grounding.Fold.directive : Fold → Directive :=
+  fun x =>
+  match x with
+  | Fold.count => Directive.count
+  | Fold.sum => Directive.sum
+  | Fold.sumPlus => Directive.sumPlus
+  | Fold.min => Directive.min
+  | Fold.max => Directive.max
+  | Fold.all => Directive.count
+  -- 9722093823221321316
+
+def Grounding.Term.allToks : Mark → List Term → List Token
+  | ∀ (m : Mark), Term.allToks m [] = []
+  | ∀ (m : Mark) (t : Term), Term.allToks m [t] = Term.toks t
+  | ∀ (m : Mark) (t t' : Term) (ts : List Term),
+  Term.allToks m (t :: t' :: ts) = Term.toks t ++ Token.mark m :: Term.allToks m (t' :: ts)
+  -- 6378949955391349127
+
+def Grounding.Element.tupleToks : Element → List Token :=
+  fun e =>
+  match Element.atom e, Element.cond e with
+  | Term.fn name [], [] => [Token.mark Mark.colon]
+  | Term.fn name ts, cond => Term.allToks Mark.comma ts ++ condToks cond
+  | x, x_1 => []
+  -- 13458597114485341857
+
+def Grounding.Rel.flip : Rel → Rel :=
+  fun x =>
+  match x with
+  | Rel.lt => Rel.gt
+  | Rel.le => Rel.ge
+  | Rel.gt => Rel.lt
+  | Rel.ge => Rel.le
+  | rel => rel
+  -- 17627666636926675810
+
+def Grounding.Agg.toks : Agg → List Token :=
+  fun a =>
+  have whole := Token.directive (Fold.directive (Agg.fold a)) :: braces (List.map Element.tupleToks (Agg.elements a));
+  Sign.toks (Agg.sign a) ++
+    match Agg.guards a with
+    | [] => whole
+    | [(rel, t)] => whole ++ Token.mark (Rel.mark rel) :: Term.toks t
+    | (rel, t) :: (rel', t') :: tail =>
+      Term.toks t ++ Token.mark (Rel.mark (Rel.flip rel)) :: (whole ++ Token.mark (Rel.mark rel') :: Term.toks t')
+  -- 8682177648593070227
+
+def Grounding.Conditional.toks : Conditional → List Token :=
+  fun c =>
+  Lit.toks (Conditional.lit c) ++ Token.mark Mark.colon :: joined Mark.comma (List.map Lit.toks (Conditional.cond c))
+  -- 16662864524133247964
+
+def Grounding.bodyToks : List Lit → List Agg → List Conditional → List Token :=
+  fun body aggs conds =>
+  joined Mark.semicolon
+    ((if (List.isEmpty body && List.isEmpty aggs) = true then []
+      else [joined Mark.comma (List.map Lit.toks body ++ List.map Agg.toks aggs)]) ++
+      List.map Conditional.toks conds)
+  -- 14865041631773094366
+
+def Grounding.Rule.toks : Rule → List Token :=
+  fun r =>
+  have needsMark :=
+    match Rule.head r with
+    | Head.constraint => true
+    | x => !(List.isEmpty (Rule.body r) && List.isEmpty (Rule.aggs r) && List.isEmpty (Rule.conds r));
+  (Head.toks (Rule.head r) ++ if needsMark = true then [Token.mark Mark.implied] else []) ++
+      bodyToks (Rule.body r) (Rule.aggs r) (Rule.conds r) ++
+    [Token.mark Mark.dot]
+  -- 2686383547195038129
+
+def Grounding.Weak.toks : Weak → List Token :=
+  fun w =>
+  Token.mark Mark.weak ::
+    (bodyToks (Weak.body w) (Weak.aggs w) (Weak.conds w) ++
+      Token.mark Mark.dot ::
+        Token.mark Mark.lbracket ::
+          (Term.toks (Weak.weight w) ++
+            Token.mark Mark.at ::
+              ((Term.toks (Weak.priority w) ++
+                  if List.isEmpty (Weak.tuple w) = true then []
+                  else Token.mark Mark.comma :: Term.allToks Mark.comma (Weak.tuple w)) ++
+                [Token.mark Mark.rbracket])))
+  -- 6477784669277683803
+
+def Grounding.Task.toks : Grounding.Task → List Token :=
+  fun T => List.flatMap Rule.toks (Task.rules T) ++ List.flatMap Weak.toks (Task.weak T)
+  -- 13523583382598954179
+
+def Grounding.Task.shown : Grounding.Task → String :=
+  fun T => String.ofList (render (Task.toks T))
+  -- 13055308365678850065
+
+program Grounding.Parse.taskOk : Grounding.Task → Bool
+  -- 11509955775385359622
+
+inductive Grounding.Select.Choice : Type
+  | Grounding.Select.Choice.mk : Bool → List (String × Nat) → Bool → Select.Choice
+  -- 14844501288869312687
+
+def Grounding.Select.signature : Value → Option (String × Nat) :=
+  fun x =>
+  match x with
+  | Value.sym p => some (p, 0)
+  | Value.fn p vs => some (p, List.length vs)
+  | x => none
+  -- 4118077390048080372
+
+def Grounding.Select.Choice.selects : Select.Choice → Value → Bool :=
+  fun c a =>
+  !Select.Choice.isLimited c ||
+    match Select.signature a with
+    | some s => List.contains (Select.Choice.signatures c) s
+    | none => false
+  -- 7431548333919272746
+
+def Grounding.Select.Choice.selected : Select.Choice → List Value → List Value :=
+  fun c A => List.filter (Select.Choice.selects c) A
+  -- 1083027587778376379
+
+inductive Grounding.Formula : Type 1
+  | Grounding.Formula.atom : Value → Formula
+  | Grounding.Formula.all : {ι : Type} → (ι → Formula) → Formula
+  | Grounding.Formula.any : {ι : Type} → (ι → Formula) → Formula
+  | Grounding.Formula.imp : Formula → Formula → Formula
+  -- 6495842682751220450
+
+def Grounding.Formula.holds : Model → Formula → Prop
+  | ∀ (I : Model) (a : Value), Formula.holds I (Formula.atom a) = I a
+  | ∀ (I : Model) (ι : Type) (f : ι → Formula), Formula.holds I (Formula.all f) = ∀ (i : ι), Formula.holds I (f i)
+  | ∀ (I : Model) (ι : Type) (f : ι → Formula), Formula.holds I (Formula.any f) = ∃ i, Formula.holds I (f i)
+  | ∀ (I : Model) (f g : Formula), Formula.holds I (Formula.imp f g) = (Formula.holds I f → Formula.holds I g)
+  -- 6933219156654700340
+
+def Grounding.Formula.sat : Model → Model → Formula → Prop
+  | ∀ (S I : Model) (a : Value), Formula.sat S I (Formula.atom a) = S a
+  | ∀ (S I : Model) (ι : Type) (f : ι → Formula), Formula.sat S I (Formula.all f) = ∀ (i : ι), Formula.sat S I (f i)
+  | ∀ (S I : Model) (ι : Type) (f : ι → Formula), Formula.sat S I (Formula.any f) = ∃ i, Formula.sat S I (f i)
+  | ∀ (S I : Model) (f g : Formula),
+  Formula.sat S I (Formula.imp f g) =
+    ((Formula.sat S I f → Formula.sat S I g) ∧ (Formula.holds I f → Formula.holds I g))
+  -- 12067203782425049406
+
+inductive Grounding.Equilibrium : (Formula → Prop) → Model → Prop
+  | Grounding.Equilibrium.mk : ∀ {Γ : Formula → Prop} {I : Model},
+  (∀ (f : Formula), Γ f → Formula.sat I I f) →
+    (∀ (S : Model),
+        (∀ (a : Value), S a → I a) → (∀ (f : Formula), Γ f → Formula.sat S I f) → ∀ (a : Value), I a → S a) →
+      Equilibrium Γ I
+  -- 9766552648599843997
+
+def Grounding.Formula.both : Formula → Formula → Formula :=
+  fun f g => Formula.all fun b => bif b then f else g
+  -- 15929526572927990194
+
+def Grounding.Formula.no : Formula :=
+  Formula.any fun e => Empty.elim e
+  -- 11853337925788516666
+
+def Grounding.Formula.not : Formula → Formula :=
+  fun f => Formula.imp f Formula.no
+  -- 16316231988703390162
+
+def Grounding.GLit.formula : GLit → Formula :=
+  fun x =>
+  match x with
+  | { sign := Sign.pos, atom := a } => Formula.atom a
+  | { sign := Sign.neg, atom := a } => Formula.not (Formula.atom a)
+  | { sign := Sign.nneg, atom := a } => Formula.not (Formula.not (Formula.atom a))
+  -- 13158803241025314561
+
+def Grounding.conj : List GLit → Formula :=
+  fun body => Formula.all fun l => GLit.formula (Subtype.val l)
+  -- 6083214263666461618
+
+def Grounding.GAgg.meetsIf : GAgg → (Value → List GLit → Prop) → Prop :=
+  fun x D =>
+  ∃ v,
+    Fold.Gives (GAgg.fold x) (fun t => ∃ cond, D t cond) v ∧
+      ∀ (g : Rel × Value), g ∈ GAgg.guards x → Rel.holds (Prod.fst g) v (Prod.snd g) = true
+  -- 7442086705838483326
+
+def Grounding.GAgg.Fails : GAgg → Type :=
+  fun x => { D // (∀ (t : Value) (cond : List GLit), D t cond → GAgg.elements x t cond) ∧ ¬GAgg.meetsIf x D }
+  -- 725028405553159715
+
+def Grounding.GAgg.positive : GAgg → Formula :=
+  fun x =>
+  Formula.all fun D =>
+    Formula.imp (Formula.all fun e => conj (Prod.snd (Subtype.val e)))
+      (Formula.any fun e => conj (Prod.snd (Subtype.val e)))
+  -- 9440588249489543603
+
+def Grounding.GAgg.formula : GAgg → Formula :=
+  fun x =>
+  match GAgg.sign x with
+  | Sign.pos => GAgg.positive x
+  | Sign.neg => Formula.not (GAgg.positive x)
+  | Sign.nneg => Formula.not (Formula.not (GAgg.positive x))
+  -- 10572078840591569673
+
+def Grounding.bodyFormula : List GLit → List GAgg → Formula :=
+  fun body xs => Formula.both (conj body) (Formula.all fun x => GAgg.formula (Subtype.val x))
+  -- 11094360635909140499
+
+def Grounding.Formula.either : Formula → Formula → Formula :=
+  fun f g => Formula.any fun b => bif b then f else g
+  -- 3123354915305735287
+
+def Grounding.Count.reaches : Count → Nat → Formula :=
+  fun c n =>
+  Formula.any fun as =>
+    Formula.all fun a => Formula.both (Formula.atom (Subtype.val a)) (Formula.any fun cond => conj (Subtype.val cond))
+  -- 11575111055696765871
+
+def Grounding.Count.formula : Count → Formula :=
+  fun c =>
+  Formula.both (Formula.all fun v => Formula.any fun n => Count.reaches c (Subtype.val n))
+    (Formula.all fun p => Formula.not (Count.reaches c (Prod.snd (Subtype.val p))))
+  -- 18135339053805456102
+
+inductive Grounding.FormulaOf : Program → Formula → Prop
+  | Grounding.FormulaOf.atom : ∀ {P : Program} {r : Rule} {h : Term} {σ : String → Value} {a : Value} {body : List GLit} {xs : List GAgg},
+  r ∈ P →
+    Rule.head r = Head.atom h →
+      a ∈ Term.vals σ h →
+        body ∈ instances σ (Rule.body r) →
+          AggsOf r σ (Rule.parts r) xs → FormulaOf P (Formula.imp (bodyFormula body xs) (Formula.atom a))
+  | Grounding.FormulaOf.constraint : ∀ {P : Program} {r : Rule} {σ : String → Value} {body : List GLit} {xs : List GAgg},
+  r ∈ P →
+    Rule.head r = Head.constraint →
+      body ∈ instances σ (Rule.body r) → AggsOf r σ (Rule.parts r) xs → FormulaOf P (Formula.not (bodyFormula body xs))
+  | Grounding.FormulaOf.choice : ∀ {P : Program} {r : Rule} {lower : Option Term} {es : List Element} {upper : Option Term} {e : Element}
+  {σ : String → Value} {lo hi : Option Value} {a : Value} {body cond : List GLit} {xs : List GAgg},
+  r ∈ P →
+    Rule.head r = Head.choice lower es upper →
+      e ∈ es →
+        lo ∈ boundVals σ lower →
+          hi ∈ boundVals σ upper →
+            body ∈ instances σ (Rule.body r) →
+              AggsOf r σ (Rule.parts r) xs →
+                ElementOf r σ e a cond →
+                  FormulaOf P
+                    (Formula.imp (bodyFormula (body ++ cond) xs)
+                      (Formula.either (Formula.atom a) (Formula.not (Formula.atom a))))
+  | Grounding.FormulaOf.bounds : ∀ {P : Program} {r : Rule} {lower : Option Term} {es : List Element} {upper : Option Term} {σ : String → Value}
+  {lo hi : Option Value} {body : List GLit} {xs : List GAgg},
+  r ∈ P →
+    Rule.head r = Head.choice lower es upper →
+      lo ∈ boundVals σ lower →
+        hi ∈ boundVals σ upper →
+          body ∈ instances σ (Rule.body r) →
+            AggsOf r σ (Rule.parts r) xs →
+              FormulaOf P
+                (Formula.not
+                  (Formula.both (bodyFormula body xs)
+                    (Formula.not
+                      (Count.formula
+                        { body := body, lower := lo, upper := hi,
+                          elements := fun a cond => ∃ e, e ∈ es ∧ ElementOf r σ e a cond }))))
+  | Grounding.FormulaOf.either : ∀ {P : Program} {r : Rule} {es : List Element} {σ : String → Value} {body : List GLit} {xs : List GAgg},
+  r ∈ P →
+    Rule.head r = Head.either es →
+      body ∈ instances σ (Rule.body r) →
+        AggsOf r σ (Rule.parts r) xs →
+          FormulaOf P
+            (Formula.imp (bodyFormula body xs)
+              (Formula.any fun h =>
+                Formula.both (conj (List.map GLit.inAnswer (Prod.snd (Subtype.val h))))
+                  (Formula.atom (Prod.fst (Subtype.val h)))))
+  -- 3482015556774840762
+
+def Grounding.Formula.reduct : Model → Formula → Formula
+  | ∀ (I : Model) (a : Value), Formula.reduct I (Formula.atom a) = if I a then Formula.atom a else Formula.no
+  | ∀ (I : Model) (ι : Type) (f : ι → Formula),
+  Formula.reduct I (Formula.all f) =
+    if Formula.holds I (Formula.all f) then Formula.all fun i => Formula.reduct I (f i) else Formula.no
+  | ∀ (I : Model) (ι : Type) (f : ι → Formula),
+  Formula.reduct I (Formula.any f) =
+    if Formula.holds I (Formula.any f) then Formula.any fun i => Formula.reduct I (f i) else Formula.no
+  | ∀ (I : Model) (f g : Formula),
+  Formula.reduct I (Formula.imp f g) =
+    if Formula.holds I (Formula.imp f g) then Formula.imp (Formula.reduct I f) (Formula.reduct I g) else Formula.no
+  -- 15942757634457533592
+
+inductive Grounding.Ferraris : (Formula → Prop) → Model → Prop
+  | Grounding.Ferraris.mk : ∀ {Γ : Formula → Prop} {I : Model},
+  (∀ (f : Formula), Γ f → Formula.holds I f) →
+    (∀ (S : Model),
+        (∀ (a : Value), S a → I a) →
+          (∀ (f : Formula), Γ f → Formula.holds S (Formula.reduct I f)) → ∀ (a : Value), I a → S a) →
+      Ferraris Γ I
+  -- 9766552648599843997
+
+inductive LeanASP.Rule : Type → Type
+  | LeanASP.Rule.mk : {α : Type} → α → List α → List α → LeanASP.Rule α
+  -- 6571452917066263548
+
+def LeanASP.Program : Type → Type :=
+  fun α => List (LeanASP.Rule α)
+  -- 1261490677543347654
+
+def LeanASP.Interp : Type u_1 → Type u_1 :=
+  fun α => List α
+  -- 10073022589950366781
+
+def LeanASP.Interp.equiv : {α : Type} → [DecidableEq α] → LeanASP.Interp α → LeanASP.Interp α → Bool :=
+  fun {α} [DecidableEq α] I J => (List.all I fun x => decide (x ∈ J)) && List.all J fun x => decide (x ∈ I)
+  -- 2529673285222872566
+
+def LeanASP.Rule.fires : {α : Type} → LeanASP.Rule α → LeanASP.Interp α → Prop :=
+  fun {α} r I => (∀ (p : α), p ∈ LeanASP.Rule.pos r → p ∈ I) ∧ ∀ (n : α), n ∈ LeanASP.Rule.neg r → ¬n ∈ I
+  -- 12175266955137538489
+
+def LeanASP.instDecidableFires : {α : Type} → [DecidableEq α] → (r : LeanASP.Rule α) → (I : LeanASP.Interp α) → Decidable (LeanASP.Rule.fires r I)
+  | ∀ {α : Type} [inst : DecidableEq α] (r : LeanASP.Rule α) (I : LeanASP.Interp α),
+  LeanASP.instDecidableFires r I =
+    {
+      decide :=
+        decide (∀ (p : α), p ∈ LeanASP.Rule.pos r → p ∈ I) && decide (∀ (n : α), n ∈ LeanASP.Rule.neg r → ¬n ∈ I),
+      reflects_decide := ⋯ }
+  -- 7289692440269742788
+
+def LeanASP.step : {α : Type} → [DecidableEq α] → LeanASP.Program α → LeanASP.Interp α → LeanASP.Interp α :=
+  fun {α} [DecidableEq α] P I =>
+  I ++
+    List.filter (fun a => decide ¬a ∈ I)
+      (List.map (fun x => LeanASP.Rule.head x) (List.filter (fun r => decide (LeanASP.Rule.fires r I)) P))
+  -- 6344036695456244646
+
+def LeanASP.stepIter : {α : Type} → [DecidableEq α] → LeanASP.Program α → Nat → LeanASP.Interp α
+  | ∀ {α : Type} [inst : DecidableEq α] (P : LeanASP.Program α), LeanASP.stepIter P 0 = []
+  | ∀ {α : Type} [inst : DecidableEq α] (P : LeanASP.Program α) (n : Nat),
+  LeanASP.stepIter P (Nat.succ n) = LeanASP.step P (LeanASP.stepIter P n)
+  -- 15229101071678720231
+
+def LeanASP.Program.atoms : {α : Type} → LeanASP.Program α → List α :=
+  fun {α} P => List.flatMap (fun r => LeanASP.Rule.head r :: LeanASP.Rule.pos r ++ LeanASP.Rule.neg r) P
+  -- 4132729573824917426
+
+def LeanASP.leastModel : {α : Type} → [DecidableEq α] → LeanASP.Program α → LeanASP.Interp α :=
+  fun {α} [DecidableEq α] P => LeanASP.stepIter P (List.length (LeanASP.Program.atoms P) + 1)
+  -- 14229069066994720279
+
+def LeanASP.reduct : {α : Type} → [DecidableEq α] → LeanASP.Program α → LeanASP.Interp α → LeanASP.Program α :=
+  fun {α} [DecidableEq α] P I =>
+  List.map (fun r => { head := LeanASP.Rule.head r, pos := LeanASP.Rule.pos r })
+    (List.filter (fun r => decide (∀ (n : α), n ∈ LeanASP.Rule.neg r → ¬n ∈ I)) P)
+  -- 17265277231295766162
+
+def LeanASP.IsStableModel : {α : Type} → [DecidableEq α] → LeanASP.Program α → LeanASP.Interp α → Prop :=
+  fun {α} [DecidableEq α] P I => LeanASP.Interp.equiv I (LeanASP.leastModel (LeanASP.reduct P I)) = true
+  -- 16880462081045921330
+
+def LeanASP.body : List Value → List Value → List Lit :=
+  fun pos neg =>
+  List.map (fun a => Lit.atom Sign.pos (Term.val a)) pos ++ List.map (fun a => Lit.atom Sign.neg (Term.val a)) neg
+  -- 15617441003598431224
+
+def LeanASP.Rule.ours : LeanASP.Rule Value → Rule :=
+  fun r =>
+  { head := Head.atom (Term.val (LeanASP.Rule.head r)), body := LeanASP.body (LeanASP.Rule.pos r) (LeanASP.Rule.neg r) }
+  -- 1948329586692144088
+
+inductive LeanASP.DRule : Type → Type
+  | LeanASP.DRule.mk : {α : Type} → List α → List α → List α → LeanASP.DRule α
+  -- 6571452917066263548
+
+def LeanASP.DProgram : Type → Type :=
+  fun α => List (LeanASP.DRule α)
+  -- 14929169756227020309
+
+def LeanASP.DRule.fires : {α : Type} → LeanASP.DRule α → LeanASP.Interp α → Prop :=
+  fun {α} r I => (∀ (p : α), p ∈ LeanASP.DRule.pos r → p ∈ I) ∧ ∀ (n : α), n ∈ LeanASP.DRule.neg r → ¬n ∈ I
+  -- 5687484840304962334
+
+def LeanASP.DModels : {α : Type} → LeanASP.DProgram α → LeanASP.Interp α → Prop :=
+  fun {α} P I => ∀ (r : LeanASP.DRule α), r ∈ P → LeanASP.DRule.fires r I → ∃ h, h ∈ LeanASP.DRule.heads r ∧ h ∈ I
+  -- 13312797825956225553
+
+def LeanASP.IsMinimalModel : {α : Type} → LeanASP.DProgram α → LeanASP.Interp α → Prop :=
+  fun {α} P I =>
+  LeanASP.DModels P I ∧
+    ∀ (J : LeanASP.Interp α), (∀ (x : α), x ∈ J → x ∈ I) → LeanASP.DModels P J → ∀ (x : α), x ∈ I → x ∈ J
+  -- 7116176227613432614
+
+def LeanASP.dreduct : {α : Type} → [DecidableEq α] → LeanASP.DProgram α → LeanASP.Interp α → LeanASP.DProgram α :=
+  fun {α} [DecidableEq α] P I =>
+  List.map (fun r => { heads := LeanASP.DRule.heads r, pos := LeanASP.DRule.pos r })
+    (List.filter (fun r => decide (∀ (n : α), n ∈ LeanASP.DRule.neg r → ¬n ∈ I)) P)
+  -- 17224052654890714139
+
+def LeanASP.IsStableModelD : {α : Type} → [DecidableEq α] → LeanASP.DProgram α → LeanASP.Interp α → Prop :=
+  fun {α} [DecidableEq α] P I => LeanASP.IsMinimalModel (LeanASP.dreduct P I) I
+  -- 1326435710535957800
+
+def LeanASP.DRule.ours : LeanASP.DRule Value → Rule :=
+  fun r =>
+  { head := Head.either (List.map (fun a => { atom := Term.val a, cond := [] }) (LeanASP.DRule.heads r)),
+    body := LeanASP.body (LeanASP.DRule.pos r) (LeanASP.DRule.neg r) }
+  -- 5972815263079961617
+
+inductive LeanASP.Formula : Type → Type
+  | LeanASP.Formula.atom : {α : Type} → α → LeanASP.Formula α
+  | LeanASP.Formula.fls : {α : Type} → LeanASP.Formula α
+  | LeanASP.Formula.neg : {α : Type} → LeanASP.Formula α → LeanASP.Formula α
+  | LeanASP.Formula.conj : {α : Type} → LeanASP.Formula α → LeanASP.Formula α → LeanASP.Formula α
+  | LeanASP.Formula.disj : {α : Type} → LeanASP.Formula α → LeanASP.Formula α → LeanASP.Formula α
+  | LeanASP.Formula.imp : {α : Type} → LeanASP.Formula α → LeanASP.Formula α → LeanASP.Formula α
+  | LeanASP.Formula.iff : {α : Type} → LeanASP.Formula α → LeanASP.Formula α → LeanASP.Formula α
+  -- 6571452917066263548
+
+def LeanASP.Formula.eval : {α : Type} → [DecidableEq α] → LeanASP.Interp α → LeanASP.Formula α → Bool
+  | ∀ {α : Type} [inst : DecidableEq α] (I : LeanASP.Interp α) (a : α),
+  LeanASP.Formula.eval I (LeanASP.Formula.atom a) = decide (a ∈ I)
+  | ∀ {α : Type} [inst : DecidableEq α] (I : LeanASP.Interp α), LeanASP.Formula.eval I LeanASP.Formula.fls = false
+  | ∀ {α : Type} [inst : DecidableEq α] (I : LeanASP.Interp α) (a : LeanASP.Formula α),
+  LeanASP.Formula.eval I (LeanASP.Formula.neg a) = !LeanASP.Formula.eval I a
+  | ∀ {α : Type} [inst : DecidableEq α] (I : LeanASP.Interp α) (a a_1 : LeanASP.Formula α),
+  LeanASP.Formula.eval I (LeanASP.Formula.conj a a_1) = (LeanASP.Formula.eval I a && LeanASP.Formula.eval I a_1)
+  | ∀ {α : Type} [inst : DecidableEq α] (I : LeanASP.Interp α) (a a_1 : LeanASP.Formula α),
+  LeanASP.Formula.eval I (LeanASP.Formula.disj a a_1) = (LeanASP.Formula.eval I a || LeanASP.Formula.eval I a_1)
+  | ∀ {α : Type} [inst : DecidableEq α] (I : LeanASP.Interp α) (a a_1 : LeanASP.Formula α),
+  LeanASP.Formula.eval I (LeanASP.Formula.imp a a_1) = (!LeanASP.Formula.eval I a || LeanASP.Formula.eval I a_1)
+  | ∀ {α : Type} [inst : DecidableEq α] (I : LeanASP.Interp α) (a a_1 : LeanASP.Formula α),
+  LeanASP.Formula.eval I (LeanASP.Formula.iff a a_1) = (LeanASP.Formula.eval I a == LeanASP.Formula.eval I a_1)
+  -- 18075161049255855204
+
+def LeanASP.htEval : {α : Type} → [DecidableEq α] → LeanASP.Interp α → LeanASP.Interp α → LeanASP.Formula α → Bool
+  | ∀ {α : Type} [inst : DecidableEq α] (H T : LeanASP.Interp α) (a : α),
+  LeanASP.htEval H T (LeanASP.Formula.atom a) = decide (a ∈ H)
+  | ∀ {α : Type} [inst : DecidableEq α] (H T : LeanASP.Interp α), LeanASP.htEval H T LeanASP.Formula.fls = false
+  | ∀ {α : Type} [inst : DecidableEq α] (H T : LeanASP.Interp α) (a : LeanASP.Formula α),
+  LeanASP.htEval H T (LeanASP.Formula.neg a) = !LeanASP.Formula.eval T a
+  | ∀ {α : Type} [inst : DecidableEq α] (H T : LeanASP.Interp α) (a a_1 : LeanASP.Formula α),
+  LeanASP.htEval H T (LeanASP.Formula.conj a a_1) = (LeanASP.htEval H T a && LeanASP.htEval H T a_1)
+  | ∀ {α : Type} [inst : DecidableEq α] (H T : LeanASP.Interp α) (a a_1 : LeanASP.Formula α),
+  LeanASP.htEval H T (LeanASP.Formula.disj a a_1) = (LeanASP.htEval H T a || LeanASP.htEval H T a_1)
+  | ∀ {α : Type} [inst : DecidableEq α] (H T : LeanASP.Interp α) (a a_1 : LeanASP.Formula α),
+  LeanASP.htEval H T (LeanASP.Formula.imp a a_1) =
+    ((!LeanASP.htEval H T a || LeanASP.htEval H T a_1) && (!LeanASP.Formula.eval T a || LeanASP.Formula.eval T a_1))
+  | ∀ {α : Type} [inst : DecidableEq α] (H T : LeanASP.Interp α) (a a_1 : LeanASP.Formula α),
+  LeanASP.htEval H T (LeanASP.Formula.iff a a_1) =
+    (LeanASP.htEval H T a == LeanASP.htEval H T a_1 && LeanASP.Formula.eval T a == LeanASP.Formula.eval T a_1)
+  -- 10762564892168220047
+
+def LeanASP.HTModels : {α : Type} → [DecidableEq α] → LeanASP.Interp α → LeanASP.Interp α → List (LeanASP.Formula α) → Prop :=
+  fun {α} [DecidableEq α] H T Γ => ∀ (φ : LeanASP.Formula α), φ ∈ Γ → LeanASP.htEval H T φ = true
+  -- 4337609881026300122
+
+def LeanASP.IsEquilibrium : {α : Type} → [DecidableEq α] → List (LeanASP.Formula α) → LeanASP.Interp α → Prop :=
+  fun {α} [DecidableEq α] Γ T =>
+  LeanASP.HTModels T T Γ ∧
+    ∀ (H : LeanASP.Interp α), (∀ (x : α), x ∈ H → x ∈ T) → LeanASP.HTModels H T Γ → ∀ (x : α), x ∈ T → x ∈ H
+  -- 11530444757531924840
+
+def LeanASP.Formula.ours : LeanASP.Formula Value → Formula
+  | ∀ (a : Value), LeanASP.Formula.ours (LeanASP.Formula.atom a) = Formula.atom a
+  | LeanASP.Formula.ours LeanASP.Formula.fls = Formula.no
+  | ∀ (φ : LeanASP.Formula Value), LeanASP.Formula.ours (LeanASP.Formula.neg φ) = Formula.not (LeanASP.Formula.ours φ)
+  | ∀ (φ ψ : LeanASP.Formula Value),
+  LeanASP.Formula.ours (LeanASP.Formula.conj φ ψ) = Formula.both (LeanASP.Formula.ours φ) (LeanASP.Formula.ours ψ)
+  | ∀ (φ ψ : LeanASP.Formula Value),
+  LeanASP.Formula.ours (LeanASP.Formula.disj φ ψ) = Formula.either (LeanASP.Formula.ours φ) (LeanASP.Formula.ours ψ)
+  | ∀ (φ ψ : LeanASP.Formula Value),
+  LeanASP.Formula.ours (LeanASP.Formula.imp φ ψ) = Formula.imp (LeanASP.Formula.ours φ) (LeanASP.Formula.ours ψ)
+  | ∀ (φ ψ : LeanASP.Formula Value),
+  LeanASP.Formula.ours (LeanASP.Formula.iff φ ψ) =
+    Formula.both (Formula.imp (LeanASP.Formula.ours φ) (LeanASP.Formula.ours ψ))
+      (Formula.imp (LeanASP.Formula.ours ψ) (LeanASP.Formula.ours φ))
+  -- 3659494257206419759
+
+program Grounding.ground : Grounding.Task → Except String Grounding.Task
+  -- 13991463054744245152
+
+inductive Grounding.Conflict.Part : Type
+  | Grounding.Conflict.Part.mk : Nat → List (String × Term) → Conflict.Part
+  -- 14844501288869312687
+
+inductive Grounding.Conflict.Evidence : Type
+  | Grounding.Conflict.Evidence.mk : Grounding.Task → Cert.Certificate → Conflict.Evidence
+  -- 14844501288869312687
+
+program Grounding.Conflict.checkConflict : Grounding.Task → List Conflict.Part → Conflict.Evidence → List Conflict.Evidence → Except String (List (List Value))
+  -- 8231776338532126022
+
+def Grounding.Term.preds : Term → Option (List Pred)
+  | ∀ (name : String), Term.preds (Term.val (Value.fn name [])) = none
+  | ∀ (v : Value), (∀ (name : String), v = Value.fn name [] → False) → Term.preds (Term.val v) = some [predOf v]
+  | ∀ (name : String), Term.preds (Term.fn name []) = none
+  | ∀ (f : String) (ts : List Term), (ts = [] → False) → Term.preds (Term.fn f ts) = some [(f, List.length ts)]
+  | ∀ (ts : List Term), Term.preds (Term.pool ts) = Term.predsAll ts
+  | ∀ (t : Term),
+  Term.preds (Term.neg t) =
+    match Term.preds t with
+    | some ps =>
+      if (List.all ps fun x => decide (Prod.fst x ≠ "")) = true then
+        some (List.map (fun p => (flipName (Prod.fst p), Prod.snd p)) ps)
+      else none
+    | none => none
+  | ∀ (x : Term),
+  (∀ (name : String), x = Term.val (Value.fn name []) → False) →
+    (∀ (v : Value), x = Term.val v → False) →
+      (∀ (name : String), x = Term.fn name [] → False) →
+        (∀ (f : String) (ts : List Term), x = Term.fn f ts → False) →
+          (∀ (ts : List Term), x = Term.pool ts → False) → (∀ (t : Term), x = Term.neg t → False) → Term.preds x = none
+  -- 12785263140233277312
+
+def Grounding.Conflict.isSigns : Rule → Bool :=
+  fun r =>
+  match r with
+  |
+  { head := Head.constraint, body := [Lit.atom Sign.pos a, Lit.atom Sign.pos (Term.neg b)], aggs := [], conds := [] } =>
+    Term.vars a == Term.vars b && Option.isSome (Term.preds a) && Term.preds a == Term.preds b
+  | x => false
+  -- 1032758897151394370
+
+def Grounding.Conflict.sharesBounds : Rule → Option Term → Option Term → Bool :=
+  fun r lower upper =>
+  List.all (boundVars lower ++ boundVars upper) fun x =>
+    List.contains (varsOf (Rule.body r) ++ List.flatMap (fun a => guardVars (Agg.guards a)) (Rule.aggs r)) x
+  -- 6839322712552182354
+
+def Grounding.Conflict.isPart : Rule → Bool :=
+  fun r =>
+  match Rule.head r with
+  | Head.constraint => !Conflict.isSigns r
+  | Head.choice lower elements upper =>
+    (Option.isSome lower || Option.isSome upper) && Conflict.sharesBounds r lower upper
+  | x => false
+  -- 16376446384400643718
+
+def Grounding.Conflict.loose : Rule → Option Rule :=
+  fun r =>
+  if Conflict.isPart r = true then
+    match Rule.head r with
+    | Head.choice lower es upper =>
+      some { head := Head.choice none es none, body := Rule.body r, aggs := Rule.aggs r, conds := Rule.conds r }
+    | x => none
+  else some r
+  -- 14483605009112300849
+
+def Grounding.Conflict.areValues : Rule → List (String × Term) → Bool :=
+  fun r values =>
+  List.all values fun x =>
+    match x with
+    | (x, v) => List.contains (Rule.globals r) x && List.isEmpty (Term.vars v)
+  -- 1253483197652682233
+
+def Grounding.Conflict.narrow : Rule → List (String × Term) → Rule :=
+  fun r values =>
+  { head := Rule.head r,
+    body :=
+      Rule.body r ++
+        List.map
+          (fun x =>
+            match x with
+            | (x, v) => Lit.cmp (Term.var x) Rel.eq v)
+          values,
+    aggs := Rule.aggs r, conds := Rule.conds r }
+  -- 6961790197777419526
+
+def Grounding.Conflict.Part.rule : Program → Conflict.Part → Option Rule :=
+  fun P p =>
+  match P[Conflict.Part.place p]? with
+  | some r =>
+    if (Conflict.isPart r && Conflict.areValues r (Conflict.Part.values p)) = true then
+      some (Conflict.narrow r (Conflict.Part.values p))
+    else none
+  | none => none
+  -- 1906490161391729140
+
+def Grounding.Conflict.only : Program → List Conflict.Part → Program :=
+  fun P parts => List.filterMap Conflict.loose P ++ List.filterMap (Conflict.Part.rule P) parts
+  -- 11313324274787249000
+
+program Grounding.Conflict.checkClash : Grounding.Task → List Conflict.Part → Conflict.Evidence → Except String Unit
+  -- 16259644779924884029
+
+522 parts that Lean has made
+  -- 16392548701283411724

@@ -114,14 +114,18 @@ impl App {
         self.out.flush()?;
         self.watch.rest(Some(self.printer.clone()));
         if let Some(file) = &self.proof {
-            if solving.search.has_proof() {
+            let is_complete = solving.search.has_proof();
+            if is_complete || solving.search.has_answers() {
                 let written = std::fs::File::create(file).and_then(|mut it| solving.search.write_proof(&mut it));
                 written.map_err(|error| format!("{file}: {error}"))?;
+                if !is_complete && !self.is_quiet {
+                    eprintln!("the proof is only about the answers that were found, since there may be more; with 0, this finds all");
+                }
             } else if !self.is_quiet {
                 if solving.outcome.is_exhausted {
                     eprintln!("no proof is written, since there is none for consequences and projected answers yet");
                 } else {
-                    eprintln!("no proof is written, since there may be more answers; with 0, this finds all");
+                    eprintln!("no proof is written, since the search ended before it found an answer that one could be about");
                 }
             }
         }

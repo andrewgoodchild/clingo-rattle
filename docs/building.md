@@ -53,6 +53,14 @@ This runs all of the suites below at once, in less than a minute, and says which
 
 `venv/bin/python tests/proof.py build/clingo` has the Lean checker read our proofs for random programs, and compares the answers that it confirms with official clingo's. It also adds constraints until no answer is left. Some programs are hard enough that the solver forgets and shortens clauses. It tries damaged and forged proofs too, and fails if one is accepted with other answers than clingo's.
 
+`venv/bin/python tests/solve.py build/clingo` runs `groundcheck --solve` with our solver, and compares the answers, costs and shown atoms with official clingo's. Then it puts solvers in its place that leave out or invent answers, claim too much, change the ground program or crash, and fails if anything untrue is printed as checked.
+
+`venv/bin/python tests/why.py build/clingo` has `groundcheck --why` explain random programs without answers, and official clingo confirm that the parts clash and that each is needed. It also does this with solvers that lie.
+
+`venv/bin/python tests/grounder.py` has `groundcheck --ground` ground random programs of every kind, and official clingo find the answers of the result. It fails if an answer or a cost differs, or if more than about 1 in 50 programs are refused.
+
+`tests/kernel.py` has a second kernel, nanoda, check the theorems of `groundcheck`, and Lean's own go through all modules again. It also makes sure that nanoda refuses a wrong proof and an extra axiom. And it compares what the theorems say, with each definition that this rests on, with [`statements.txt`](../tests/statements.txt), so that none can be weakened by mistake. After a change that is meant, `tests/kernel.py --update` writes that file again, and `git diff` shows what is different. It needs only Lean.
+
 `tests/upstream.py CLINGO_SOURCE --lua LUA_SOURCE` builds clingo's own program, Python module and C++ tests on our library, and runs clingo's own tests: 114 programs for the command, the 10 modules of Python tests, and the C++ tests of the library. All pass. The slowest, `lua/conformant3`, takes about 25 seconds. Clingo's examples were compared by hand, and give the same results, except that one was too slow for both after four minutes. Those that need a window or a network weren't tried.
 
 `tests/features.py CLINGO` compares both on a list of small programs, one or more for each part of the language, and `--messages` shows where only the wording of a message differs.

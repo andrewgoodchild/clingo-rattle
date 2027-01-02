@@ -6,6 +6,7 @@ import Grounding.Semantics
 `AGround.Stable` says that an answer is closed under the rules, and that no smaller set is. The checker works with
 `Ground.Stable` instead: an answer has the atoms that the rules derive. This shows that the two are the same if no
 aggregate depends on the head of its own rule. Then it doesn't matter either that aggregates are read in the answer.
+`Formulas.lean` compares with the definitions in papers, for all programs.
 -/
 
 namespace Grounding

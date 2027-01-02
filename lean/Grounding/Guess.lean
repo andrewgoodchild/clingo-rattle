@@ -123,19 +123,19 @@ partial def settle (rules : List (Nat × Rule)) (g : Guess) (limit rounds : Nat)
     throw s!"it needs atoms that the ground program doesn't have, such as {(repr new.toList.head?).pretty}"
   settle rules { g with table := Table.of J } limit (rounds - 1)
 
-def guess (P : Program) (hint : List Value) : Except String Guess := do
+/-- `hint` has the atoms that matter, or some of them. Any others are found, up to the limits. -/
+def guess (P : Program) (hint : List Value) (limit := 2 * hint.length + 10000) (rounds := 100) : Except String Guess := do
   let ranks := ranksOf P
   let levels := (P.zipIdx 1).foldl (init := (Std.HashMap.emptyWithCapacity : Std.HashMap Nat (List (Nat × Rule))))
     fun m (r, n) => match r.headPreds with
       | [] => m
       | p :: _ => let l := ranks.getD p 0; m.insert l ((n, r) :: m.getD l [])
   let mut g : Guess := ⟨Table.of (Std.HashSet.ofList hint), ∅, fun p => ranks.getD p 0⟩
-  let limit := 2 * hint.length + 10000
   for l in List.range (ranks.size + 1) do
     match levels[l]? with
     | none => pure ()
     | some rules =>
-      let (g', found) ← settle rules.reverse g limit 100
+      let (g', found) ← settle rules.reverse g limit rounds
       let K := g.K
       -- What a lower level settled needs no second look.
       let sure := (found.filter (settles g'.table.J g'.rank)).map fun r =>

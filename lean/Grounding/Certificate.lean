@@ -95,7 +95,14 @@ inductive Goal where
   | optimum
   /-- Just these answers are optimal. -/
   | optima
+  /-- These are answers, and there may be others, and better ones. -/
+  | some
 deriving Repr, DecidableEq
+
+/-- Whether the answers are optimal. -/
+def Goal.isBest : Goal → Bool
+  | .optimum | .optima => true
+  | .all | .some => false
 
 /-- The variables after those of the key. -/
 structure Tallies where
@@ -2481,17 +2488,18 @@ theorem sorted_spec : ∀ {ps : List Int}, sorted ps = true → ps.Pairwise (· 
     · have := (List.pairwise_cons.1 ih).1 r hr
       omega
 
-/-- What the first answer costs is the limit. It is `none` if the goal is to find all answers, or if there is none. -/
+/-- What the first answer costs is the limit. It is `none` if the goal isn't about costs, or if there is no answer. -/
 def limitOf (L : List Value) (ps : List Int) (c : Certificate) : Option Limit :=
   match c.goal, c.answers with
-  | .all, _ | _, [] => none
+  | .all, _ | .some, _ | _, [] => none
   | g, A :: _ =>
     let S := Std.HashSet.ofList A
     some ⟨ps.map fun p => let items := itemsAt p L; (items, paidIn S items), g = .optimum⟩
 
-/-- Whether the priorities are in order, and the answers are as the goal has it: one, or some that cost the same. -/
+/-- Whether the priorities are in order, and the answers are as the goal has it: one, or some that cost the same. If the
+goal is only that these are answers, then there has to be one. -/
 def goalOk (L : List Value) (ps : List Int) (limit : Option Limit) (c : Certificate) : Bool :=
-  c.goal = .all || sorted ps && (L.all fun a => match costParts a with
+  c.goal = .all || c.goal = .some && !c.answers.isEmpty || c.goal.isBest && sorted ps && (L.all fun a => match costParts a with
     | some (_, p, _) => ps.contains p
     | none => true) && match limit with
     | none => false
@@ -2511,7 +2519,8 @@ theorem Certificate.versions_spec (c : Certificate) {limit : Option Limit} {m : 
   obtain ⟨_, _, hs⟩ := hs
   exact formsOf_spec hs
 
-/-- The answers of a ground program are those that this certificate lists, each once, and others that cost too much. -/
+/-- The answers of a ground program are those that this certificate lists, each once, and others that cost too much. If the
+goal is only that these are answers, then it says nothing about others. -/
 def checkGround (F : AFGround) (c : Certificate) : Except String Unit :=
   let ix := Index.of F c.key
   let answers := c.answers.toArray
@@ -2523,6 +2532,7 @@ def checkGround (F : AFGround) (c : Certificate) : Except String Unit :=
     .error s!"this isn't an answer: {(repr A).pretty 160}"
   else if !distinct (c.answers.map (row L)) ∅ then .error "the proof has an answer twice"
   else if !goalOk L ps limit c then .error "the proof's answers don't all cost the same, or there is none"
+  else if c.goal = .some then .ok ()
   else if let some x := c.clauses.find? fun x => !clauseOk c.key c.tallies F ix limit versions answers x then
     .error s!"this clause of the proof isn't justified: {(repr x).pretty 160}"
   else if LRAT.check c.proof c.cnf then .ok () else .error "the proof's last part isn't right"
@@ -2534,8 +2544,8 @@ theorem checkGround_sound {F : AFGround} {c : Certificate} (h : checkGround F c 
     (∀ A ∈ c.answers, F.Stable (· ∈ A)) ∧
     c.answers.Pairwise (fun A B => ¬ ∀ a, a ∈ A ↔ a ∈ B) ∧
     goalOk (atomsOf F) (prioritiesOf (atomsOf F)) (limitOf (atomsOf F) (prioritiesOf (atomsOf F)) c) c = true ∧
-    ∀ I : Model, F.Stable I → (∃ A ∈ c.answers, Is I A) ∨
-      ∃ m, limitOf (atomsOf F) (prioritiesOf (atomsOf F)) c = some m ∧ m.Beyond I := by
+    (c.goal ≠ .some → ∀ I : Model, F.Stable I → (∃ A ∈ c.answers, Is I A) ∨
+      ∃ m, limitOf (atomsOf F) (prioritiesOf (atomsOf F)) c = some m ∧ m.Beyond I) := by
   simp only [checkGround] at h
   split at h
   · cases h
@@ -2546,23 +2556,25 @@ theorem checkGround_sound {F : AFGround} {c : Certificate} (h : checkGround F c 
   split at h
   · cases h
   next hg =>
-  split at h
-  · cases h
-  next hc =>
-  split at h
-  case isFalse => cases h
-  next hl =>
   have ha := Option.eq_none_iff_forall_ne_some.2 ha
-  have hc := Option.eq_none_iff_forall_ne_some.2 hc
-  simp only [List.find?_eq_none, Bool.not_eq_true', Bool.not_eq_false] at ha hc hd hg
-  refine ⟨fun A hA => ?_, ?_, hg, fun I st => Classical.byContradiction fun other => ?_⟩
+  simp only [List.find?_eq_none, Bool.not_eq_true', Bool.not_eq_false] at ha hd hg
+  refine ⟨fun A hA => ?_, ?_, hg, fun hs I st => Classical.byContradiction fun other => ?_⟩
   · exact isAnswer_sound (ha A hA)
   · refine (List.pairwise_map.1 (distinct_spec hd).1).imp fun ne same => ne ?_
     simp only [row]
     refine List.map_congr_left fun a _ => ?_
     rw [Bool.eq_iff_iff]
     simp [same a]
-  · have un := LRAT.check_sound _ _ hl fun v => decide (value c.key c.tallies I v)
+  · rw [if_neg hs] at h
+    split at h
+    · cases h
+    next hc =>
+    split at h
+    case isFalse => cases h
+    next hl =>
+    have hc := Option.eq_none_iff_forall_ne_some.2 hc
+    simp only [List.find?_eq_none, Bool.not_eq_true', Bool.not_eq_false] at hc
+    have un := LRAT.check_sound _ _ hl fun v => decide (value c.key c.tallies I v)
     simp only [CNF.eval, Certificate.cnf, Array.all_eq_false', List.mem_toArray, List.mem_map] at un
     obtain ⟨_, ⟨x, hx, rfl⟩, un⟩ := un
     rcases clauseOk_sound (fun m hm n fs => c.versions_spec hm) (hc x hx) st with ⟨l, hl, h⟩ | ⟨A, hA, h⟩ | h
@@ -2666,8 +2678,10 @@ structure Shown (P : Task) (c : Certificate) : Prop where
   distinct : c.answers.Pairwise fun A B => ¬ ∀ a, a ∈ plainAtoms A ↔ a ∈ plainAtoms B
   /-- There is no other, if that is the goal. -/
   all : c.goal = .all → ∀ I, P.rules.Stable I → ∃ A ∈ c.answers, Is I (plainAtoms A)
-  /-- Otherwise, there is one, and each is optimal. -/
-  optimal : c.goal ≠ .all → c.answers ≠ [] ∧ ∀ A ∈ c.answers, P.Optimal (· ∈ plainAtoms A)
+  /-- There is one, and each is optimal, if the goal is about that. -/
+  optimal : c.goal.isBest = true → c.answers ≠ [] ∧ ∀ A ∈ c.answers, P.Optimal (· ∈ plainAtoms A)
+  /-- There is one, if the goal is only that these are answers. -/
+  found : c.goal = .some → c.answers ≠ []
   /-- No other is optimal, if that is the goal. -/
   optima : c.goal = .optima → ∀ I, P.Optimal I → ∃ A ∈ c.answers, Is I (plainAtoms A)
 
@@ -2698,11 +2712,13 @@ theorem checkAnswers_shown {P Q : Task} {c : Certificate} (h : checkAnswers P Q 
   have answers : ∀ A ∈ c.answers, P.rules.Stable (· ∈ plainAtoms A) := fun A hA =>
     noCosts_eq A ▸ (Task.stable_noCosts hP (listed A hA)).1
   -- What follows once there is a limit, which is what the first answer costs.
-  have limit : c.goal ≠ .all → ∃ A₀ ∈ c.answers, ps.Pairwise (· > ·) ∧ (∀ J p, p ∉ ps → paid J (itemsAt p L) = 0) ∧
+  have limit : c.goal.isBest = true → ∃ A₀ ∈ c.answers, ps.Pairwise (· > ·) ∧ (∀ J p, p ∉ ps → paid J (itemsAt p L) = 0) ∧
       limitOf L ps c = some ⟨ps.map fun p => (itemsAt p L, paid (· ∈ A₀) (itemsAt p L)), c.goal = .optimum⟩ ∧
       ∀ A ∈ c.answers, ∀ p ∈ ps, paid (· ∈ A) (itemsAt p L) = paid (· ∈ A₀) (itemsAt p L) := by
     intro hg
-    simp only [goalOk, hg, decide_false, Bool.false_or, Bool.and_eq_true] at h3
+    have n1 : c.goal ≠ .all := fun e => by simp [e, Goal.isBest] at hg
+    have n2 : c.goal ≠ .some := fun e => by simp [e, Goal.isBest] at hg
+    simp only [goalOk, n1, n2, hg, decide_false, Bool.false_and, Bool.true_and, Bool.false_or, Bool.and_eq_true] at h3
     obtain ⟨⟨h5, h6⟩, h7⟩ := h3
     cases hA : c.answers with
     | nil =>
@@ -2737,7 +2753,7 @@ theorem checkAnswers_shown {P Q : Task} {c : Certificate} (h : checkAnswers P Q 
           have := List.all_eq_true.1 (List.all_eq_true.1 h7 A hA') _ (List.mem_map_of_mem hp)
           simpa [paidIn_eq] using this
   -- Every answer is one of those listed, or costs as much as they do, or more.
-  have reach : c.goal ≠ .all → ∃ A₀ ∈ c.answers, ps.Pairwise (· > ·) ∧ (∀ J p, p ∉ ps → paid J (itemsAt p L) = 0) ∧
+  have reach : c.goal.isBest = true → ∃ A₀ ∈ c.answers, ps.Pairwise (· > ·) ∧ (∀ J p, p ∉ ps → paid J (itemsAt p L) = 0) ∧
       (∀ A ∈ c.answers, ∀ p, paid (· ∈ A) (itemsAt p L) = paid (· ∈ A₀) (itemsAt p L)) ∧
       ∀ J, P.costed.Stable J → (∃ A ∈ c.answers, Is J A) ∨ reaches (c.goal = .optimum)
         (ps.map fun p => (paid (· ∈ A₀) (itemsAt p L), paid J (itemsAt p L))) = true := by
@@ -2747,12 +2763,12 @@ theorem checkAnswers_shown {P Q : Task} {c : Certificate} (h : checkAnswers P Q 
     · by_cases hp : p ∈ ps
       · exact h8 A hA p hp
       · rw [h6 _ p hp, h6 _ p hp]
-    · refine (h4 J ((toF J).1 st)).imp_right ?_
+    · refine (h4 (fun e => by simp [e, Goal.isBest] at hg) J ((toF J).1 st)).imp_right ?_
       rintro ⟨m, hm, hb⟩
       rw [h7] at hm
       cases hm
       simpa [Limit.Beyond, List.map_map, Function.comp_def] using hb
-  refine ⟨?_, ?_, answers, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, answers, ?_, ?_, ?_, fun hg => ?_, ?_⟩
   · intro I st p
     obtain ⟨h5, h6⟩ := full I st
     exact ⟨_, h6 ▸ cost _ h5 p⟩
@@ -2780,7 +2796,7 @@ theorem checkAnswers_shown {P Q : Task} {c : Certificate} (h : checkAnswers P Q 
     exact iff_of_eq (congrFun this a)
   · intro hg I st
     obtain ⟨h5, _⟩ := full I st
-    rcases h4 _ ((toF _).1 h5) with ⟨A, hA, h⟩ | ⟨m, hm, _⟩
+    rcases h4 (by simp [hg]) _ ((toF _).1 h5) with ⟨A, hA, h⟩ | ⟨m, hm, _⟩
     · exact ⟨A, hA, back st h⟩
     · simp [limitOf, hg] at hm
   · intro hg
@@ -2799,12 +2815,14 @@ theorem checkAnswers_shown {P Q : Task} {c : Certificate} (h : checkAnswers P Q 
       · have e : P.full I = (· ∈ B) := funext fun a => propext (h a)
         exact reaches_self fun p _ => by rw [e, h7 B hB]
       · cases hgo : c.goal with
-        | all => exact absurd hgo hg
+        | all => simp [hgo, Goal.isBest] at hg
+        | some => simp [hgo, Goal.isBest] at hg
         | optimum => simpa [hgo] using h
         | optima => exact reaches_ties (by simpa [hgo] using h)
+  · intro e
+    simp [goalOk, hg, e, Goal.isBest] at h3
   · intro hg I ⟨st, best⟩
-    have hne : c.goal ≠ .all := by simp [hg]
-    obtain ⟨A₀, hA₀, h5, h6, _, h8⟩ := reach hne
+    obtain ⟨A₀, hA₀, h5, h6, _, h8⟩ := reach (by simp [hg, Goal.isBest])
     obtain ⟨h9, h10⟩ := full I st
     rcases h8 _ h9 with ⟨A, hA, h⟩ | h
     · exact ⟨A, hA, back st h⟩
@@ -2833,10 +2851,18 @@ theorem checkAnswers_empty {P Q : Task} {c : Certificate} (h : checkAnswers P Q 
   by_cases hg : c.goal = .all
   · obtain ⟨A, hA, _⟩ := (checkAnswers_shown h).all hg I st
     simp [he] at hA
-  · exact ((checkAnswers_shown h).optimal hg).1 he
+  · cases hgo : c.goal with
+    | all => exact hg hgo
+    | some => exact (checkAnswers_shown h).found hgo he
+    | optimum | optima => exact ((checkAnswers_shown h).optimal (by simp [hgo, Goal.isBest])).1 he
+
+/-- If it is only about some answers, then there is one, and each that it lists is one. -/
+theorem checkAnswers_some {P Q : Task} {c : Certificate} (h : checkAnswers P Q c = .ok ()) (hg : c.goal = .some) :
+    c.answers ≠ [] ∧ ∀ A ∈ c.answers, P.rules.Stable (· ∈ plainAtoms A) :=
+  ⟨(checkAnswers_shown h).found hg, (checkAnswers_shown h).answers⟩
 
 /-- If it is about one optimal answer, then the program has that answer, and none that is better. -/
-theorem checkAnswers_optimum {P Q : Task} {c : Certificate} (h : checkAnswers P Q c = .ok ()) (hg : c.goal ≠ .all) :
+theorem checkAnswers_optimum {P Q : Task} {c : Certificate} (h : checkAnswers P Q c = .ok ()) (hg : c.goal.isBest = true) :
     c.answers ≠ [] ∧ ∀ A ∈ c.answers, P.Optimal (· ∈ plainAtoms A) :=
   (checkAnswers_shown h).optimal hg
 
@@ -2847,6 +2873,6 @@ theorem checkAnswers_optima {P Q : Task} {c : Certificate} (h : checkAnswers P Q
   refine ⟨s.optima hg I, ?_⟩
   rintro ⟨A, hA, e⟩
   rw [show I = (· ∈ plainAtoms A) from funext fun a => propext (e a)]
-  exact (s.optimal (by simp [hg])).2 A hA
+  exact (s.optimal (by simp [hg, Goal.isBest])).2 A hA
 
 end Grounding.Cert

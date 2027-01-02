@@ -354,10 +354,21 @@ impl Log {
         is_used
     }
 
-    /// Writes the proof, if there is one.
+    /// Whether it has an answer that a proof could list.
+    pub fn has_answers(&self, goal: &Goal) -> bool {
+        match goal {
+            Goal::Optimum(best) => best.is_some(),
+            _ => (0..self.len()).any(|it| self.step(it).0 == ANSWER),
+        }
+    }
+
+    /// Writes the proof. If the search hasn't come to its end, then it only says that the answers found so far are answers.
     pub fn write(&self, meanings: &[Meaning], lists: &[Vec<usize>], names: &Names, goal: &Goal, file: &mut dyn Write) -> Result<()> {
-        let Some(end) = self.end() else { return Ok(()) };
-        let is_used = self.used(end);
+        let end = self.end();
+        let is_used = match end {
+            Some(end) => self.used(end),
+            None => vec![false; self.len()],
+        };
 
         // The clauses with other reasons come first, so that the rest is as LRAT has it.
         let mut place = vec![0u32; self.len()];
@@ -401,6 +412,7 @@ impl Log {
 
         let mut out = Text { file: Some(file), text: Vec::with_capacity(2 * FULL) };
         out.add(match goal {
+            _ if end.is_none() => "goal some\n",
             Goal::All | Goal::Optimum(None) => "goal all\n",
             Goal::Optimum(Some(_)) => "goal optimum\n",
             Goal::Optima => "goal optima\n",
@@ -678,7 +690,8 @@ impl Writer<'_> {
         for atom in self.atoms.all.iter() {
             match self.names.hidden.of(*atom) {
                 Hidden::No => {
-                    if self.names.costs.binary_search_by_key(atom, |it| it.0).is_ok() {
+                    // That of a cost is as in `:~. [1@0]`, also if the search ignores what answers cost.
+                    if self.names.atoms[*atom].starts_with('[') {
                         out.add(":~.");
                         out.add(&self.names.atoms[*atom]);
                     } else {

@@ -11,6 +11,8 @@ $ lean/.lake/build/bin/groundcheck cases/trains.lp trains.ground trains.proof
 ACCEPTED: the proof's answer is optimal, and costs 44@0
 ```
 
+`groundcheck --solve build/clingo cases/trains.lp` does all of that at once, and prints the timetable too.
+
 `python3 tests/cases.py` does that for all but the largest, and `--long` for that one, too.
 
 | Case | Result | Finding it | Proof | Checking it |
