@@ -28,7 +28,7 @@ A program with disjunctions such as `a ; b :- c.` goes to `minimal::check(rules,
 
 ## What isn't proved
 
-- **That no answer is missing, or better.** `UNSATISFIABLE`, that there are no more models, and `OPTIMUM FOUND` rest on the search alone, unless you have `groundcheck` read the proof that `--proof` writes, as below.
+- **That no answer is missing, or better.** `UNSATISFIABLE`, that there are no more models, and `OPTIMUM FOUND` rest on the search alone, unless you use `groundcheck`, as below.
 - **The parser and the grounder.** The proof is about the ground program that they give. `groundcheck`, below, can check the grounder's work on one program at a time.
 - **What `#show` prints.** Only which atoms are true is checked, and not which of them, or which terms, are shown.
 - **How aggregates become rules.** The checkers in `stable` and `minimal` know no aggregates. The grounder turns each into ordinary rules over hidden atoms, which `--text` doesn't show. That `#max` is at least 3 says that some element counts whose first term is at least 3, so `#min` and `#max` become a `#count` of such elements that has to be at least 1. `--text` prints them that way, where clingo prints `3<=#max{..}`. `groundcheck` reads both, and `aggWays_spec` in [`Aggregate.lean`](../lean/Grounding/Aggregate.lean) proves that they say the same, from the proof in [`Order.lean`](../lean/Grounding/Order.lean) that any two terms are in order. For `N = #max{..}` each possible value has such a list, so many values make for a long text: 11 MB for 1,000 of them, whose proof takes 17 seconds to check. Only `groundcheck` with a proof from `--proof` covers this step, since it checks the answers themselves.
@@ -37,6 +37,35 @@ A program with disjunctions such as `a ; b :- c.` goes to `minimal::check(rules,
 - **The ARM64 machine code.** It comes from one of the two compilers in our fork of [`xymoxy/rattle`](https://github.com/xymoxy/rattle), as [Building](building.md#building) says. What both write is tested and not proved.
 
 `tests/compare.py` covers these by comparison with official clingo.
+
+## Printing only what is checked
+
+`groundcheck --solve SOLVER PROGRAM [OPTION ..]` does all that the next sections explain in one step:
+
+```
+$ lean/.lake/build/bin/groundcheck --solve build/clingo cases/roster.lp
+Answer: 1
+works(ana,1,day) works(ana,2,night) ..
+Costs: 9@0
+CHECKED: this answer is optimal, and costs 9@0
+```
+
+It reads the program itself, has the solver write a proof and a ground program, and throws away all else that the solver prints, except for messages on stderr. The answers that it prints come from the proof, after they were checked. So the solver isn't trusted at all, nor is the compiler that built it. If something in it is wrong, then this says `REFUSED` or `UNDECIDED`, and shows no answer. `tests/solve.py` tries that with solvers that lie.
+
+- **The options** are the solver's own, such as `0` for all answers or `--opt-mode=optN`. None of them can make the result wrong, since it is always about the program in the file. `-c` would change that program, so it is an error.
+- **A search that stops early** has a proof as well, which only says that these are answers. `checkAnswers_some` in [`Certificate.lean`](../lean/Grounding/Certificate.lean) is the theorem. The result then says that there may be others, and better ones if they have costs.
+- **`#show p/n.`** picks the atoms that are printed. [`Select.lean`](../lean/Grounding/Select.lean) reads these statements, and can only leave out atoms. No theorem says that it reads them as clingo does. Terms from `#show t : body.` are left out, with a note.
+- **It takes longer,** as the solver runs twice, and checking can take as long as the search. It refuses the parts of the language that `groundcheck` doesn't know.
+
+## What is left to trust
+
+With `--solve`, these are left:
+
+- **What a program means,** in [`Semantics.lean`](../lean/Grounding/Semantics.lean) and [`Syntax.lean`](../lean/Grounding/Syntax.lean). The tests compare with official clingo, which doesn't prove that clingo does the same with every rule.
+- **That your program was read as you mean it.** [`--show`](#seeing-what-the-checker-has-read) prints what was read. Whether the rules describe your problem is something that only you can tell.
+- **Lean's logic.** The theorems use only its three standard axioms. `tests/kernel.py` has [nanoda](https://github.com/ammkrn/nanoda_lib), a kernel in Rust, check them and all that they use from Lean's library, so a mistake in Lean's own kernel would have to be in both.
+- **Lean's compiler,** which made the program `groundcheck` from the functions that the theorems are about, and its runtime and the computer below it. No second kernel helps with that.
+- **About 40 lines in [`Main.lean`](../lean/Main.lean)** that read the files, call the checker and print what it accepted.
 
 ## Checking the grounding
 
@@ -56,7 +85,7 @@ The theorem is `checkTask_sound` in [`Cost.lean`](../lean/Grounding/Cost.lean): 
 - **A condition in a body** `a :- b(X) : c(X).` is, in `Semantics.lean`, an aggregate over the instances of `c`. [`Conditional.lean`](../lean/Grounding/Conditional.lean) proves that this means what it should: for each `X`, if `c(X)` holds, then `b(X)` does.
 - **It may refuse a correct grounding**, if it was simplified in a way that the checker doesn't know. In random tests this happens with about 1 in 30 of clingo's.
 - **It takes clingo's output too**, from `clingo --text`, for the same language. A program with `_` can fail, since clingo may add atoms of its own for it; name the variable instead. Where a condition starts with `-a`, clingo writes `:-a`, which neither clingo nor the checker reads as a condition; a space after the `:` helps. For a choice whose lower bound is above its upper one, clingo 5.8.3 prints no bounds, and the checker refuses that. It also can't read what clingo writes as `#delayed` for an aggregate such as `#count` or `#sum` in a head, or for a condition in a body that depends on its rule's own head. Of the programs in [`tests/programs`](../tests/programs), it refuses clingo's text for `blocks.lp`, because of a `_`, and for `exams.lp` and `plan.lp`, because of these two. It takes our own text for all three.
-- **Two programs are compared, not a program and a run.** The solver doesn't call the checker, and `not not a` is written back from the hidden atom that the solver uses for it.
+- **Two programs are compared, not a program and a run,** unless you use `--solve`. Also, `not not a` is written back from the hidden atom that the solver uses for it.
 
 A transitive closure with 80,600 ground rules takes about 10 seconds to check, and 24 queens with 15,300 takes 0.3.
 
@@ -80,7 +109,7 @@ A proof has the answers, and two more parts. The first says what each variable o
 With disjunctions, whether a listed set is an answer is a search as well. The checker tries atoms both ways until the rules settle the rest, and proves that this is enough (`isLeast_sound`). In the worst case the time for this doubles with each atom.
 
 - **Overflow is refused here too.** `p(2147483647+1). :- p(X), X<0.` has an answer, but clingo and this solver wrap the number and find none.
-- **The search has to finish.** Unless there is no answer, that takes the option `0`, which asks for all of them.
+- **The search has to finish.** Unless there is no answer, that takes the option `0`, which asks for all of them. If it stops earlier, then the proof only says that what it lists are answers.
 - **The proof has to come from this solver.** Clingo doesn't write one.
 
 ## Seeing what the checker has read

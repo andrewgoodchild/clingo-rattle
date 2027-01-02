@@ -481,7 +481,13 @@ impl<'a> Search<'a> {
         self.ways[self.now].solver.log.as_ref().is_some_and(|it| it.end().is_some())
     }
 
-    /// Writes that proof.
+    /// Whether it has answers that `write_proof` can list, though there may be more.
+    pub fn has_answers(&self) -> bool {
+        let way = &self.ways[self.now];
+        way.solver.log.as_ref().is_some_and(|it| it.has_answers(&way.goal))
+    }
+
+    /// Writes that proof, or that these are answers if there may be more.
     pub fn write_proof(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
         let way = &self.ways[self.now];
         match &way.solver.log {

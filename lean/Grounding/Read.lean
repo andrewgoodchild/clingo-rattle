@@ -75,6 +75,7 @@ def certificate (source : String) : Except String Certificate := do
     | "goal all" => pure Goal.all
     | "goal optimum" => pure .optimum
     | "goal optima" => pure .optima
+    | "goal some" => pure .some
     | l => throw s!"expected the proof's goal, and not `{l}`"
   let sums ← (Parse.taskOf (← Parse.items ("\n".intercalate sumLines))).rules.mapM sum
   let isHidden (l : String) : Bool := l.startsWith "#item " || l.startsWith "#sum "
@@ -143,7 +144,8 @@ def certificate (source : String) : Except String Certificate := do
     | 'x' => return (.answer (((ns.dropWhile (· ≠ 0)).drop 1).headD 0).toNat.pred, (ns.takeWhile (· ≠ 0)).map lit)
     | 'l' => return (.loop (← ((ns.dropWhile (· ≠ 0)).drop 1).mapM one), (ns.takeWhile (· ≠ 0)).map lit)
     | _ => throw s!"unknown reason in `{l}`"
-  let proof ← Std.Tactic.BVDecide.LRAT.parseLRATProof ("\n".intercalate rest).toUTF8
+  -- If others aren't ruled out, then there is nothing to derive.
+  let proof ← if goal = .some then pure #[] else Std.Tactic.BVDecide.LRAT.parseLRATProof ("\n".intercalate rest).toUTF8
   return ⟨goal, answers, ⟨sums.toArray, lists.toArray, meanings.toArray⟩, ⟨groups.toArray, outputs.toArray⟩, splits.toArray,
     clauses, proof⟩
 

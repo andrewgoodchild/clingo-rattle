@@ -39,6 +39,8 @@ def suites(args):
         ("compare-2", [python], [python, "compare.py", OURS, *some(300, 2, 2)]),
         ("judge", [], [here, "judge.py", "--random", 1000 * args.scale, "--seed", seed, "--jobs", 2]),
         ("proof", [python], [python, "proof.py", OURS, *some(60, 2)]),
+        ("solve", [python], [python, "solve.py", OURS, *some(50, 2)]),
+        ("kernel", [], [here, "kernel.py"]),
         ("ground", [python], [python, "ground.py", OURS, *some(60, 2)]),
         ("show", [python], [python, "show.py", *some(60, 2)]),
         ("upstream", [python, args.source, args.lua], [python, "upstream.py", args.source, "--lua", args.lua, "--jobs", 4]),

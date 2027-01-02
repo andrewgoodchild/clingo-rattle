@@ -56,22 +56,20 @@ An answer is a *stable model*: a set of facts that satisfies every rule, and in 
 **"There is no colouring"** is harder, since there is nothing to look at. It could be true, or the search could have missed one. For that the solver can write down its reasons, and `groundcheck`, a separate checker written and proved in [Lean](https://lean-lang.org), goes through them:
 
 ```
-$ build/clingo --proof map.proof tests/programs/map.lp
-$ build/clingo --text tests/programs/map.lp > map.ground
-$ lean/.lake/build/bin/groundcheck tests/programs/map.lp map.ground map.proof
-ACCEPTED: the program has no answer
+$ lean/.lake/build/bin/groundcheck --solve build/clingo tests/programs/map.lp
+CHECKED: the program has no answer
 ```
 
-It starts from the program as you wrote it, so it covers the grounding too. Here is who checks what:
+This runs the solver, throws away what it prints, and prints only what the checker has confirmed itself. It starts from the program as you wrote it, so a mistake in the parser, the grounder, the search or the compiler that built the solver can make it refuse, but not print a wrong result. Here is who checks what:
 
 | Claim | Checked by | When |
 |---|---|---|
 | This is an answer of the ground program | The proved checkers in Rattle | Always, before it is printed |
 | The ground program means the same as yours | `groundcheck` | If you run it |
-| There is no answer, or no other one | `groundcheck`, with `--proof` | If you run it |
-| This answer is the best one, if answers have costs | `groundcheck`, with `--proof` | If you run it |
+| There is no answer, or no other one | `groundcheck --solve` | If you run it |
+| This answer is the best one, if answers have costs | `groundcheck --solve` | If you run it |
 
-**What you still have to trust.** The proof in Rattle is about the checker's source code. No theorem covers the finished program: the compiler for Macs is tested, not proved. With `groundcheck`, you trust Lean and our definition of what a program means, but neither the solver nor its reasons. It doesn't cover the whole language, and refuses what it doesn't know. [What is proved](docs/proofs.md) has the theorems, their limits and earlier work by others.
+**What you still have to trust.** The proof in Rattle is about the checker's source code. No theorem covers the finished program: the compiler for Macs is tested, not proved. With `groundcheck`, none of that matters, and you trust Lean and our definition of what a program means, but neither the solver nor its reasons. [A second kernel](docs/proofs.md#what-is-left-to-trust), which shares no code with Lean's, accepts the same theorems. `groundcheck` doesn't cover the whole language, and refuses what it doesn't know. [What is proved](docs/proofs.md) has the theorems, their limits and earlier work by others.
 
 **When the search was wrong.** This has happened. For a few days in December 2026, the solver silently lost answers of some programs, such as this one:
 
@@ -176,7 +174,7 @@ toolchain/bootstrap.sh       # fetches and builds the Rattle compiler in ../ratt
 ./rattle.py build            # builds the solver, build/clingo
 ```
 
-[Building and testing](docs/building.md) explains how to check the proofs yourself, build the library, and run the 21 test suites, most of which compare with official clingo. It also has a map of the source code. More example programs are in [`tests/programs`](tests/programs).
+[Building and testing](docs/building.md) explains how to check the proofs yourself, build the library, and run the 23 test suites, most of which compare with official clingo. It also has a map of the source code. More example programs are in [`tests/programs`](tests/programs).
 
 ## More to read
 
