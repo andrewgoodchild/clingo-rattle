@@ -101,6 +101,7 @@ With `--solve` and `--why`, these are left:
 
 - **What a program means,** in [`Semantics.lean`](../lean/Grounding/Semantics.lean) and [`Syntax.lean`](../lean/Grounding/Syntax.lean). It gives the same answers as the two best-known definitions, [as the next section says](#is-our-definition-the-usual-one), and the tests compare with official clingo. Neither proves that clingo does the same with every rule.
 - **That your program was read as you mean it.** [`--show`](#seeing-what-the-checker-has-read) prints what was read. Whether the rules describe your problem is something that only you can tell.
+- **That the theorems say what this page says.** [`statements.txt`](../tests/statements.txt) has them, with each definition that they use, as Lean prints them. `tests/kernel.py` fails if one of these changes, also if only a definition does. So a theorem can't be weakened without showing up in that file. That it was right to begin with is for people to read.
 - **Lean's logic.** The theorems use only its three standard axioms. `tests/kernel.py` has [nanoda](https://github.com/ammkrn/nanoda_lib), a kernel in Rust, check them and all that they use from Lean's library, so a mistake in Lean's own kernel would have to be in both.
 - **Lean's compiler,** which made the program `groundcheck` from the functions that the theorems are about, and its runtime and the computer below it. No second kernel helps with that.
 - **About 40 lines in [`Main.lean`](../lean/Main.lean)** that read the files, call the checker and print what it accepted, and as many for `--why`.

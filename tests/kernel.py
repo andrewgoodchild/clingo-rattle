@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Has other kernels than Lean's own check the theorems that `groundcheck` rests on. Build `lean/` first.
 
-    kernel.py
+    kernel.py [--update]
 
 The theorems and all that they use, also from Lean's library, are written out and read by nanoda, a kernel in Rust that
 shares no code with Lean's. It allows only Lean's three standard axioms. Lean's own kernel then goes through the modules
 again from what `lake build` left. Both come with Lean. To see that nanoda would notice, it also gets a false theorem from
 an axiom of its own, and a theorem whose proof was swapped for another's.
+
+No kernel knows what a theorem should say. So what ours say, and each definition that this rests on, has to be what
+`statements.txt` has. After a change that is meant, --update writes that file again, for a person to read what is different.
 """
+import argparse
+import difflib
 import json
 import subprocess
 import sys
@@ -15,7 +20,9 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-LEAN = Path(__file__).resolve().parent.parent / "lean"
+HERE = Path(__file__).resolve().parent
+LEAN = HERE.parent / "lean"
+STATEMENTS = HERE / "statements.txt"
 AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
 THEOREMS = [
     "Grounding.checkTask_sound", "Grounding.Cert.checkAnswers_shown", "Grounding.Cert.checkAnswers_sound",
@@ -26,6 +33,19 @@ THEOREMS = [
     "LeanASP.stableD_iff", "LeanASP.equilibrium_iff", "Grounding.ground_sound",
     "Grounding.Conflict.checkConflict_sound", "Grounding.Conflict.checkClash_sound", "Grounding.Conflict.only_mono",
 ]
+# The programs that they are about. Whether these do what they should is what the theorems say.
+PROGRAMS = [
+    "Grounding.checkTask", "Grounding.Cert.checkAnswers", "Grounding.Parse.task", "Grounding.Parse.taskOk", "Grounding.ground",
+    "Grounding.Conflict.checkConflict", "Grounding.Conflict.checkClash",
+]
+# A theorem, and others with its name, of which only the first says the same.
+SMALL = "def small (n : Nat) : Prop := n < 3\ntheorem same (n : Nat) (h : n = 1) : small n := by subst h; unfold small; decide\n"
+CHANGED = {
+    "another proof": (True, SMALL.replace("by subst h; unfold small; decide", "h ▸ (Nat.lt_add_of_pos_right (by decide) : 1 < 1 + 2)")),
+    "one more condition": (False, SMALL.replace("(h : n = 1)", "(h : n = 1) (_ : n = 2)")),
+    "a definition that says less": (False, SMALL.replace("n < 3", "n < 4")),
+    "a definition that says nothing": (False, SMALL.replace("n < 3", "True").replace("by subst h; unfold small; decide", "trivial")),
+}
 FALSE = "axiom wrong : False\ntheorem bad : 1 = 2 := wrong.elim\n"
 
 
@@ -45,6 +65,37 @@ def nanoda(tools, folder, name, text):
     return done.returncode == 0 and "no typechecker errors" in said, said
 
 
+def says(module, theorems, programs=(), path=None):
+    """What these theorems say, with the definitions that they use."""
+    words = ["lake", "env", *(["env", f"LEAN_PATH={path}"] if path else []), "lean", "--run", HERE / "statements.lean", module]
+    done = run([*words, *(f"-{it}" for it in programs), *theorems])
+    if done.returncode != 0 or done.stderr.strip():
+        sys.exit(f"what the theorems say can't be printed: {(done.stdout + done.stderr)[-2000:]}")
+    return done.stdout
+
+
+def small(folder, name, text):
+    """What the theorem in this text says."""
+    place = Path(folder, name)
+    place.mkdir()
+    Path(place, "Small.lean").write_text(text)
+    made = run(["lake", "env", "lean", "-R", place, "-o", place / "Small.olean", place / "Small.lean"])
+    if made.returncode != 0:
+        sys.exit(f"{name} can't be compiled: {made.stdout}{made.stderr}")
+    return says("Small", ["same"], path=place)
+
+
+def compare(text):
+    """Prints how this differs from what the theorems should say, and returns whether it does."""
+    wanted = STATEMENTS.read_text() if STATEMENTS.exists() else ""
+    changes = list(difflib.unified_diff(wanted.splitlines(), text.splitlines(), "statements.txt", "now", lineterm="", n=1))
+    print(f"what they say: {'CHANGED' if changes else 'the same as in statements.txt'}")
+    if changes:
+        print("\n".join(changes[:60]))
+        print("If this is meant, run `tests/kernel.py --update`, and read what `git diff tests/statements.txt` shows.")
+    return bool(changes)
+
+
 def swapped(text):
     """The same declarations, but the last theorem has the proof of another one."""
     lines = text.strip().split("\n")
@@ -56,6 +107,11 @@ def swapped(text):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--update", action="store_true")
+    if parser.parse_args().update:
+        STATEMENTS.write_text(says("Grounding", THEOREMS, PROGRAMS))
+        return
     tools = Path(run(["lake", "env", "lean", "--print-prefix"]).stdout.strip()) / "bin"
     if missing := [it for it in ("nanoda_bin", "leanexport", "leanchecker") if not (tools / it).exists()]:
         sys.exit(f"{tools} lacks {', '.join(missing)}")
@@ -66,6 +122,12 @@ def main():
             return len(modules), run(["lake", "env", tools / "leanchecker", *modules])
 
         again = pool.submit(own)
+        wrong += compare(says("Grounding", THEOREMS, PROGRAMS))
+        first = small(folder, "first", SMALL)
+        for name, (is_same, text) in CHANGED.items():
+            noticed = small(folder, name.replace(" ", "-"), text) != first
+            print(f"a small theorem with {name}: {'says something else' if noticed else 'says the same'}{', which is WRONG' if noticed == is_same else ''}")
+            wrong += noticed == is_same
         done = run(["lake", "env", tools / "leanexport", "Grounding", "--", *THEOREMS])
         if done.returncode != 0 or done.stderr.strip():
             sys.exit(f"the theorems can't be written out: {done.stderr[-2000:]}")
