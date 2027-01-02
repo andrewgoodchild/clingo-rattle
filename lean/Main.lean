@@ -50,6 +50,11 @@ def claim (c : Cert.Certificate) (hasCosts : Bool) (one := "the proof's answer")
   | .some, [_] => s!"this is an answer{more}"
   | .some, all => s!"the program has these {all.length} answers{more}"
 
+/-- Whether it says `not p(X,_)`, which the checker reads as `0 != 0 : p(X,_X1)`. -/
+def isUnnamed : Conditional → Bool
+  | ⟨.cmp (.val (.num 0)) .ne (.val (.num 0)), [.atom .pos t]⟩ => t.vars.any (·.startsWith "_X")
+  | _ => false
+
 /-- Runs the solver twice, for a proof and for the ground program. What it prints is thrown away, except for messages on
 stderr. So nothing that the solver does can make this print an answer that isn't one. -/
 def solve (solver file : String) (options : List String) : IO UInt32 := do
@@ -61,6 +66,11 @@ def solve (solver file : String) (options : List String) : IO UInt32 := do
   let choice ← parsed Select.choice file text
   IO.FS.withTempDir fun folder => do
     let proof := folder / "proof"
+    -- For `not p(_)` the solver has atoms of its own, which the checker can't read. So it gets what the checker has read.
+    let given := folder / "program.lp"
+    let isRewritten := task.rules.any (·.conds.any isUnnamed) || task.weak.any (·.conds.any isUnnamed)
+    if isRewritten then IO.FS.writeFile given task.shown
+    let file := if isRewritten then given.toString else file
     let search ← IO.Process.spawn { cmd := solver, args := #["--proof", proof.toString, file] ++ options.toArray, stdin := .null, stdout := .null }
     let ground ← IO.Process.output { cmd := solver, args := #["--text", file] }
     let code ← search.wait
@@ -68,6 +78,9 @@ def solve (solver file : String) (options : List String) : IO UInt32 := do
       IO.println s!"UNDECIDED: the solver gave no ground program, and ended with status {ground.exitCode}"; return 2
     if !(← proof.pathExists) then
       IO.println s!"UNDECIDED: the solver gave no proof, and ended with status {code}"; return 2
+    if (ground.stdout.splitOn "#p_").length > 1 then
+      IO.println "UNDECIDED: the checker can't read `not p(_)` in a condition or with an interval, nor `not not p(_)`. Add a rule such as `some :- p(_).` and use `some` instead"
+      return 2
     let certificate ← load Cert.certificate proof.toString
     match Cert.checkAnswers task (← parsed Parse.task "the ground program" ground.stdout) certificate with
     | .error e => IO.println s!"REFUSED, so no answer is shown: {e}"; return 1
@@ -86,7 +99,7 @@ def asWritten (r : Rule) : Rule :=
     | .fn p ts => .fn p (ts.map fun | .var x => .var (if x.startsWith "_X" then "_" else x) | t => t)
     | t => t
   let literal : Conditional → Option Lit
-    | ⟨.cmp (.val (.num 0)) .ne (.val (.num 0)), [.atom .pos t]⟩ => if t.vars.any (·.startsWith "_X") then some (.atom .neg (blank t)) else none
+    | c@⟨_, [.atom _ t]⟩ => if isUnnamed c then some (.atom .neg (blank t)) else none
     | _ => none
   { r with body := r.body ++ r.conds.filterMap literal, conds := r.conds.filter fun c => (literal c).isNone }
 
